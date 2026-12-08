@@ -71,7 +71,7 @@ sudo bash scripts/install-deploy-watch.sh  # opt in to the auto-deploy timer (au
    otherwise healthy deploy; the policy is under
    [Image retention and disk space](#image-retention-and-disk-space).
 8. Because the service list comes from Compose, the script keeps working as the
-   stack grows from `assistant` alone to all eight services.
+   stack grows from `assistant` alone to every service in the file.
 
 **The Spotify `soloist` receiver is opt-in.** It lives behind the `spotify`
 Compose profile, so a keyless deploy brings up the rest of the stack and waits
@@ -444,8 +444,8 @@ from the Pi. See **Notifications** in the [main guide](guides/README.md) for
 the security
 caveat and the self-hosted token steps.
 
-The Health page shows the seven current Compose services (`embed`, `assistant`,
-`wakeword`, `stt`, `tts`, `web-search`, `soloist`), the resolved location,
+The Health page shows the seven legacy services it checks (`embed`,
+`assistant`, `wakeword`, `stt`, `tts`, `web-search`, `soloist`), the resolved location,
 each Tool module that declares a health check, and the two Spotify grants
 separately. `embed` and `web-search` are checked over HTTP `/healthz`; the wakeword
 Compose row performs a fresh `describe` of the service each refresh (the row
@@ -779,14 +779,15 @@ recognises `snapshot_download`, `hf_hub_download`, `from_pretrained`,
 `SentenceTransformer(...)`, `RUN python prefetch.py`, `/models` and the
 download CLIs.
 
-The six-service stack remains as verified in #66. `make check` now reports OK
-for eight services. The seventh is the Soloist runtime image: it builds locally
-for this host and carries only shared libraries, because the proprietary binary
-is downloaded by `scripts/soloist-setup.sh` and mounted read-only at deploy
-time. It needs host networking and the host Pulse socket, so it is not run
-under `--network none`. The eighth is `dashboard-web`, the static Dashboard
-artifact: it serves files only and the assistant embeds the same build, so it
-runs healthy with `--network none`.
+The six-service baseline remains as verified in #66. `make check` reports OK
+for the current service set. The Soloist runtime image builds locally for this
+host and carries only shared libraries, because the proprietary binary is
+downloaded by `scripts/soloist-setup.sh` and mounted read-only at deploy time.
+It needs host networking and the host Pulse socket, so it is not run under
+`--network none`. `dashboard-web` is the static Dashboard artifact: it serves
+files only and the assistant embeds the same build, so it runs healthy with
+`--network none`. `core` wraps the digest-pinned Hermes image and is a normal
+hardened service with no exception.
 The ML images still start healthy with `--network none`. A
 code-only `stt` rebuild logs `RUN python prefetch.py` as **CACHED** and rebuilds
 only the app-code `COPY`; the same holds for `tts` (prefetch layer cached) and

@@ -277,8 +277,8 @@ tag_var() {
 }
 
 # Tag every image by its content key instead of the commit: Compose recreates a
-# container whenever its image reference changes, so a SHA tag restarted all
-# eight services on every deploy. With CLANKA_TAG_<SERVICE>=key-<key> a commit
+# container whenever its image reference changes, so a SHA tag restarted every
+# service on every deploy. With CLANKA_TAG_<SERVICE>=key-<key> a commit
 # that does not touch a service leaves that container (and its audio, its
 # Spotify session, its warm model) running. If the keys cannot be computed the
 # variables stay unset and Compose falls back to the SHA, as before.

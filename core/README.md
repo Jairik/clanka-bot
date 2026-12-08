@@ -1,0 +1,130 @@
+# clanka core
+
+The persistent Hermes Agent v1.0.0 that owns inference, memory, sessions, skills
+and cron ([ADR-0009](../docs/adr/0009-hermes-is-the-core.md)). One gateway serves
+the OpenAI-compatible API on `:8642` and the stock Webapp on `:9120`; the voice
+bridge (T-02) and browser (T-03) use the same `HERMES_HOME`, so they share one
+transcript and one memory.
+
+## Pin
+
+| Item | Value |
+| --- | --- |
+| Upstream tag | `nousresearch/hermes-agent:v1.0.0` |
+| Multiarch index | `sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8` |
+| `linux/arm64` manifest | `sha256:1aaef3c5926e34f102f045f3c85e8831fab3fafd7cd6efdb7016467beeb34411` |
+| `linux/amd64` manifest | `sha256:f990faa486dcc365a8ac2e7751059926aab05c20780c3d13c802895a913a0eb7` |
+
+`Dockerfile` pins the index digest, so Docker resolves the correct platform
+manifest on each host. The wrapper adds the committed config, SOUL, skills and
+first-boot entrypoint; it does not fork the runtime.
+
+## Runtime shape
+
+- **One gateway.** `gateway run --no-supervise` is the container's main process.
+  The deprecated `hermes dashboard` service is not started.
+- **Unprivileged.** The stock image normally starts as root for s6. The
+  entrypoint runs the image's documented non-PID-1 bootstrap (`stage2-hook.sh`
+  then `main-wrapper.sh`) as uid/gid 10000, so Compose can set
+  `user: "10000:10000"`, `cap_drop: ALL` and `no-new-privileges`. The root-only
+  chown/remap warnings in the bootstrap are expected; the named volumes are
+  already hermes-owned.
+- **Durable home.** `hermes-home` mounts at `/opt/data` and holds `state.db`,
+  sessions, memories, skills, cron and the seeded `config.yaml`/`.env`. Never
+  mount this home into a second gateway.
+- **Separate workspace.** `hermes-workspace` mounts at `/workspace`. It is the
+  terminal cwd and the root for the file write and patch tools.
+  Reads and the terminal remain container-wide by design; the container is the
+  sandbox and has no host paths, Docker socket, D-Bus or Pulse socket.
+- **First boot only.** The entrypoint seeds `config.yaml`, `SOUL.md` and
+  `skills/*/` when they are absent. Existing files on the durable volume win,
+  so operator edits, generated skills and the agent's own changes survive an
+  image replacement.
+
+## Auth and network
+
+- Both host publications are loopback-only:
+  `127.0.0.1:8642` (API) and `127.0.0.1:9120` (Webapp). `tailscale serve` should
+  proxy the Webapp for the tailnet; the API is for the local voice bridge and
+  `/v1` clients. Do not publish either port on `0.0.0.0`.
+- `API_SERVER_KEY` is required even on loopback. Set `CLANKA_CORE_API_KEY` in
+  the private Compose `.env`; the entrypoint writes it to `$HERMES_HOME/.env`
+  (mode 0600) and removes the process copy. Empty lets the image generate a key
+  on a fresh home; a request with no or a wrong key gets `401`.
+- The Webapp needs `CLANKA_CORE_WEBAPP_USERNAME`, `..._PASSWORD` and a stable
+  `..._SECRET`. A non-loopback `webapp.host` refuses to serve without a sign-in
+  provider; the gateway and API stay up, so an unconfigured Webapp fails closed.
+  Username/password is for a trusted LAN or VPN (Tailscale), not public exposure.
+- The core has its own `core-egress` bridge for approved upstream traffic and a
+  separate internal `core-search` network with `web-search`. It shares no
+  network with the assistant, TTS or Pulse.
+
+## Model and search boundary
+
+- `model.provider: opencode-go`, `model.default: deepseek-v4.1-flash`. OpenCode
+  Go lists DeepSeek V4.1 Flash at **0 days** retention under a ZDR agreement
+  renewed monthly; the agreement was valid through **2026-12-31** at the time
+  of this pin. Re-check <https://opencode.ai/docs/go/#privacy> before changing
+  the pin or model.
+- Every auxiliary task in `config.yaml` is pinned to the same provider/model:
+  `vision`, `web_extract`, `tts_audio_tags`, `title_generation`,
+  `session_search`, `compression`, `background_review`. `auto` is deliberately
+  not used, because it could choose another keyed provider.
+- `fallback_providers: []`: a failed primary turn fails visibly instead of
+  moving the transcript to a provider with different retention terms.
+- Only `OPENCODE_GO_API_KEY` is passed into this container. No
+  `OPENROUTER_API_KEY`, Gemini, or other provider key is present.
+- `web.search_backend: searxng` with `SEARXNG_URL=http://web-search:8080`.
+  `web.keyless_fallback: false` and `web.keyless_rescue: false` keep requests off
+  Exa/Parallel/Firecrawl/Keenable. `web_extract` has no configured backend and
+  stays unavailable rather than falling through to a hosted vendor.
+
+## Config keys checked on v1.0.0
+
+The pinned image's schema is `_config_version: 57`. Verified keys:
+
+- `model.provider`, `model.default`
+- `auxiliary.<task>.provider|model|enabled`
+- `fallback_providers` (empty list)
+- `web.search_backend`, `web.keyless_fallback`, `web.keyless_rescue`
+- `terminal.backend`, `terminal.cwd`
+- `webapp.enabled|host|port`
+- `gateway.api_server.enabled|host|port`
+- environment: `API_SERVER_KEY`, `OPENCODE_GO_API_KEY`, `SEARXNG_URL`,
+  `HERMES_WRITE_SAFE_ROOT`, `HERMES_DASHBOARD_BASIC_AUTH_*`
+
+The pinned image's docs, not the v0.23.3 spike, are the source for these;
+`docs/evidence/t01-hermes-core.md` records the live checks.
+
+## Rollout and rollback
+
+The service follows the stack conventions: `clanka/core:${CLANKA_TAG_CORE:-${GIT_SHA:-dev}}`,
+`restart: unless-stopped`, a local-only healthcheck, and the hardened
+capability block enforced by `scripts/check-compose.sh`.
+
+`scripts/image-keys.py` keys this image on the `core/` tree, including the
+Dockerfile. A config or pin change therefore produces a new `key-<content-key>`
+tag, and the normal deploy selects it with `CLANKA_TAG_CORE=key-<key>`. A
+rollback via `scripts/deploy.sh <commit>` reuses the previous commit's keyed
+image while keeping `hermes-home`, so the transcript, memory and skills survive.
+Because the upstream digest is in the Dockerfile, changing the pin is a new
+content key, not a silent upstream update.
+
+```sh
+# Convention check (no Docker needed)
+bash scripts/check-compose.sh
+
+# Build and inspect the resolved base
+docker compose build core
+docker image inspect clanka/core:dev --format '{{.Id}}'
+
+# Health and auth shape
+curl -s http://127.0.0.1:8642/health
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8642/v1/models          # 401
+curl -s -H "Authorization: Bearer $CLANKA_CORE_API_KEY" http://127.0.0.1:8642/v1/models
+```
+
+The shared-session, provider, search and replacement proof is in
+[`docs/evidence/t01-hermes-core.md`](../docs/evidence/t01-hermes-core.md).
+The Pi is not touched by T-01; arm64 runtime behavior is a T-06 proof, and the
+arm64 digest above is registry evidence.

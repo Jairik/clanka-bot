@@ -438,6 +438,9 @@ services:
       # Settings only. No cache/data volume: this instance stores no history
       # and shares no volume with the assistant (ADR-0003).
       - ./searxng/config:/etc/searxng:ro
+    # default serves the assistant's web.search Tool; core-search serves the
+    # Hermes core without putting the core on the assistant's bridge.
+    networks: [default, core-search]
     expose:
       - "8080"
     healthcheck:
@@ -447,6 +450,83 @@ services:
       timeout: 3s
       retries: 10
       start_period: 20s
+
+  # Hermes Agent v1.0.0, the persistent core (ADR-0009). One gateway serves the
+  # API (:8642) and the stock Webapp (:9120); both host publications are
+  # loopback-only, and tailscale serve exposes the Webapp to the owner's
+  # tailnet. The image is wrapped locally so a content-key tag exists for
+  # rollback. The container is the sandbox: terminal/file toolsets are on, but
+  # no host path, Docker socket, D-Bus or Pulse socket is mounted.
+  core:
+    build:
+      context: ./core
+    image: clanka/core:${CLANKA_TAG_CORE:-${GIT_SHA:-dev}}
+    restart: unless-stopped
+    # The stock image normally starts as root for s6. The entrypoint uses its
+    # documented non-PID-1 bootstrap instead, so the container can run as the
+    # image's unprivileged hermes user with every capability dropped.
+    init: true
+    user: "10000:10000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    # The v0.23.3 gateway + Webapp measured ~263 MiB RSS idle on amd64. 2 GiB
+    # leaves room for the Webapp, a tool call and a queued turn while keeping a
+    # runaway agent from taking the Pi. Arm64 under load is measured in T-06.
+    mem_limit: 2g
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+      - /run:mode=1777,size=32m
+    # core-egress reaches OpenCode Go and integrations; core-search is the only
+    # sibling network, so the gateway cannot reach assistant, TTS or Pulse.
+    networks: [core-egress, core-search]
+    ports:
+      # Loopback only. tailscale serve on the host proxies the Webapp (:9120)
+      # and, when needed, the API (:8642) to the owner's tailnet. Never publish
+      # these on 0.0.0.0.
+      - "127.0.0.1:${CLANKA_CORE_API_PORT:-8642}:8642"
+      - "127.0.0.1:${CLANKA_CORE_WEBAPP_PORT:-9120}:9120"
+    environment:
+      # The API server is required even on loopback. The key is materialized
+      # into the durable $HERMES_HOME/.env by core/entrypoint.sh; stage2
+      # generates one only when the host left it unset.
+      API_SERVER_ENABLED: "true"
+      API_SERVER_HOST: "0.0.0.0"
+      API_SERVER_PORT: "8642"
+      API_SERVER_KEY: ${CLANKA_CORE_API_KEY:-}
+      # Zero-retention inference route. Native Hermes env name; do not pass
+      # OPENROUTER_API_KEY or any other provider key to this container.
+      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
+      SEARXNG_URL: "http://web-search:8080"
+      # File write and patch tools are confined to the workspace. Hermes owns
+      # its home volume and writes application state there directly.
+      HERMES_WRITE_SAFE_ROOT: "/workspace"
+      # Webapp sign-in. All three are required for a non-loopback bind; empty
+      # values make the Webapp fail closed while the API/gateway keep running.
+      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${CLANKA_CORE_WEBAPP_USERNAME:-}
+      HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${CLANKA_CORE_WEBAPP_PASSWORD:-}
+      HERMES_DASHBOARD_BASIC_AUTH_SECRET: ${CLANKA_CORE_WEBAPP_SECRET:-}
+      TZ: ${TZ:-UTC}
+    volumes:
+      # Durable home: state.db, sessions, memory, skills, cron, .env/config.
+      # Never mount it into a second gateway.
+      - hermes-home:/opt/data
+      # Separate tool workspace; terminal.cwd and the write-safe root point here.
+      - hermes-workspace:/workspace
+    # Let a turn drain instead of SIGKILLing it; the gateway's own drain floor
+    # is 30 s for API and cron work.
+    stop_grace_period: 45s
+    healthcheck:
+      # /health is unauthenticated and local; no model or SearXNG dependency, so
+      # a provider outage cannot flap the container.
+      test: ["CMD", "/opt/hermes/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8642/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 90s
 
   # Spotify Connect receiver (ADR-0004): Spotify's official Soloist binary.
   # Music goes through the same Pulse sink as the Assistant's speech, so local
@@ -515,8 +595,21 @@ networks:
   hermes-private:
     internal: true
   hermes-egress:
+  # Core egress is its own bridge, not the default one: the gateway only needs
+  # the internet and SearXNG, never the assistant, TTS or wake-word siblings.
+  core-egress:
+  # The only sibling network the core shares: SearXNG for web_search.
+  core-search:
+    internal: true
 
 volumes:
+  # Hermes core state (ADR-0009): state.db, sessions, memories, skills, cron and
+  # the seeded config/.env. Only core mounts this; never run a second gateway
+  # against the same home.
+  hermes-home:
+  # The core's tool workspace, separate from the home volume so tool file
+  # chatter cannot be mistaken for durable agent state.
+  hermes-workspace:
   # Named so the database survives `docker compose down`, rebuilds and deploys.
   # Only assistant mounts assistant-data.
   assistant-data:

@@ -6,6 +6,18 @@ Decision record: [ADR-0009](../adr/0009-hermes-is-the-core.md). Agreed 2026-12-0
 
 Say **clanker** on the Pi, or open a browser anywhere on the tailnet, and you reach the same Hermes Agent: same memory, sessions, skills and tools. Everything runs on the Pi except model inference, which goes to OpenCode Go.
 
+## Decisions
+
+| Decision | Choice |
+| --- | --- |
+| Hermes version | **v1.0.0**, digest-pinned. v1.0.0 shipped 2026-12-08; re-check the spike's v0.23.3 config keys and endpoints against it while building `core`. |
+| Voice bridge language | Go, salvaged from `assistant/`; free to adapt later |
+| Hermes toolsets | Terminal and file on; the container is the sandbox (accepted, see Core) |
+| Browser client | Hermes Webapp, no custom build |
+| Pi RAM | Accepted; no budget gate |
+| Delivery | One PR: core, voice, integrations, then deletion |
+| Naming | Keep "clanka" and the single `clanker` wake word |
+
 ## Architecture
 
 ```mermaid
@@ -86,7 +98,7 @@ One PR on `feat/hermes-core`, one commit (or small series) per checkbox, deletio
 - [ ] `core`: Hermes boots with persistent memory, OpenCode Go and SearXNG, answers `/v1` over the tailnet
 - [ ] `voice`: "clanker, what's the weather" is answered aloud with streamed TTS and the wake earcon
 - [ ] A Hermes cron job ("remind me in 2 minutes") speaks through the speaker MCP
-- [ ] The adopted web UI on the desktop shares the voice session
+- [ ] A voice turn shows up in the Hermes Webapp and can be continued there (same `X-Hermes-Session-Id`); if API-created sessions don't appear in the sidebar, note it in the PR and keep the shared session id
 - [ ] GitHub, Spotify and lights work through MCP
 - [ ] Old Go assistant, `embed`, Dashboard, extra wake models, `demo/` and dead scripts deleted; ADRs archived
 - [ ] `make test` and `check-compose.sh` pass; a Pi deploy passes health checks
@@ -97,8 +109,7 @@ One PR on `feat/hermes-core`, one commit (or small series) per checkbox, deletio
 | --- | --- |
 | One very large PR | Commit per checkbox, deletion last, before/after diagram in the PR body |
 | Voice latency with no Fast path | Sentence-streamed TTS, wake earcon, compare against the current Pi baseline |
-| Webapp RAM on a Pi 5 | Gateway + API + Webapp idled at ~263 MiB on amd64; measure on the Pi under load |
-| Hermes releases move fast (v1.0.0 shipped 2026-12-08) | Digest pin; decide v0.23.3 vs v1.0.0 at the start of `core` |
+| Hermes releases move fast; spike researched v0.23.3 | Digest-pin v1.0.0; verify config keys, Webapp and API endpoints against the v1.0.0 docs first |
 | Terminal toolset means shell inside the container | Container confinement plus tailnet-only API and ACL |
 
 ## Spike results
@@ -108,4 +119,10 @@ Full report: [hermes-core-spike](../research/hermes-core-spike.md) (#540).
 - Hermes ships a browser **Webapp** on the gateway; it is the adopted client.
 - The API streams tool progress (`hermes.tool.progress`, or typed `tool.*` events on the sessions stream). `X-Hermes-Session-Id` shares a conversation across clients; turns queue.
 - Cron runs a full agent, so it calls `speak` directly; result delivery only targets gateway platforms.
-- Still unverified: whether API-created sessions show in the Webapp sidebar, Pi RAM under load, and v1.0.0 changes.
+- Checked in the PR, not up front: whether API-created sessions show in the Webapp sidebar (see Delivery).
+
+## For the implementing session
+
+- Work on `feat/hermes-core` in `../clanka-bot-hermes-core`. Epic #539; sub-issues #541–#546 (#540 spike closed).
+- Read first: this spec, [ADR-0009](../adr/0009-hermes-is-the-core.md), [the spike](../research/hermes-core-spike.md), `docs/agents/machines.md` before touching the Pi.
+- Order: #541 core → #542 voice → #543 Webapp → #544 integrations → #545 security → #546 deletion, one commit series each.

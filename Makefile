@@ -4,7 +4,7 @@ SHELL := /bin/bash
 GIT_SHA ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 export GIT_SHA
 
-.PHONY: web web-dev web-image build up down logs doctor deploy rollback prune-images build-arm64 test tts-test stt-test stt-benchmark check routing-eval latency-report new-tool wakeword-test soloist soloist-update spotify-up deploy-watch-install backup smoke
+.PHONY: web web-dev web-image build up down logs doctor deploy rollback prune-images build-arm64 test tts-test stt-test stt-benchmark check routing-eval latency-report new-tool wakeword-test soloist soloist-update spotify-up deploy-watch-install backup smoke t04-test t05-test
 
 build: ## Build every service image for this host.
 	docker compose build
@@ -149,3 +149,7 @@ wakeword-test: ## Build the wakeword image and assert clanker fires, near misses
 t04-test: ## Build core/lights and run the local T-04 integration fixtures.
 	GIT_SHA=dev docker compose build core lights
 	bash scripts/tests/t04_integrations_test.sh
+
+t05-test: ## Build core and run the local T-05 access/isolation fixtures.
+	GIT_SHA=dev CLANKA_TAG_CORE=dev docker compose build core
+	CORE_IMAGE=clanka/core:dev bash scripts/tests/t05_access_test.sh

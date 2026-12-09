@@ -542,6 +542,103 @@ go -C voice test -race ./...
 make t04-test
 ```
 
+### Hermes access and isolation (T-05)
+
+The core is the one container with terminal and file toolsets, so its Compose
+boundary is the sandbox. `scripts/check-compose.sh` enforces the static
+source-level rules (including rejecting YAML merge keys, `extends`, quoted/list
+env bypasses and core volume driver overrides), and pairs with
+`docker compose config` and `make t05-test` for resolved/runtime verification:
+
+| Boundary | Enforced policy |
+| --- | --- |
+| Mounts | Exactly `hermes-home:/opt/data` and `hermes-workspace:/workspace`; no host bind, Docker socket, BlueZ bus, Pulse socket, device or `volumes_from` |
+| Host publications | Only `127.0.0.1:8642` (API) and `127.0.0.1:9120` (Webapp); a bare or `0.0.0.0` port fails |
+| Networks | `core-egress` plus internal `core-search`, `core-voice`, `core-lights`; `default` and every other network fail |
+| Privileges | uid/gid `10000:10000`, `cap_drop: ALL`, `no-new-privileges`, `pids_limit: 256`, read-only root, `init` |
+| Credentials | The core's own API, Webapp, provider and opt-in integration names only; another service may not carry a core-only key, and the Soloist key stays with Soloist |
+
+The black-box policy suite is `bash scripts/tests/check_compose_test.sh`. It
+rejects a host bind or extra core volume, a BlueZ or Pulse mount, a non-loopback
+publication, host networking, an extra core network, a foreign provider key,
+a Webapp file root outside `/workspace`, a missing Webapp sign-in key, and a
+core credential copied onto another service. `bash scripts/check-compose.sh`
+must still report every service.
+
+Inspect the effective values without printing secrets, then run the disposable
+pinned-runtime fixture:
+
+```sh
+# Schema and interpolation first.
+docker compose config -q
+
+# The runtime fixture uses the real Compose file with a fresh project,
+# synthetic credentials, random loopback ports and no Pi or tailnet.
+make t05-test
+
+# Fast static policy/config checks, no Docker.
+python3 -m unittest discover -s scripts/tests -p 'test_t05_access.py' -v
+```
+
+The fixture starts the pinned core, inspects the resolved container (mounts,
+networks, port bindings, capabilities, read-only root, uid), checks API
+`401`/`200` and Webapp sign-in separately, confirms the API bearer is absent
+from the page and does not bypass sign-in, checks the durable `.env` mode
+(`0600`) and key set, checks the provider/search pins, and proves the core
+cannot reach a service on an unrelated private network. It never touches the
+Pi, the tailnet or a real integration.
+
+#### Tailnet owner and denial validation
+
+The Webapp remains the working stock HTTPS surface from T-03 staging:
+
+```sh
+# Webapp only; voice uses internal core-voice and local checks use loopback.
+tailscale serve --bg --https=8443 http://127.0.0.1:9120
+tailscale serve status
+tailscale funnel status   # must show no funnel route
+```
+
+If an external `/v1` client needs the API, add a **separate** route on 8444 to
+`127.0.0.1:8642`; keep the bearer. The voice bridge uses the internal
+`core-voice` network (`http://core:8642`), and local host probes use loopback
+`127.0.0.1:8642`, never the Serve route. The Webapp sign-in and API bearer
+are independent: Webapp credentials get `401` from `/v1/models`, and an API
+bearer does not render an authenticated Webapp session.
+
+Merge `deploy/tailscale/hermes-core.hujson` into the live policy, replace its
+placeholders, and run the admin editor's tests against the complete policy.
+The fragment grants `tcp:8443` and `tcp:8444` to the owner and asserts a
+non-owner denial on both. Tailscale policies are additive: audit `grants` and
+legacy `acls` for a surviving broad allow. Never use `tailscale funnel` for
+either port. Prove the denial from a non-owner identity or tagged device, and
+from the LAN (`http://<pi-lan-ip>:9120/` and `:8642` must fail; `ss -ltn` on the
+Pi must show only `127.0.0.1`). Full steps and evidence format:
+[hermes-access.md](runbooks/hermes-access.md).
+
+#### Preserve the T-03 Webapp behavior
+
+The checker requires the three `HERMES_DASHBOARD_BASIC_AUTH_*` mappings, a
+`CLANKA_CORE_WEBAPP_PUBLIC_URL` mapping and
+`HERMES_DASHBOARD_FILES_ROOT=/workspace`. Keep
+`CLANKA_CORE_WEBAPP_PUBLIC_URL` set to the exact `https://...:8443` origin so
+the WebSocket ticket and origin match, and keep the Files panel rooted at the
+workspace so the durable home (sessions, memory, `.env`) stays outside it. The
+T-03 evidence records both behaviors; do not "simplify" either mapping away.
+
+#### Credentials
+
+The private backup and restore procedure is
+[hermes-credentials.md](runbooks/hermes-credentials.md). It covers the host
+`.env`, the durable `$HERMES_HOME/.env`, Spotify `auth.json`, the separate
+Soloist key, encrypted backup, ownership-safe restore, and rotation. The core
+container never inherits the legacy Compose env vars (`GITHUB_TOKEN`,
+`NTFY_TOKEN`, `SPOTIFY_CLIENT_ID`, or `OPENROUTER_API_KEY`) from the host
+`.env`; the `CLANKA_*` opt-ins are the only Compose input path, and
+`core/provision.py` writes the core-scoped durable keys (including `NTFY_TOKEN`
+when `CLANKA_NTFY_ENABLED` is enabled with `CLANKA_NTFY_TOPIC` and a non-empty
+`CLANKA_NTFY_TOKEN`) into `$HERMES_HOME/.env`.
+
 ### Shipping a Dashboard UI-only change
 
 The UI and the API ship separately (ADR
@@ -1045,6 +1142,11 @@ service in none of its three classification lists, so a new service has to
 choose a class on purpose. The checker is source-level and offline (it reads the
 flat compose layout without a Docker daemon), so `docker compose config` remains
 the schema and render check.
+
+`core` carries the additional T-05 sandbox rules: exactly its two named volumes,
+no host bind or host feature, loopback-only publications, the four core
+networks, uid `10000:10000`, a read-only root and its own credential allowlist.
+See [Hermes access and isolation](#hermes-access-and-isolation-t-05).
 
 `soloist` is out of scope for this block in #241. Host networking is not a
 Linux capability, so it is not a reason to keep capabilities; Soloist runs as

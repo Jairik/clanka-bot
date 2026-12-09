@@ -1,0 +1,37 @@
+// T-05 owner-only access for the Hermes core. Merge these sections into the
+// live tailnet policy; this is not a full policy and not a replacement for an
+// existing broad allow. Replace the placeholder node address, owner login and
+// non-owner test identity in the copy you merge. Keep this committed template
+// generic: never commit real tailnet addresses, logins or device identifiers.
+//
+// Webapp:  tcp:8443 -> 127.0.0.1:9120 (stock sign-in)
+// API:     tcp:8444 -> 127.0.0.1:8642 (optional external /v1 clients; the
+//          voice bridge uses internal core-voice http://core:8642 and the
+//          bearer, never this route)
+//
+// Never enable `tailscale funnel` for either port. Funnel traffic has no
+// tailnet identity and is not covered by these grants. Tailscale policy tests
+// are assertions, not deny rules: audit both `grants` and legacy `acls` so no
+// broad allow survives for the Pi on 8443 or 8444.
+{
+  "hosts": {
+    "pi": "100.64.0.1"
+  },
+  "grants": [
+    {
+      "src": ["owner@example.com"],
+      "dst": ["pi"],
+      "ip": ["tcp:8443", "tcp:8444"]
+    }
+  ],
+  "tests": [
+    {
+      "src": "owner@example.com",
+      "accept": ["pi:8443", "pi:8444"]
+    },
+    {
+      "src": "intruder@example.com",
+      "deny": ["pi:8443", "pi:8444"]
+    }
+  ]
+}

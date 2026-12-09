@@ -459,7 +459,10 @@ services:
   # loopback-only, and tailscale serve exposes the Webapp to the owner's
   # tailnet. The image is wrapped locally so a content-key tag exists for
   # rollback. The container is the sandbox: terminal/file toolsets are on, but
-  # no host path, Docker socket, D-Bus or Pulse socket is mounted.
+  # no host path, Docker socket, D-Bus or Pulse socket is mounted. T-05 pins the
+  # exact two volumes, four networks, loopback publications and credential
+  # allowlist in scripts/check-compose.sh; docs/deploy.md has the owner/denial
+  # runbook.
   core:
     build:
       context: ./core

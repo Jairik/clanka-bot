@@ -68,9 +68,35 @@ first-boot entrypoint; it does not fork the runtime.
 - The Webapp file browser is rooted at the tool workspace with
   `HERMES_DASHBOARD_FILES_ROOT=/workspace`. The durable home (sessions, memory,
   `.env`) sits outside the browser file boundary.
-- The core has its own `core-egress` bridge for approved upstream traffic and a
-  separate internal `core-search` network with `web-search`. It shares no
-  network with the assistant, TTS or Pulse.
+- The core has its own `core-egress` bridge for approved upstream traffic and
+  separate internal `core-search`, `core-voice` and `core-lights` networks. It
+  shares no network with the assistant, TTS or Pulse.
+
+## Access and credential boundary (T-05)
+
+- Compose mounts only `hermes-home:/opt/data` and
+  `hermes-workspace:/workspace`. The core has no host bind, Docker socket,
+  BlueZ system bus, Pulse socket, device or `volumes_from`. It joins exactly
+  `core-egress`, `core-search`, `core-voice` and `core-lights`; both host
+  publications stay on `127.0.0.1`. It runs as uid `10000:10000` with
+  `cap_drop: ALL`, `no-new-privileges`, `pids_limit: 256`, `init` and a
+  read-only root.
+- `scripts/check-compose.sh` enforces that boundary, including the credential
+  allowlist and the Webapp's `/workspace` file root. The black-box suite is
+  `bash scripts/tests/check_compose_test.sh`; the disposable pinned-runtime
+  fixture is `make t05-test`.
+- The owner-only tailnet route and denial checks are in
+  [hermes-access.md](../docs/runbooks/hermes-access.md) with the
+  [policy fragment](../deploy/tailscale/hermes-core.hujson). The Webapp stays
+  on `https://...:8443` with `webapp.public_url` set; the voice bridge reaches
+  the API over internal `core-voice` (`http://core:8642`), local host checks
+  use `127.0.0.1:8642`, and a separate `:8444` Serve route is added only if an
+  external `/v1` client needs it. Never use `tailscale funnel`. Webapp sign-in
+  and API bearer are separate credentials.
+- Private backup and restore for the host `.env`, the durable `$HERMES_HOME`
+  `.env` and Spotify `auth.json` is
+  [hermes-credentials.md](../docs/runbooks/hermes-credentials.md). The Soloist
+  key stays with Soloist; legacy credentials never enter this container.
 
 ## Model and search boundary
 

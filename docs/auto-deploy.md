@@ -44,14 +44,16 @@ Each tick, in order:
    this commit" — the running stack stays as it is until a new commit lands.
    A missing or unreachable API is a warning. The deployed SHA record
    still prevents redundant builds.
-6. Wait while the Assistant is busy. The watcher asks `GET /busy` on the
-   host-published health port (`127.0.0.1:8080`). While music is playing (from
-   a voice request or from a phone through the receiver), a reply is being
-   spoken or an alarm is ringing, the tick logs the reason and exits; the next
-   tick asks again. A deploy is held back at most `DEPLOY_WATCH_MAX_DEFER`
-   minutes (default 120) past the settle window, so music left on all day
-   cannot stall `main` forever. An assistant that does not answer never blocks
-   a deploy, and `--force` skips this wait.
+6. Wait while the active audio owner is busy. By default, the watcher checks a
+   running `voice` container's container-loopback `/busy` listener via
+   `docker exec` (`127.0.0.1:8789`, keeping both voice networks internal with
+   zero host ports), falling back to the legacy Assistant's `127.0.0.1:8080/busy`
+   only when no running `voice` container answers. While music is playing, a
+   reply is in flight or being spoken, or the mic is capturing, the tick logs
+   the reason and exits; the next tick asks again. A deploy is held back at most
+   `DEPLOY_WATCH_MAX_DEFER` minutes (default 120) past the settle window, so
+   music left on all day cannot stall `main` forever. An unreachable probe never
+   blocks a deploy, and `--force` skips this wait.
 7. Run `scripts/deploy.sh` with the exact CI-approved SHA. It fast-forwards to
    that fetched commit without a second pull, reuses or pulls the
    images CI published for the commit (building only any that are missing),
@@ -240,7 +242,7 @@ nothing here publishes images to a registry.
 | --- | --- | --- |
 | `DEPLOY_WATCH_CI` | `1` | `0` deploys without asking GitHub about the checks |
 | `DEPLOY_WATCH_MIN_AGE` | `0` | minutes a commit must have been on `main` before it is deployed; `0` (the default) disables the settle window, `--force` skips it |
-| `DEPLOY_WATCH_BUSY_URL` | `http://127.0.0.1:8080/busy` | the Assistant's busy probe; empty disables the busy wait |
+| `DEPLOY_WATCH_BUSY_URL` | unset (`voice` via `docker exec`, fallback `http://127.0.0.1:8080/busy`) | explicit busy probe URL; empty disables the busy wait |
 | `DEPLOY_WATCH_MAX_DEFER` | `120` | minutes past the settle window a busy Assistant may hold a deploy back |
 | `DEPLOY_WATCH_REPO` | `Jairik/clanka-bot` | repository whose check runs gate the deploy |
 | `DEPLOY_WATCH_API` | `https://api.github.com` | API base; tests point it at a stub |

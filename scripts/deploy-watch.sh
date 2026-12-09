@@ -37,14 +37,17 @@ CI_ENABLED="${DEPLOY_WATCH_CI:-1}"
 # again if the Pi has to build (see docs/auto-deploy.md "Build load").
 SETTLE_MINUTES="${DEPLOY_WATCH_MIN_AGE:-0}"
 # The busy probe. An explicit DEPLOY_WATCH_BUSY_URL wins; an explicit empty
-# value disables the wait. When it is unset, probe the voice bridge first and
-# fall back to the legacy Assistant only if the voice listener is unreachable.
+# value disables the wait. When it is unset, probe a running voice container's
+# container-loopback /busy listener via `docker exec` first (voice stays on
+# internal-only networks with no host ports) and fall back to the legacy
+# Assistant only if no running voice container answers.
 BUSY_URL="${DEPLOY_WATCH_BUSY_URL-}"
 BUSY_URL_EXPLICIT=0
 if [[ -n "${DEPLOY_WATCH_BUSY_URL+x}" ]]; then
 	BUSY_URL_EXPLICIT=1
 fi
-VOICE_BUSY_URL="http://127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}/busy"
+VOICE_BUSY_PORT="${CLANKA_VOICE_BUSY_PORT:-8789}"
+VOICE_BUSY_URL="http://127.0.0.1:${VOICE_BUSY_PORT}/busy"
 LEGACY_BUSY_URL="http://127.0.0.1:${ASSISTANT_HTTP_PORT:-8080}/busy"
 # Minutes past the settle window a busy Assistant may hold a deploy back, so
 # music left on all day cannot stall deploys forever.
@@ -81,11 +84,11 @@ Environment:
   DEPLOY_WATCH_MIN_AGE   minutes a commit must have been on main before it is
                          deployed, so a burst of merges coalesces into one
                          deploy (default: 0, off)
-  DEPLOY_WATCH_BUSY_URL  the busy probe (default: unset, which probes the voice
-                         bridge at 127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}/busy
-                         and falls back to the legacy assistant at
+  DEPLOY_WATCH_BUSY_URL  the busy probe (default: unset, which probes a running
+                         voice container's loopback 127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}/busy
+                         via docker exec and falls back to the legacy assistant at
                          127.0.0.1:${ASSISTANT_HTTP_PORT:-8080}/busy only when
-                         the voice listener is unreachable; an explicit empty
+                         no running voice container answers; an explicit empty
                          value disables the wait)
   DEPLOY_WATCH_MAX_DEFER minutes past the settle window that a busy Assistant
                          may hold a deploy back (default: 120)
@@ -177,12 +180,14 @@ PY
 )"
 
 # Print "busy <reasons>", "idle" or "unknown" for the active audio owner right
-# now. An explicit URL is used alone; otherwise the voice bridge is asked first
-# and the legacy Assistant is tried only when that probe cannot be reached.
-# Never fails the caller: unknown deploys, because an assistant that does not
+# now. An explicit URL is used alone; otherwise a running voice container is
+# queried over its container-loopback listener via docker exec (keeping voice
+# on internal-only networks with no host ports), and the legacy Assistant is
+# tried only when no running voice container answers.
+# Never fails the caller: unknown deploys, because an audio owner that does not
 # answer is one a restart cannot interrupt (and may well fix).
 busy_state() {
-	local body state url
+	local body state voice_cid
 	if ! command -v python3 >/dev/null 2>&1; then
 		printf 'unknown\n'
 		return 0
@@ -204,17 +209,28 @@ busy_state() {
 		return 0
 	fi
 
-	for url in "$VOICE_BUSY_URL" "$LEGACY_BUSY_URL"; do
-		if ! body="$(curl -fsS --max-time 5 "$url" 2>/dev/null)"; then
-			continue
+	if command -v docker >/dev/null 2>&1; then
+		voice_cid="$(docker compose ps --status running -q voice 2>/dev/null | head -n 1 || true)"
+		if [[ -n "$voice_cid" ]]; then
+			if body="$(docker exec "$voice_cid" wget -q -T 3 -O - "$VOICE_BUSY_URL" 2>/dev/null)"; then
+				state="$(printf '%s' "$body" | python3 -c "$BUSY_PARSER" 2>/dev/null || true)"
+				case "$state" in
+				idle | busy\ *) printf '%s\n' "$state" ;;
+				*) printf 'unknown\n' ;;
+				esac
+				return 0
+			fi
 		fi
+	fi
+
+	if body="$(curl -fsS --max-time 5 "$LEGACY_BUSY_URL" 2>/dev/null)"; then
 		state="$(printf '%s' "$body" | python3 -c "$BUSY_PARSER" 2>/dev/null || true)"
 		case "$state" in
 		idle | busy\ *) printf '%s\n' "$state" ;;
 		*) printf 'unknown\n' ;;
 		esac
 		return 0
-	done
+	fi
 	printf 'unknown\n'
 }
 

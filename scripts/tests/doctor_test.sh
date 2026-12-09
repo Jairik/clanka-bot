@@ -177,6 +177,10 @@ funnel)
 	shift || true
 	case "$sub" in
 	status)
+		if [[ -f "$dir/tailscale-funnel-fail" ]]; then
+			echo "status unavailable" >&2
+			exit 1
+		fi
 		if [[ -f "$dir/tailscale-funnel" ]]; then
 			cat "$dir/tailscale-funnel"
 		else
@@ -757,6 +761,37 @@ run_doctor "$REPO" \
 	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
 assert_status 0 "check 10: a disabled Funnel still passes"
 assert_out_contains "check 10: legacy mapping still passes" "legacy Dashboard 8082 mapped"
+
+# Check warns when tailscale funnel status fails instead of assuming Funnel is off.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+: >"$SCENARIO/tailscale-funnel-fail"
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_status 0 "check 10: unreadable funnel status warns rather than failing hard"
+assert_out_contains "check 10: warns on funnel status error" "could not read tailscale funnel status"
+
+# Check warns when 8443 and 9120 belong to unrelated Serve routes.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+cat >"$SCENARIO/tailscale-status" <<'EOF'
+https://clanka.example.ts.net:8443 (tailnet only)
+|-- / proxy http://127.0.0.1:1234
+https://clanka.example.ts.net:9443 (tailnet only)
+|-- / proxy http://127.0.0.1:9120
+EOF
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_status 0 "check 10: split 8443 and 9120 routes warn"
+assert_out_contains "check 10: split routes are not accepted as Webapp" "no tailscale serve mapping for the Hermes Webapp (8443 -> 9120)"
 
 # Check 11 fails for each missing or empty Hermes core input without echoing values.
 for key in CLANKA_CORE_API_KEY OPENCODE_GO_API_KEY CLANKA_CORE_WEBAPP_USERNAME \

@@ -670,20 +670,21 @@ The T-02 voice bridge serves a separate `GET /busy` endpoint returning
 `{"busy": bool, "reasons": [...]}`. Reasons come from live state: `speaking`
 (speaker floor), `listening` (microphone capture), `reply` (a voice reply turn
 in flight) and `music` (a matched Pulse stream, probed with a short timeout).
-Set `VOICE_BUSY_ADDR` (`:8789` in Compose) to enable it; empty disables it.
+Set `VOICE_BUSY_ADDR` (`127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}` in Compose)
+to enable it; empty disables it.
 
-Compose publishes only
-`127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}:8789` for that service. `/mcp`
-stays on `:8788` on the private `core-voice` network and is never published;
-`scripts/check-compose.sh` rejects any other voice host publication, including
-`0.0.0.0` and the MCP port.
+Because both voice networks (`voice-models`, `core-voice`) are `internal: true`,
+`voice` publishes zero host ports. `scripts/deploy-watch.sh` queries the running
+container's loopback `/busy` listener via `docker exec`, `/mcp` stays private on
+`:8788` over `core-voice`, and `scripts/check-compose.sh` rejects any host
+`ports:` entry on `voice` or any non-loopback `VOICE_BUSY_ADDR`.
 
-When `DEPLOY_WATCH_BUSY_URL` is unset, `scripts/deploy-watch.sh` probes the
-voice bridge first and falls back to the legacy assistant
-(`ASSISTANT_HTTP_PORT`, default 8080) only when the voice probe is
-unreachable. An explicitly empty `DEPLOY_WATCH_BUSY_URL` disables the wait, and
-an explicit URL still overrides both. Past `DEPLOY_WATCH_MAX_DEFER` minutes the
-deploy proceeds with a warning.
+When `DEPLOY_WATCH_BUSY_URL` is unset, `scripts/deploy-watch.sh` probes a
+running `voice` container's loopback `/busy` endpoint via `docker exec` first
+and falls back to the legacy assistant (`ASSISTANT_HTTP_PORT`, default 8080)
+only when no running `voice` container answers. An explicitly empty
+`DEPLOY_WATCH_BUSY_URL` disables the wait, and an explicit URL still overrides
+both. Past `DEPLOY_WATCH_MAX_DEFER` minutes the deploy proceeds with a warning.
 
 #### Backup and restore
 

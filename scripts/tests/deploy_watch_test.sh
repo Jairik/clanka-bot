@@ -63,8 +63,15 @@ compose)
 		esac
 		;;
 	ps)
+		if [[ "${1:-}" == "--status" ]]; then
+			shift 2
+		fi
 		if [[ "${1:-}" == "-q" ]]; then
-			if grep -qxF "${2:-}" "$dir/containers" 2>/dev/null; then
+			if [[ "${2:-}" == "voice" ]]; then
+				if [[ -f "$dir/voice-running" ]]; then
+					echo "cid-voice"
+				fi
+			elif grep -qxF "${2:-}" "$dir/containers" 2>/dev/null; then
 				echo "cid-${2:-}"
 			fi
 		elif [[ "${1:-}" == "--services" ]]; then
@@ -85,6 +92,14 @@ compose)
 	logs) echo "stub logs" ;;
 	*) echo "stub compose $sub" ;;
 	esac
+	;;
+exec)
+	printf 'docker-exec %s\n' "$*" >>"$dir/exec-calls"
+	if [[ -f "$dir/voice-busy-body" ]]; then
+		cat "$dir/voice-busy-body"
+		exit 0
+	fi
+	exit 1
 	;;
 inspect) echo healthy ;;
 *) echo "stub docker $cmd $*" ;;
@@ -274,6 +289,11 @@ assert_out_not_contains() {
 assert_calls_contains() {
 	local desc=$1 needle=$2
 	if grep -qF -- "$needle" "$SCENARIO/calls"; then pass; else fail "$desc: docker calls lack '$needle'"; fi
+}
+
+assert_calls_not_contains() {
+	local desc=$1 needle=$2
+	if grep -qF -- "$needle" "$SCENARIO/calls"; then fail "$desc: docker calls unexpectedly contain '$needle'"; else pass; fi
 }
 
 assert_calls_empty() {
@@ -711,13 +731,14 @@ test_voice_busy_probe_defers_by_default() {
 	advance_origin "$repo" 1200
 	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
 	WATCH_BUSY_URL="__UNSET__"
+	: >"$SCENARIO/voice-running"
 	printf '{"busy":true,"reasons":["reply"]}\n' >"$SCENARIO/voice-busy-body"
 	run_watch "$repo"
 	assert_status 0 "a busy voice bridge is not an error"
 	assert_out_contains "the voice deferral names the reason" "audio owner is busy (reply); deferring $short"
-	assert_curl_contains "the voice bridge is probed first" "127.0.0.1:8789/busy"
+	grep -qF 'http://127.0.0.1:8789/busy' "$SCENARIO/exec-calls" && pass || fail "the running voice container is probed via docker exec"
 	assert_curl_not_contains "the legacy assistant is not probed when voice answers" "127.0.0.1:8080/busy"
-	assert_calls_empty "a busy voice bridge is never restarted"
+	assert_calls_not_contains "a busy voice bridge is never restarted" "docker compose up"
 }
 
 test_idle_voice_probe_deploys_without_legacy_probe() {
@@ -726,10 +747,11 @@ test_idle_voice_probe_deploys_without_legacy_probe() {
 	new_scenario
 	advance_origin "$repo" 1200
 	WATCH_BUSY_URL="__UNSET__"
+	: >"$SCENARIO/voice-running"
 	printf '{"busy":false,"reasons":[]}\n' >"$SCENARIO/voice-busy-body"
 	run_watch "$repo"
 	assert_status 0 "an idle voice bridge deploys"
-	assert_curl_contains "the voice bridge is probed" "127.0.0.1:8789/busy"
+	grep -qF 'http://127.0.0.1:8789/busy' "$SCENARIO/exec-calls" && pass || fail "the running voice container was probed"
 	assert_curl_not_contains "the legacy fallback is not called" "127.0.0.1:8080/busy"
 	assert_calls_contains "an idle voice bridge is restarted" "docker compose up -d --no-build --remove-orphans"
 }
@@ -741,14 +763,13 @@ test_voice_probe_unreachable_falls_back_to_assistant() {
 	advance_origin "$repo" 1200
 	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
 	WATCH_BUSY_URL="__UNSET__"
-	# No voice-busy-body: curl exits 7 as if the voice profile is not running.
+	# No voice-running: falls back to curling the legacy assistant.
 	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/assistant-busy-body"
 	run_watch "$repo"
 	assert_status 0 "an unreachable voice probe is not an error"
 	assert_out_contains "the legacy deferral still works" "audio owner is busy (music); deferring $short"
-	assert_curl_contains "the voice bridge was tried" "127.0.0.1:8789/busy"
 	assert_curl_contains "the legacy assistant was tried" "127.0.0.1:8080/busy"
-	assert_calls_empty "the legacy busy report defers the deploy"
+	assert_calls_not_contains "the legacy busy report defers the deploy" "docker compose up"
 }
 
 test_both_busy_probes_unreachable_deploys() {
@@ -759,7 +780,6 @@ test_both_busy_probes_unreachable_deploys() {
 	WATCH_BUSY_URL="__UNSET__"
 	run_watch "$repo"
 	assert_status 0 "both probes unreachable is not an error"
-	assert_curl_contains "the voice bridge was tried" "127.0.0.1:8789/busy"
 	assert_curl_contains "the legacy assistant was tried" "127.0.0.1:8080/busy"
 	assert_calls_contains "unknown busy state deploys" "docker compose up -d --no-build --remove-orphans"
 }
@@ -772,10 +792,11 @@ test_voice_busy_port_can_be_overridden() {
 	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
 	WATCH_BUSY_URL="__UNSET__"
 	WATCH_VOICE_PORT=9999
-	printf '{"busy":true,"reasons":["speaking"]}\n' >"$SCENARIO/busy-body"
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["speaking"]}\n' >"$SCENARIO/voice-busy-body"
 	run_watch "$repo"
 	assert_status 0 "an overridden voice busy port is not an error"
-	assert_curl_contains "the override port is used" "127.0.0.1:9999/busy"
+	grep -qF 'http://127.0.0.1:9999/busy' "$SCENARIO/exec-calls" && pass || fail "the override port is used via docker exec"
 	assert_out_contains "the deferral still names the reason" "audio owner is busy (speaking); deferring $short"
 }
 
@@ -785,15 +806,18 @@ test_explicit_empty_busy_url_disables_the_probe() {
 	new_scenario
 	advance_origin "$repo" 1200
 	WATCH_BUSY_URL=""
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/voice-busy-body"
 	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/busy-body"
 	run_watch "$repo"
 	assert_status 0 "an explicitly disabled busy probe deploys"
-	assert_curl_not_contains "the voice bridge is not probed" "127.0.0.1:8789/busy"
+	[[ ! -s "$SCENARIO/exec-calls" ]] && pass || fail "a disabled probe never runs docker exec"
 	assert_curl_not_contains "the legacy assistant is not probed" "127.0.0.1:8080/busy"
 	assert_calls_contains "a disabled probe does not defer" "docker compose up -d --no-build --remove-orphans"
 }
 
-test_busy_deferral_is_capped() {	local repo
+test_busy_deferral_is_capped() {
+	local repo
 	repo=$(new_repo)
 	new_scenario
 	# No settle window + 120 minute cap = 7200s; this commit is older.

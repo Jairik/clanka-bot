@@ -367,8 +367,14 @@ check_tailscale() {
 		return
 	fi
 
-	local funnel_out serve_out
-	funnel_out="$(tailscale funnel status 2>&1 || true)"
+	local funnel_out serve_out funnel_rc=0
+	funnel_out="$(tailscale funnel status 2>&1)" || funnel_rc=$?
+	if ((funnel_rc != 0)); then
+		check_warn 10 "tailscale serve mapping" \
+			"could not read tailscale funnel status (exit $funnel_rc)" \
+			"verify tailscaled is reachable and run: tailscale funnel status"
+		return
+	fi
 	if grep -qiE 'funnel[[:space:]]+(on|enabled)' <<<"$funnel_out" ||
 		{ grep -qi 'funnel' <<<"$funnel_out" && grep -qi '[[:space:]]proxy[[:space:]]' <<<"$funnel_out"; }; then
 		check_fail 10 "tailscale serve mapping" "tailscale Funnel is enabled; a public route exposes the Pi without tailnet identity" \
@@ -377,7 +383,12 @@ check_tailscale() {
 	fi
 
 	serve_out="$(tailscale serve status 2>&1 || true)"
-	if grep -q '8443' <<<"$serve_out" && grep -q '9120' <<<"$serve_out"; then
+	if awk '
+		/^https?:\/\/[^[:space:]]*:8443([[:space:]]|$)/ { in8443=1; next }
+		/^https?:\/\// { in8443=0 }
+		in8443 && /proxy[[:space:]]+https?:\/\/(127\.0\.0\.1|localhost):9120([[:space:]\/]|$)/ { found=1; exit 0 }
+		END { exit(found ? 0 : 1) }
+	' <<<"$serve_out"; then
 		check_ok 10 "tailscale serve mapping" "Hermes Webapp 8443 -> 127.0.0.1:9120"
 	elif grep -q '8082' <<<"$serve_out"; then
 		check_ok 10 "tailscale serve mapping" "legacy Dashboard 8082 mapped"

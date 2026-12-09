@@ -112,15 +112,25 @@ compose)
 	case "$sub" in
 	config) cat "$dir/config.json" ;;
 	ps)
-		if [[ -f "$dir/core-running" ]]; then echo "cid-core"; fi
+		svc="${*: -1}"
+		case "$svc" in
+		assistant)
+			if [[ -f "$dir/assistant-running" ]]; then echo "cid-assistant"; fi
+			;;
+		core)
+			if [[ -f "$dir/core-running" || -f "$dir/core-restarting" ]]; then echo "cid-core"; fi
+			;;
+		esac
 		;;
 	stop)
-		rm -f "$dir/core-running"
-		echo "stopped core" >>"$dir/lifecycle"
+		svc="${1:-core}"
+		rm -f "$dir/${svc}-running" "$dir/${svc}-restarting"
+		echo "stopped $svc" >>"$dir/lifecycle"
 		;;
 	start)
-		: >"$dir/core-running"
-		echo "started core" >>"$dir/lifecycle"
+		svc="${1:-core}"
+		: >"$dir/${svc}-running"
+		echo "started $svc" >>"$dir/lifecycle"
 		;;
 	*) echo "stub compose $sub" ;;
 	esac
@@ -162,16 +172,25 @@ run)
 		exit 2
 	}
 	vdir="$dir/volumes/$vol"
-	if [[ "$cmdstr" == "tar -x"*" -C /data"* ]]; then
+	if [[ "$cmdstr" == *"tar -xzf - -C"* ]]; then
 		mkdir -p "$vdir"
 		stdin_file="$(mktemp "$dir/stdin.XXXXXX")"
 		cat >"$stdin_file"
-		if [[ "$cmdstr" == *"-xzf"* ]]; then
-			tar -xzf "$stdin_file" -C "$vdir" || exit 2
-		else
-			tar -xf "$stdin_file" -C "$vdir" || exit 2
+		stage="$vdir/.clanka-restore.stub"
+		rm -rf "$stage"
+		mkdir -p "$stage"
+		if ! tar -xzf "$stdin_file" -C "$stage"; then
+			rm -rf "$stage" "$stdin_file"
+			exit 2
 		fi
 		rm -f "$stdin_file"
+		for entry in "$stage"/* "$stage"/.[!.]* "$stage"/..?*; do
+			[[ -e "$entry" || -L "$entry" ]] || continue
+			base="$(basename "$entry")"
+			rm -rf "$vdir/$base"
+			mv "$entry" "$vdir/$base"
+		done
+		rmdir "$stage"
 		printf '%s\n' "$cmdstr" >"$dir/restore-cmd"
 		echo "chown -R 10000:10000 /data" >>"$dir/restore-actions"
 		if [[ -f "$vdir/.env" ]]; then
@@ -447,8 +466,8 @@ test_restore_writes_the_volume_and_permissions() {
 	[[ -f "$SCENARIO/restored" ]] && pass || fail "the restore container did not run"
 	[[ "$(cat "$SCENARIO/env-mode" 2>/dev/null)" == "600" ]] && pass || fail "/data/.env was not mode 0600"
 	assert_calls_contains "restore extracts into the target volume" "testproj_hermes-home:/data"
-	assert_calls_contains "restore chowns to the hermes user" "chown -R 10000:10000 /data"
-	assert_calls_contains "restore forces the durable env mode" "chmod 0600 /data/.env"
+	assert_calls_contains "restore chowns to the hermes user" "chown -R 10000:10000"
+	assert_calls_contains "restore forces the durable env mode" "chmod 0600"
 	assert_out_not_contains "restore does not print the secret" "$SECRET"
 }
 
@@ -501,6 +520,46 @@ test_age_restore_requires_an_identity() {
 	[[ -f "$SCENARIO/volumes/testproj_hermes-home/marker.txt" ]] && pass || fail "the age restore did not extract"
 }
 
+test_corrupt_restore_leaves_existing_files_untouched() {
+	local bad="$TMP/truncated.tar.gz"
+	new_scenario
+	make_volume hermes-home
+	printf 'original-data\n' >"$SCENARIO/volumes/testproj_hermes-home/keep.txt"
+	rm -f "$SCENARIO/core-running"
+	printf 'not-a-valid-gzip-archive' >"$bad"
+	run_backup --project testproj --restore "$bad" --volume hermes-home
+	assert_nonzero "restoring a corrupt archive fails"
+	[[ "$(cat "$SCENARIO/volumes/testproj_hermes-home/keep.txt")" == "original-data" ]] && pass ||
+		fail "corrupt restore must leave existing volume files untouched"
+	assert_calls_not_contains "corrupt archive fails before launching restore container" "tar -xzf - -C"
+}
+
+test_include_legacy_stops_and_restarts_running_assistant() {
+	local out
+	new_scenario
+	make_volume hermes-home
+	make_volume assistant-data
+	: >"$SCENARIO/assistant-running"
+	out="$TMP/legacy-stop.tar.gz"
+	run_backup --project testproj --out "$out" --include-legacy
+	assert_status 0 "legacy backup with running assistant succeeds"
+	assert_calls_order "assistant stops before assistant-data snapshot" "compose stop assistant" "run vol=testproj_assistant-data"
+	assert_calls_order "assistant restarts after assistant-data snapshot" "run vol=testproj_assistant-data" "compose start assistant"
+}
+
+test_restore_refuses_restarting_core() {
+	local out
+	new_scenario
+	make_volume hermes-home
+	out="$TMP/restarting.tar.gz"
+	run_backup --project testproj --out "$out"
+	rm -f "$SCENARIO/core-running"
+	: >"$SCENARIO/core-restarting"
+	run_backup --project testproj --restore "$out" --volume hermes-home
+	assert_nonzero "restore refuses a restarting core"
+	assert_out_contains "running/restarting refusal is named" "core is running"
+}
+
 run_test() {
 	local name=$1
 	printf '== %s\n' "$name"
@@ -523,6 +582,9 @@ run_test test_restore_writes_the_volume_and_permissions
 run_test test_restore_accepts_a_full_docker_volume_name
 run_test test_corrupt_snapshot_fails_without_an_archive
 run_test test_age_restore_requires_an_identity
+run_test test_corrupt_restore_leaves_existing_files_untouched
+run_test test_include_legacy_stops_and_restarts_running_assistant
+run_test test_restore_refuses_restarting_core
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

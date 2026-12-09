@@ -146,5 +146,5 @@ t05-test: ## Build core and run the local T-05 access/isolation fixtures.
 	CORE_IMAGE=clanka/core:dev bash scripts/tests/t05_access_test.sh
 
 t06-rehearsal: ## Disposable backup/smoke/rollback rehearsal (Docker; never the Pi).
-	GIT_SHA=dev CLANKA_TAG_CORE=dev docker compose build core
-	CORE_IMAGE=clanka/core:dev bash scripts/tests/t06_rehearsal_test.sh
+	GIT_SHA=dev CLANKA_TAG_CORE=dev CLANKA_TAG_VOICE=dev docker compose build core voice
+	CORE_IMAGE=clanka/core:dev VOICE_IMAGE=clanka/voice:dev bash scripts/tests/t06_rehearsal_test.sh

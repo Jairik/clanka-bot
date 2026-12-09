@@ -38,6 +38,7 @@ RESTORE_VOLUME=""
 CONFIG_JSON=""
 PROJECT_NAME=""
 CORE_STOPPED=0
+ASSISTANT_STOPPED=0
 CURRENT_TMP=""
 CREATED_ARCHIVES=()
 
@@ -166,7 +167,7 @@ core_image() {
 	cid="$(compose ps -a -q core 2>/dev/null | head -n 1 || true)"
 	if [[ -n "$cid" ]]; then
 		img="$(docker inspect -f '{{.Image}}' "$cid" 2>/dev/null || true)"
-		if [[ -n "$img" && "$img" != *"stub docker"* ]]; then
+		if [[ -n "$img" ]] && docker image inspect "$img" >/dev/null 2>&1; then
 			printf '%s\n' "$img"
 			return 0
 		fi
@@ -179,8 +180,17 @@ print(image)
 ' <<<"$CONFIG_JSON"
 }
 
+service_active() {
+	local svc=$1
+	[[ -n "$(compose ps --status running --status restarting -q "$svc" 2>/dev/null || true)" ]]
+}
+
 core_running() {
-	[[ -n "$(compose ps --status running -q core 2>/dev/null || true)" ]]
+	service_active core
+}
+
+assistant_running() {
+	service_active assistant
 }
 
 restart_core() {
@@ -190,6 +200,17 @@ restart_core() {
 			log "started core"
 		else
 			printf 'backup: warning: could not restart core; run: docker compose start core\n' >&2
+		fi
+	fi
+}
+
+restart_assistant() {
+	if [[ "$ASSISTANT_STOPPED" -eq 1 ]]; then
+		ASSISTANT_STOPPED=0
+		if compose start assistant >/dev/null 2>&1; then
+			log "started assistant"
+		else
+			printf 'backup: warning: could not restart assistant; run: docker compose start assistant\n' >&2
 		fi
 	fi
 }
@@ -204,6 +225,7 @@ cleanup_archives() {
 on_exit() {
 	local status=$?
 	restart_core
+	restart_assistant
 	[[ -n "$CURRENT_TMP" ]] && rm -f -- "$CURRENT_TMP" 2>/dev/null || true
 	if ((status != 0)); then
 		cleanup_archives
@@ -290,6 +312,11 @@ backup_main() {
 	backup_volume hermes-home "$out"
 
 	if [[ "$INCLUDE_LEGACY" -eq 1 ]]; then
+		if [[ "$NO_STOP" -ne 1 ]] && assistant_running; then
+			log "stopping assistant for a consistent legacy SQLite snapshot"
+			compose stop assistant >/dev/null || die "could not stop assistant"
+			ASSISTANT_STOPPED=1
+		fi
 		for key in $LEGACY_VOLUMES; do
 			if ! docker volume inspect "$(volume_name "$key")" >/dev/null 2>&1; then
 				log "skipping $key (volume not present)"
@@ -298,6 +325,7 @@ backup_main() {
 			archive="$(dirname "$out")/${key}-${STAMP}${suffix}"
 			backup_volume "$key" "$archive"
 		done
+		restart_assistant
 	fi
 
 	restart_core
@@ -305,9 +333,20 @@ backup_main() {
 }
 
 restore_main() {
-	local out volume image cmd
+	local volume image cmd encrypted=0
 	[[ -f "$RESTORE_ARCHIVE" ]] || die "archive not found: $RESTORE_ARCHIVE"
 	[[ -n "$RESTORE_VOLUME" ]] || die "--restore needs --volume"
+	if [[ "$RESTORE_ARCHIVE" == *.age ]]; then
+		encrypted=1
+		[[ -n "${AGE_IDENTITY_FILE:-}" ]] ||
+			die "restoring an encrypted archive requires AGE_IDENTITY_FILE"
+		[[ -f "$AGE_IDENTITY_FILE" ]] || die "AGE_IDENTITY_FILE not found"
+	fi
+
+	# Validate the archive before touching the target volume so a corrupt or
+	# truncated file cannot damage existing data.
+	verify_archive "$RESTORE_ARCHIVE" "$encrypted"
+
 	resolve_project
 	volume="$RESTORE_VOLUME"
 	case " $COMPOSE_VOLUMES " in
@@ -334,12 +373,28 @@ restore_main() {
 			die "could not create volume $volume"
 	fi
 
-	cmd='tar -xzf - -C /data && chown -R 10000:10000 /data && if [ -f /data/.env ]; then chmod 0600 /data/.env; fi'
+	# Extract into a sibling staging directory first and swap only after tar,
+	# chown and mode enforcement succeed so a failed extract never overwrites
+	# existing files in /data.
+	cmd='set -eu
+stage="/data/.clanka-restore.$$"
+rm -rf "$stage"
+mkdir -p "$stage"
+trap "rm -rf \"$stage\"" EXIT
+tar -xzf - -C "$stage"
+chown -R 10000:10000 "$stage"
+if [ -f "$stage/.env" ]; then chmod 0600 "$stage/.env"; fi
+for entry in "$stage"/* "$stage"/.[!.]* "$stage"/..?*; do
+	[ -e "$entry" ] || [ -L "$entry" ] || continue
+	base="$(basename "$entry")"
+	rm -rf "/data/$base"
+	mv "$entry" "/data/$base"
+done
+rmdir "$stage"
+chown 10000:10000 /data
+trap - EXIT'
 	log "restoring $RESTORE_ARCHIVE into $volume"
-	if [[ "$RESTORE_ARCHIVE" == *.age ]]; then
-		[[ -n "${AGE_IDENTITY_FILE:-}" ]] ||
-			die "restoring an encrypted archive requires AGE_IDENTITY_FILE"
-		[[ -f "$AGE_IDENTITY_FILE" ]] || die "AGE_IDENTITY_FILE not found"
+	if [[ "$encrypted" -eq 1 ]]; then
 		age --decrypt --identity "$AGE_IDENTITY_FILE" "$RESTORE_ARCHIVE" |
 			docker run --rm -i --network none --user 0:0 -v "$volume:/data" --entrypoint sh "$image" -c "$cmd" ||
 			die "restore failed"

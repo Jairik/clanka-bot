@@ -17,8 +17,9 @@
 #     socket, D-Bus, Pulse socket or device, publishes only loopback ports,
 #     joins only the four core networks, and receives no other service's
 #     credential
-#   - the voice bridge publishes only its loopback busy probe (:8789); /mcp on
-#     :8788 never leaves the private core-voice network
+#   - the voice bridge publishes zero host ports (both its networks stay
+#     internal: true); /mcp stays on :8788 on core-voice and /busy stays
+#     container-loopback only (127.0.0.1:8789) for deploy-watch docker exec
 #
 # The compose file is expected to keep the flat layout used here: top-level
 # `services:` with two-space service keys. Keys may carry a trailing comment.
@@ -61,7 +62,6 @@ CORE_ONLY_ENV="OPENCODE_GO_API_KEY CLANKA_CORE_API_KEY CLANKA_CORE_WEBAPP_USERNA
 SHARED_ENV_RESERVATIONS="LIGHTS_MCP_TOKEN:core,lights VOICE_MCP_TOKEN:core,voice"
 VOICE_SERVICE="voice"
 VOICE_MCP_PORT=8788
-VOICE_BUSY_PORT=8789
 
 FAILURES=0
 WARNINGS=0
@@ -872,34 +872,26 @@ check_credential_boundaries() {
 	done < <(service_names)
 }
 
-# The voice bridge's speaker MCP stays on the private core-voice network. Its
-# only host publication is the deploy-watcher status probe, and that must stay
-# on loopback. A bare/0.0.0.0 entry or a publication of /mcp (:8788) would widen
-# speaker control past the bearer and the internal link.
+# The voice bridge stays on internal-only networks (voice-models, core-voice)
+# with zero host port publications. Docker cannot publish ports when all
+# attached networks are internal, and publishing /mcp (:8788) would widen
+# speaker control. The /busy probe must stay explicitly bound to container
+# loopback (127.0.0.1:<port>) so deploy-watch can query it via `docker exec`.
 check_voice_publications() {
-	local block ports count=0 value
+	local block busy_addr
 	block="$(service_block "$VOICE_SERVICE")"
 	[[ -n "$block" ]] || return
 
-	ports="$(list_values ports "$block")"
-	if [[ -z "$ports" ]]; then
-		fail "voice: the loopback busy publication (:${VOICE_BUSY_PORT}) is required so deploy-watch can defer maintenance"
+	if [[ "$(key_count ports "$block")" -ne 0 ]]; then
+		fail "voice: must not publish host ports (both voice networks are internal: true, and /mcp :$VOICE_MCP_PORT must stay private)"
+	fi
+	if ! environment_has_key VOICE_BUSY_ADDR "$block"; then
+		fail "voice: VOICE_BUSY_ADDR must be configured to 127.0.0.1:<port> so deploy-watch can defer maintenance"
 		return
 	fi
-	while IFS= read -r value; do
-		[[ -n "$value" ]] || continue
-		count=$((count + 1))
-		if [[ "$value" != 127.0.0.1:* ]]; then
-			fail "voice: host publication must bind 127.0.0.1, found '$value'"
-		fi
-		case "$value" in
-		*:"$VOICE_BUSY_PORT") ;;
-		*:"$VOICE_MCP_PORT") fail "voice: /mcp (:$VOICE_MCP_PORT) must never be published; publish only the loopback busy port (:$VOICE_BUSY_PORT)" ;;
-		*) fail "voice: unexpected host publication '$value'; only the loopback busy port (:$VOICE_BUSY_PORT) may be published" ;;
-		esac
-	done <<<"$ports"
-	if ((count != 1)); then
-		fail "voice: publish exactly one loopback busy port (:$VOICE_BUSY_PORT), found $count"
+	busy_addr="$(unquote "$(environment_value VOICE_BUSY_ADDR "$block")")"
+	if [[ "$busy_addr" != 127.0.0.1:* ]]; then
+		fail "voice: VOICE_BUSY_ADDR must bind container loopback 127.0.0.1:<port>, found '${busy_addr:-<non-block-or-empty>}'"
 	fi
 }
 

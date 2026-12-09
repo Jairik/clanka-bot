@@ -18,12 +18,12 @@ volume definitions remain in place.
 | `go -C voice test -race ./...` | Passed: all 12 voice packages with tests, including the new `internal/busy` package. |
 | `go -C voice vet ./...` | Passed with no output. |
 | `bash scripts/check-compose.sh` | `check: OK (12 service(s), 0 warning(s))`. |
-| `bash scripts/tests/check_compose_test.sh` | 166 passed, 0 failed (adds the voice loopback busy/MCP publication rules). |
-| `bash scripts/tests/smoke_test.sh` | 55 passed, 0 failed. |
+| `bash scripts/tests/check_compose_test.sh` | 167 passed, 0 failed (enforces zero host ports on `voice` and explicit container-loopback `VOICE_BUSY_ADDR`). |
+| `bash scripts/tests/smoke_test.sh` | 56 passed, 0 failed (includes Compose-compatible quoted/inline-comment `.env` parsing). |
 | `bash scripts/tests/deploy_test.sh` | 152 passed, 0 failed. |
-| `bash scripts/tests/deploy_watch_test.sh` | 162 passed, 0 failed (adds the voice-first busy probe chain). |
-| `bash scripts/tests/doctor_test.sh` | All 109 tests passed. |
-| `bash scripts/tests/backup_test.sh` | 68 passed, 0 failed. |
+| `bash scripts/tests/deploy_watch_test.sh` | 160 passed, 0 failed (probes running `voice` container `/busy` via `docker exec`, falls back to legacy `:8080/busy`). |
+| `bash scripts/tests/doctor_test.sh` | All 113 tests passed (includes unreadable Funnel status warning and per-stanza `8443 -> 9120` Serve matching). |
+| `bash scripts/tests/backup_test.sh` | 76 passed, 0 failed (includes atomic staged restore, corrupt-archive preservation, `restarting` core refusal, and legacy `assistant` stop/start). |
 | `bash scripts/tests/voice_staging_test.sh` | Voice staging handoff, rollback, and failure checks passed. |
 | `bash scripts/tests/prune_images_test.sh` | 123 passed, 0 failed. |
 | `bash scripts/tests/check_dockerignore_test.sh` | 48 passed, 0 failed, 0 skipped. |
@@ -68,14 +68,17 @@ with uid/gid `10000:10000` and `/data/.env` mode 0600.
 
 `voice/internal/busy` serves `GET /busy` with `{"busy": bool, "reasons": [...]}`
 using `speaking`, `listening`, `reply` and `music`, matching the parser in
-`scripts/deploy-watch.sh`. Compose sets `VOICE_BUSY_ADDR: ":8789"` and publishes
-only `127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}:8789`; `/mcp` remains on
-`:8788` on the private `core-voice` network. The checker rejects `0.0.0.0`, a
-bare port, the MCP port and extra voice publications.
+`scripts/deploy-watch.sh`. Because both voice networks (`voice-models`,
+`core-voice`) are `internal: true`, Docker cannot publish host ports on `voice`;
+Compose sets `VOICE_BUSY_ADDR: "127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}"`
+with zero host `ports:`, and `/mcp` remains on `:8788` on the private
+`core-voice` network. The checker rejects any host `ports:` on `voice` and any
+non-loopback `VOICE_BUSY_ADDR`.
 
-Unset `DEPLOY_WATCH_BUSY_URL` probes the voice bridge first and falls back to
-the legacy assistant only when the voice probe is unreachable. Explicit empty
-still disables the wait, and an explicit URL still overrides both.
+Unset `DEPLOY_WATCH_BUSY_URL` probes a running `voice` container's loopback
+`/busy` endpoint via `docker exec` first and falls back to the legacy assistant
+only when no running `voice` container answers. Explicit empty still disables
+the wait, and an explicit URL still overrides both.
 
 ## Disposable T-06 rehearsal
 
@@ -102,6 +105,8 @@ t06-rehearsal: core is running the <synthetic-revision-A> revision image
 t06-rehearsal: two-revision rollback switched A -> B -> A with --no-build
 t06-rehearsal: the rollback left every legacy volume untouched
 t06-rehearsal: smoke passed after the rollback
+t06-rehearsal: corrupt restore failed before modifying existing hermes-home data
+t06-rehearsal: voice container serves container-loopback /busy via docker exec with zero host ports on internal networks
 t06-rehearsal: all disposable T-06 rehearsal checks passed
 ```
 
@@ -117,6 +122,11 @@ The rehearsal proved, in order:
    the read-only legacy backup, and stayed byte-identical across two local
    SHA-tagged `core` revisions switched with `--no-build` (A → B → A) while
    `hermes-home` kept its marker.
+4. Attempting to restore a corrupt archive failed before modifying the existing
+   `hermes-home` marker.
+5. The real `clanka/voice:dev` image started on the internal-only Compose
+   networks with zero host `PortBindings` and answered `{"busy":false,"reasons":[]}`
+   on container-loopback `127.0.0.1:8789/busy` via `docker exec`.
 
 Every container, network, volume and rehearsal image was removed on exit. The
 default Compose project, real named volumes, the Pi and the tailnet were never
@@ -124,10 +134,22 @@ touched.
 
 ## Independent verification
 
-Fresh independent verification returned `PASS+NOTES`:
-
-- Reproduced all Go (`voice` 12 packages + vet), Compose (`check-compose.sh` 12 services, `check_compose_test.sh` 166/166), shell (`smoke_test` 55/55, `deploy_test` 152/152, `deploy_watch_test` 162/162, `doctor_test` 109/109, `backup_test` 68/68, `voice_staging`, `prune_images` 123/123), Python (`scripts/tests` 70/70 with `yaml`/`ruamel` blocked, `core/tests` 14/14, `mcp/lights/tests` 15/15), `make test`, `make t05-test`, and `make t06-rehearsal` checks with zero blocking defects and clean shellcheck/tree state.
-- Non-blocking notes recorded for follow-up before T-06b: `backup.sh --include-legacy` does not stop a running legacy `assistant` before snapshotting `assistant-data` (SQLite tear risk); `core_running` only checks `running` (not `restarting`); restore is overlay-only (non-atomic); `core_image()` includes a test-stub guard string; `smoke.sh` verifies health/auth/models only (end-to-end model + SearXNG turn stays in T-06b).
+- Stage A round 1 returned `PASS+NOTES`; partial interrogation (before Codex
+  usage limit) surfaced four concrete defects: `voice` host ports on
+  internal-only networks, non-atomic restore + legacy SQLite stop/start,
+  inline `.env` comments in `smoke.sh`, and `doctor.sh` Funnel error / Serve
+  stanza matching.
+- Round 2 caught a leaked rehearsal `voice` container (cleanup missing
+  `--profile '*'`) and `volumes: !reset` dropping `voice-state:/data`; both
+  were fixed (`--profile '*'` + `volumes: !override` + `/data` mount assertion).
+- Round 3 returned `PASS+NOTES`: reproduced `check-compose.sh` (12 services, 0
+  warnings), `check_compose_test.sh` (167/167), `smoke_test.sh` (56/56),
+  `deploy_watch_test.sh` (160/160), `doctor_test.sh` (113/113), `backup_test.sh`
+  (76/76), `docker compose config -q`, and `make t06-rehearsal` with zero leaked
+  containers, networks, volumes, or images. Non-blocking pre-existing note:
+  `shellcheck -S warning` flags two pre-existing `SC2337` warnings in
+  `scripts/check-compose.sh` (`grep -vE ... | grep -qE ...`); the other four
+  scripts are clean.
 
 ## Remaining gates for T-06b
 

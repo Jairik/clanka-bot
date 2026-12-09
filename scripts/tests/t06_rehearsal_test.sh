@@ -15,6 +15,7 @@ umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE="${CORE_IMAGE:-clanka/core:dev}"
+VOICE_IMAGE="${VOICE_IMAGE:-clanka/voice:dev}"
 PROJECT="t06-rehearsal-$$-$RANDOM"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/t06-rehearsal.XXXXXX")"
 COMPOSE=()
@@ -63,10 +64,10 @@ fail() {
 }
 
 cleanup() {
-	compose down --remove-orphans >/dev/null 2>&1 || true
+	compose --profile '*' down --remove-orphans >/dev/null 2>&1 || true
 	docker volume rm "${PROJECT}_hermes-home" "${PROJECT}_hermes-workspace" \
 		"${PROJECT}_assistant-data" "${PROJECT}_assistant-voices" \
-		"${PROJECT}_assistant-samples" >/dev/null 2>&1 || true
+		"${PROJECT}_assistant-samples" "${PROJECT}_voice-state" >/dev/null 2>&1 || true
 	docker image rm "clanka/core:$REV_A" "clanka/core:$REV_B" >/dev/null 2>&1 || true
 	rm -rf "$WORK"
 }
@@ -86,6 +87,8 @@ unset CLANKA_CORE_API_KEY OPENCODE_GO_API_KEY VOICE_MCP_TOKEN LIGHTS_MCP_TOKEN \
 
 docker image inspect "$IMAGE" >/dev/null 2>&1 ||
 	fail "missing $IMAGE; run: make t06-rehearsal"
+docker image inspect "$VOICE_IMAGE" >/dev/null 2>&1 ||
+	fail "missing $VOICE_IMAGE; run: make t06-rehearsal"
 
 cat >"$WORK/compose.env" <<EOF
 GIT_SHA=dev
@@ -342,5 +345,61 @@ smoke "$API_KEY" "$WORK/smoke-rollback.log" || {
 	fail "smoke failed after the rollback"
 }
 pass "smoke passed after the rollback"
+
+# 5. Corrupt restore leaves existing hermes-home files untouched.
+compose stop core >/dev/null
+printf 'corrupt-archive-bytes' >"$WORK/corrupt.tar.gz"
+if CLANKA_TAG_CORE="$REV_A" bash "$ROOT/scripts/backup.sh" --project "$PROJECT" \
+	--restore "$WORK/corrupt.tar.gz" --volume hermes-home >"$WORK/corrupt-restore.log" 2>&1; then
+	fail "corrupt archive restore unexpectedly succeeded"
+fi
+start_core "$REV_A"
+marker_present || fail "corrupt restore damaged the existing marker in hermes-home"
+pass "corrupt restore failed before modifying existing hermes-home data"
+
+# 6. Voice container serves container-loopback /busy with zero host port
+# publications on internal-only networks (the exact deploy-watch docker exec path).
+cat >"$WORK/voice-busy-override.yml" <<EOF
+services:
+  voice:
+    profiles: !reset []
+    image: $VOICE_IMAGE
+    depends_on: !reset []
+    volumes: !override
+      - voice-state:/data
+    environment:
+      VOICE_MIC: "false"
+      VOICE_SINK: "null"
+      VOICE_DUCK: "false"
+      VOICE_MCP_TOKEN: "t06-voice-mcp-token-at-least-16-bytes"
+      VOICE_HERMES_API_KEY: "$API_KEY"
+EOF
+docker compose --project-name "$PROJECT" --project-directory "$ROOT" \
+	--env-file "$WORK/compose.env" -f "$ROOT/docker-compose.yml" -f "$WORK/voice-busy-override.yml" \
+	up -d --no-build --no-deps voice >/dev/null || fail "disposable voice container failed to start"
+VOICE_CID="$(compose --profile voice ps -q voice | head -n 1)"
+[[ -n "$VOICE_CID" ]] || fail "voice container ID missing"
+python3 - "$VOICE_CID" <<'PY' || fail "voice container bindings or /data mount violate policy"
+import json, subprocess, sys
+data = json.loads(subprocess.check_output(["docker", "inspect", sys.argv[1]], text=True))[0]
+bindings = data["HostConfig"].get("PortBindings") or {}
+assert bindings == {}, f"expected zero host PortBindings on voice, got {bindings}"
+mounts = {m["Destination"] for m in data.get("Mounts") or []}
+assert "/data" in mounts, f"expected voice-state:/data mount on voice, got {mounts}"
+PY
+busy_json=""
+for _ in $(seq 1 30); do
+	if busy_json="$(docker exec "$VOICE_CID" wget -q -T 3 -O - http://127.0.0.1:8789/busy 2>/dev/null)"; then
+		break
+	fi
+	sleep 1
+done
+[[ -n "$busy_json" ]] || fail "voice container-loopback /busy did not answer via docker exec"
+python3 - "$busy_json" <<'PY' || fail "voice /busy payload did not match deploy-watch schema: $busy_json"
+import json, sys
+payload = json.loads(sys.argv[1])
+assert payload == {"busy": False, "reasons": []}, payload
+PY
+pass "voice container serves container-loopback /busy via docker exec with zero host ports on internal networks"
 
 pass "all disposable T-06 rehearsal checks passed in project $PROJECT"

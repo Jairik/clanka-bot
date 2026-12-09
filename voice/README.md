@@ -81,8 +81,9 @@ music once they acquire it. A wake interrupts the current unit before its earcon
 
 ## Deploy status endpoint
 
-`VOICE_BUSY_ADDR` (Compose: `:8789`) enables a listener separate from the MCP
-server. It serves only `GET /busy`:
+`VOICE_BUSY_ADDR` (Compose: `127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}`) enables
+a container-loopback listener separate from the MCP server. It serves only
+`GET /busy`:
 
 ```json
 {"busy": true, "reasons": ["speaking", "reply", "music"]}
@@ -90,10 +91,10 @@ server. It serves only `GET /busy`:
 
 The reasons are `speaking` (speaker floor), `listening` (microphone capture),
 `reply` (a reply turn in flight) and `music` (a matched Pulse stream, probed
-with a short timeout). `scripts/deploy-watch.sh` uses it to defer a restart
-while audio work is active. `/mcp` stays on `VOICE_MCP_ADDR` (`:8788`) on the
-private `core-voice` network; Compose publishes only the busy port, on
-`127.0.0.1`. An empty `VOICE_BUSY_ADDR` disables the listener.
+with a short timeout). `scripts/deploy-watch.sh` queries it via `docker exec`
+while `voice` runs, keeping both voice networks `internal: true` with zero host
+port publications. `/mcp` stays on `VOICE_MCP_ADDR` (`:8788`) on the private
+`core-voice` network. An empty `VOICE_BUSY_ADDR` disables the listener.
 
 ## Reply streaming and timing
 

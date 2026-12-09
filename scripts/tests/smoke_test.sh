@@ -368,14 +368,15 @@ test_network_failure_fails() {
 test_quoted_env_values_are_read() {
 	new_scenario
 	cat >"$SCENARIO/.env" <<EOF
-CLANKA_CORE_API_KEY="$SECRET"
-CLANKA_CORE_WEBAPP_USERNAME="owner"
-CLANKA_CORE_WEBAPP_PASSWORD="synthetic password with spaces"
-CLANKA_CORE_WEBAPP_SECRET="synthetic-secret"
+CLANKA_CORE_API_KEY="$SECRET" # operator inline comment
+CLANKA_CORE_WEBAPP_USERNAME="owner" # comment
+CLANKA_CORE_WEBAPP_PASSWORD="synthetic#password with spaces" # trailing comment
+CLANKA_CORE_WEBAPP_SECRET='synthetic-secret' # single quoted
 EOF
 	run_smoke "$SCENARIO/.env"
-	assert_status 0 "quoted env values pass"
+	assert_status 0 "quoted env values with inline comments pass"
 	assert_out_contains "Webapp was checked" "smoke: ok webapp auth"
+	assert_out_not_contains "secret never leaks" "$SECRET"
 }
 
 run_test() {

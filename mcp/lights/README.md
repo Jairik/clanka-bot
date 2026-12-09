@@ -1,0 +1,61 @@
+# lights
+
+One resident Bleak process that drives the saved BLE controllers for Hermes.
+It replaces the Go assistant's per-write Python helper with the same wire
+protocols and the same saved-device model.
+
+## Why a service
+
+The legacy helper was already long-lived, but it was spawned and supervised by
+the Go assistant. T-04 removes the Go tools, so the BLE work needs its own
+home: one process keeps the BlueZ clients connected, and a small MCP endpoint
+exposes only two operations to Hermes.
+
+## Surface
+
+| Tool | Purpose |
+| --- | --- |
+| `lights_list` | Names, protocols and the last transport outcome. Addresses stay out of tool results. |
+| `lights_set` | `power` (`on`/`off`), `color` (`#rrggbb`), `brightness` (`0`-`100`), `mode` (`rainbow`/`pulse`/`strobe`); `device` is a saved name or omitted for all. |
+
+There is deliberately no scan tool. A model cannot enumerate nearby devices or
+reach an address that is not in the configured list.
+
+The HTTP endpoint is a stateless Streamable HTTP MCP implementation with a
+bearer token of at least 16 bytes. Compose publishes no port; only `core`
+joins the internal `core-lights` network. A missing token leaves the MCP
+endpoint disabled while `/healthz` stays green, so a non-BLE deploy does not
+flap.
+
+## Configuration
+
+| Variable | Meaning |
+| --- | --- |
+| `LIGHTS_MCP_TOKEN` | Required service-local bearer (16+ bytes). |
+| `LIGHTS_DEVICES` | JSON array of `{address, name, protocol}`. `protocol` is `lotus` or `happy`; at most 20; canonical `AA:BB:...` addresses. |
+| `LIGHTS_IDLE_SECONDS` | Drop an idle client after this many seconds (default 60). |
+| `LIGHTS_MCP_ADDR` | Listen address, default `:8790`. |
+
+Copy the legacy `lights.devices` setting into `CLANKA_LIGHTS_DEVICES` in the
+private Compose `.env`; see `.env.example`. The container mounts the host
+BlueZ system bus and runs as the same host UID the legacy assistant used. The
+Compose policy allows that mount only for `assistant` and `lights`.
+
+## Protocol parity
+
+The encoders are a direct port of `assistant/internal/lights/protocol.go` and
+are pinned by the same byte vectors in `tests/test_lights.py`. The HappyLighting
+brightness write still scales the last colour, and a fresh process with no
+known colour sends grey, matching the old cold-start behaviour. Colour
+memory is in-process only; the legacy settings row was not copied, so a restart
+forgets it.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s mcp/lights/tests -p 'test_*.py'
+```
+
+The tests use fake Bleak clients: two writes reuse one connection, a lost link
+reconnects once, an idle connection is dropped, and the MCP bearer and tool
+filter are enforced.

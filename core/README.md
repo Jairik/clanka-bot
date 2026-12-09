@@ -113,6 +113,35 @@ Hermes's `webapp.public_url` setting.
 The pinned image's docs, not the v0.23.3 spike, are the source for these;
 `docs/evidence/t01-hermes-core.md` records the live checks.
 
+## Integrations (T-04)
+
+The core image carries no integration credential. `core/provision.py` turns
+the private `CLANKA_*` opt-ins into durable settings on each boot:
+
+- **GitHub**: `mcp_servers.github` calls the official hosted
+  `https://api.githubcopilot.com/mcp/readonly` endpoint with
+  `X-MCP-Readonly: true` and a fixed `X-MCP-Tools` read list. Hermes registers
+  only that same list. The fine-grained token is written to
+  `$HERMES_HOME/.env` as `GITHUB_MCP_TOKEN`; the config holds
+  `Bearer ${GITHUB_MCP_TOKEN}`.
+- **Spotify**: the official plugin at catalog revision
+  `f814c83d070944b376f16b20379867d64cef3d4b` is vendored under
+  `core/plugins/spotify`. With `CLANKA_SPOTIFY_ENABLED=true` it is seeded once
+  into `$HERMES_HOME/plugins/spotify` (an existing tree wins) and the
+  `spotify` toolset is added to the Webapp and voice API. Its PKCE login and
+  tokens live in the Hermes home, separate from Soloist's receiver key.
+- **Lights**: `mcp_servers.lights` points at the resident
+  `http://lights:8790/mcp` service with a service-local bearer. Only
+  `lights_list` and `lights_set` are registered.
+- **ntfy**: the native platform is enabled only with an explicit topic; the
+  topic, server and optional token are written to the durable `.env` and
+  `platforms.ntfy.extra`. A legacy `NTFY_TOPIC` folded into the shared `.env`
+  is not passed to this container.
+
+A legacy value in the shared `.env` cannot enable an integration: Compose
+passes only the prefixed switches and the entrypoint removes the process
+copies before the gateway starts. [Deploy steps](../docs/deploy.md#hermes-integrations-t-04)
+
 ## Rollout and rollback
 
 The service follows the stack conventions: `clanka/core:${CLANKA_TAG_CORE:-${GIT_SHA:-dev}}`,

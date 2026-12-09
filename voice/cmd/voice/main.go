@@ -83,8 +83,10 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	}
 
 	var ducker *music.Ducker
+	var musicEvents music.PulseEvents
 	if cfg.Duck && cfg.SinkMode == "pulse" {
 		streams := music.NewPulseStreams(cfg.Pacat, cfg.MusicMatch)
+		musicEvents = streams
 		ducker = music.NewDucker(streams, cfg.DuckPercent, logger)
 		// A crash can leave a Pulse stream input at the ducked level; restore
 		// it once before any speech starts.
@@ -126,6 +128,17 @@ func run(cfg config.Config, logger *slog.Logger) error {
 		go reconcileOrphan(ctx, engine, store, record, logger)
 	}
 	go ensureSession(ctx, engine, logger)
+	if ducker != nil && musicEvents != nil {
+		// A Spotify track started by the Hermes plugin opens a sink-input
+		// while a reply may already hold the duck. The local Pulse event loop
+		// lowers it; core never controls Pulse or Spotify playback state.
+		go func() {
+			logger.Info("voice: music watcher starting")
+			if err := ducker.Watch(ctx, musicEvents); err != nil && ctx.Err() == nil {
+				logger.Warn("voice: music watcher stopped", "error", err.Error())
+			}
+		}()
+	}
 
 	wakeClient := wyoming.NewClient(cfg.WakeWordAddr, wyoming.WithTimeout(30*time.Second))
 	sttClient := wyoming.NewClient(cfg.STTAddr,

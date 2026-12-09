@@ -1,6 +1,7 @@
 package music
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -75,6 +76,46 @@ func (p *PulseStreams) matches(in sinkInput) bool {
 		}
 	}
 	return false
+}
+
+// Watch runs `pactl subscribe` and reports each new sink-input. Pulse owns the
+// event stream: no Spotify Web API call and no knowledge of which application
+// opened the stream. The process ends with ctx.
+func (p *PulseStreams) Watch(ctx context.Context, onNewInput func()) error {
+	if onNewInput == nil {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, p.pactl, "subscribe")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("music: subscribe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("music: subscribe: %w", err)
+	}
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		if isNewSinkInput(scanner.Text()) {
+			onNewInput()
+		}
+	}
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("music: subscribe: %w", err)
+	}
+	if waitErr != nil {
+		return fmt.Errorf("music: subscribe: %w", waitErr)
+	}
+	return nil
+}
+
+// isNewSinkInput matches pactl's "Event 'new' on sink-input #N" line. Exact
+// wording is stable across PulseAudio and PipeWire's compat daemon.
+func isNewSinkInput(line string) bool {
+	return strings.Contains(line, "'new'") && strings.Contains(line, "sink-input")
 }
 
 // Present conservatively detects receiver streams, including playback started outside the Assistant.

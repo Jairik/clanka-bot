@@ -22,8 +22,10 @@ COPY config.yaml /opt/clanka/config.yaml
 COPY speaker-mcp.yaml /opt/clanka/speaker-mcp.yaml
 COPY SOUL.md /opt/clanka/SOUL.md
 COPY skills/ /opt/clanka/skills/
+COPY plugins/ /opt/clanka/plugins/
+COPY provision.py /opt/clanka/provision.py
 COPY entrypoint.sh /opt/clanka/entrypoint.sh
-RUN chmod 0755 /opt/clanka/entrypoint.sh
+RUN chmod 0755 /opt/clanka/entrypoint.sh /opt/clanka/provision.py
 
 # Run unprivileged with cap_drop ALL (see docker-compose.yml). The entrypoint
 # invokes the image's documented non-PID-1 bootstrap: stage2 seeds a fresh home

@@ -392,6 +392,156 @@ The independently authenticated API stays on `127.0.0.1:8642`.
 
 [Local and Pi verification](evidence/t03-hermes-webapp.md)
 
+### Hermes integrations (T-04)
+
+The four integrations require explicit opt-in on a fresh Hermes home. Keep
+credentials in the private Compose environment. Core stores its own values
+in the durable `$HERMES_HOME/.env` with mode 0600. Spotify uses Hermes's
+`auth.json` store. The legacy service keeps its own credentials.
+
+| Integration | Opt-in | Credential and surface |
+| --- | --- | --- |
+| GitHub | `CLANKA_GITHUB_MCP_ENABLED=true` | Fine-grained PAT in `CLANKA_GITHUB_MCP_TOKEN`, read-only and limited to the repositories Hermes may read. The official hosted endpoint runs `/readonly` with `X-MCP-Readonly`; Hermes registers only the tools in `core/provision.py`. |
+| Spotify | `CLANKA_SPOTIFY_ENABLED=true` | The official plugin's PKCE login in the Hermes home, with the app's client ID in `CLANKA_SPOTIFY_CLIENT_ID`. The receiver keeps its own Soloist key in `~/.cache/clanka/soloist`; the two credentials are never shared. |
+| Lights | `CLANKA_LIGHTS_ENABLED=true` and a 16+ byte `LIGHTS_MCP_TOKEN` | The saved-device JSON in `CLANKA_LIGHTS_DEVICES`; the bearer is private to `core-lights`. |
+| ntfy | `CLANKA_NTFY_ENABLED=true` and a configured `CLANKA_NTFY_TOPIC` | Optional server-issued `CLANKA_NTFY_TOKEN`; the topic is the channel identity. |
+
+Once provisioned, the integration settings stay in the durable home. To
+disable one, clear its Compose opt-in and remove or disable its registration
+in Hermes. For ntfy, also clear its native topic settings in the durable
+`.env` before restarting.
+
+#### GitHub: scoped read
+
+1. Create a **fine-grained** personal access token for only the repositories
+   Hermes should read. Repository permissions: **Contents: Read-only**,
+   **Issues: Read-only**, **Pull requests: Read-only**, **Metadata:
+   Read-only**. Do not grant write permissions; the server is also pinned to
+   read-only mode.
+2. Set `CLANKA_GITHUB_MCP_ENABLED=true` and `CLANKA_GITHUB_MCP_TOKEN` in the
+   private `.env`, then recreate core. The generated registration points at
+   `https://api.githubcopilot.com/mcp/readonly` and sends only
+   `get_me`, `get_file_contents`, `search_repositories`, `search_code`,
+   `search_issues`, `list_issues`, `issue_read`, `list_pull_requests` and
+   `pull_request_read`.
+3. Verify from the Webapp with a request such as "list the open issues in
+   <owner>/<repo>". The tool card must show a read tool and the reply must not
+   contain the token.
+   `docker compose exec core /opt/hermes/.venv/bin/hermes mcp test github`
+   lists the server surface (the bearer is redacted).
+
+The core container is the sandbox; the token is in its durable `.env`, not in
+`config.yaml` or the Webapp. A leaked reply token is a bug in a tool result,
+not a supported configuration.
+
+#### Spotify: supported plugin route
+
+The pinned official plugin is vendored at the catalog revision
+`f814c83d070944b376f16b20379867d64cef3d4b` under `core/plugins/spotify`. On
+first boot with `CLANKA_SPOTIFY_ENABLED=true` it is seeded into
+`$HERMES_HOME/plugins/spotify` and the `spotify` toolset is added to
+the Webapp and voice API toolsets. Hermes uses `SPOTIFY_DEVICE_NAME` as
+the default receiver when it is first provisioned. Existing plugin files
+and an explicitly configured default receiver take precedence.
+
+1. Create a Spotify developer app with redirect URI
+   `http://127.0.0.1:43827/spotify/callback` and **Web API** checked.
+2. Set `CLANKA_SPOTIFY_ENABLED=true`, `CLANKA_SPOTIFY_CLIENT_ID` and, if you
+   registered a different URI, `CLANKA_SPOTIFY_REDIRECT_URI`.
+3. Log in once. The login is a loopback PKCE flow, so run it on the host
+   network while the gateway is stopped:
+
+   ```sh
+   # Resolve names once; the core volume is <project>_hermes-home.
+   compose_project="$(docker compose config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+   core_image="$(docker compose config --images core)"
+   docker compose stop core
+   ssh -N -L 43827:127.0.0.1:43827 <pi> &   # from the owner's laptop
+   docker run --rm -it --network host \
+     -v "${compose_project}_hermes-home:/opt/data" \
+     -e HERMES_HOME=/opt/data \
+     --entrypoint /opt/hermes/.venv/bin/hermes \
+     "$core_image" spotify login --no-browser
+   docker compose start core
+   ```
+
+   `hermes spotify status` from the same one-shot invocation shows the token
+   state. The refresh token lives in `$HERMES_HOME/auth.json`; Soloist's key
+   and data stay under its own private host directory. Do not copy one into
+   the other. Stop the SSH forward when the login is done.
+4. Pair Soloist once (legacy section above) and leave the `spotify` Compose
+   profile active so the receiver is up. The plugin's `spotify_devices list`
+   must show the `SPOTIFY_DEVICE_NAME` receiver. Playback commands transfer to
+   it and use Spotify's Web API; the receiver plays through the shared Pulse
+   sink.
+5. While a reply is speaking, start a track from the Webapp. The voice bridge
+   watches Pulse for a new sink-input and lowers it through the same local
+   ducker (25% by default) even though the stream appeared after the duck
+   began. The core never controls Pulse. See
+   [voice.md](voice.md#late-stream-ducking).
+
+#### Lights: one resident process
+
+The `lights` service replaces the Go assistant's per-write Python helper with
+one long-lived Bleak process. It keeps the same Lotus/HappyLighting wire
+formats, saved-device validation, 14-second shared write budget, idle
+connection release and one-shot reconnect. It is the only new-stack service
+with the host BlueZ system bus, and `scripts/check-compose.sh` fails if another
+service adds that mount.
+
+1. Copy the legacy saved devices from the Dashboard's `lights.devices` row
+   (Settings → Lights) into `CLANKA_LIGHTS_DEVICES` as the JSON array shown in
+   `.env.example`.
+2. Generate a service-local bearer (`openssl rand -hex 32`) into
+   `LIGHTS_MCP_TOKEN`; keep it out of git. Set
+   `CLANKA_LIGHTS_ENABLED=true`. The service is behind the `lights` Compose
+   profile so a machine without BlueZ never requests the host bus: enable it
+   with `COMPOSE_PROFILES=lights bash scripts/voice-staging.sh up`. This stops
+   the legacy assistant before lights attaches to BlueZ.
+3. Check the staged service. The endpoint stays on its internal network. Use
+   `docker compose ps lights` for health, or run the probe inside the
+   container. The endpoint is reachable only from core on the internal
+   `core-lights` network.
+4. Send two operations ("turn the desk light on", then "set it to blue") and
+   confirm `docker top lights` shows the same process before and after. Unplug
+   or move the controller out of range, send one command, then bring it back
+   and send another: the same process reconnects once and reports success or
+   the controller's own failure, without restarting the container.
+5. The physical result is unverified by design; the tools report "command
+   sent", never a state read.
+
+#### ntfy: native platform
+
+ntfy is a Hermes platform plugin bundled in the pinned image, not an MCP
+server. Set a topic to enable delivery. For a private subscriber, use
+an ntfy server or account with access control and a server-issued token.
+
+1. Pick a topic containing letters, digits, `-` or `_`. Set
+   `CLANKA_NTFY_ENABLED=true`, `CLANKA_NTFY_TOPIC`, and the server URL if it is
+   not `https://ntfy.sh`. Add `CLANKA_NTFY_TOKEN` only when the server issued
+   one (reserved topics or a self-hosted server with access control).
+2. On the phone, add the same server URL and subscribe to the same topic. That
+   is the whole subscriber step: the app never needs the Hermes API key.
+3. For outbound-only notifications, set `CLANKA_NTFY_PUBLISH_TOPIC` to the same
+   topic (or another one) and leave the allowed list empty. For two-way chat,
+   add the topic to `CLANKA_NTFY_ALLOWED_USERS` as well.
+4. Cron jobs deliver with `deliver: ntfy`; `CLANKA_NTFY_HOME_CHANNEL` is the
+   default destination. A one-shot test that does not contact a real recipient
+   is the local fixture in
+   [evidence/t04-hermes-integrations.md](evidence/t04-hermes-integrations.md).
+
+#### Verification commands
+
+```sh
+# Check Compose policy, the durable settings, and the resident bridge.
+bash scripts/check-compose.sh
+python3 -m unittest discover -s core/tests -p 'test_*.py'
+python3 -m unittest discover -s mcp/lights/tests -p 'test_*.py'
+go -C voice test -race ./...
+# Docker required; builds the real core and lights images.
+make t04-test
+```
+
 ### Shipping a Dashboard UI-only change
 
 The UI and the API ship separately (ADR
@@ -923,10 +1073,13 @@ service is a follow-up that needs a dev-box start check first.
 
 `assistant` bind-mounts the host's `/run/dbus/system_bus_socket` so the pinned
 Python Bleak helper can drive BlueZ through the host `bluetoothd`
-([ble-lights.md](ble-lights.md)). The mount is **not** scoped to Bluetooth, and
-`:ro` would not scope it either: a mounted AF_UNIX socket grants whatever the
-host D-Bus policy allows the container's UID. That covers BlueZ (adapter power
-and reset, agent registration) and can also cover systemd, logind,
+([ble-lights.md](ble-lights.md)). The staged T-04 `lights` service is the
+new-stack owner of the same mount; `scripts/check-compose.sh` reserves the bus
+for exactly `assistant` and `lights`, so no core, voice or model service can
+widen its host access by copy-paste. The mount is **not** scoped to Bluetooth,
+and `:ro` would not scope it either: a mounted AF_UNIX socket grants whatever
+the host D-Bus policy allows the container's UID. That covers BlueZ (adapter
+power and reset, agent registration) and can also cover systemd, logind,
 NetworkManager and other system services. The assistant is the one container
 that handles untrusted text, so this is its widest host interface. No path from
 model output or a fetched page to arbitrary command execution or an

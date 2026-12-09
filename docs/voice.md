@@ -17,6 +17,28 @@ The same speaker arbitrates reply audio and the authenticated `speak`,
 Hermes cron job with `enabled_toolsets: [mcp-voice]` and `deliver: local`. Ask
 the job to call `speak` once. Local delivery saves the visible job result.
 
+## Late-stream ducking
+
+The bridge holds one refcounted duck for the duration of a reply. Music is
+lowered on the local Pulse sink input whose application name matches
+`VOICE_MUSIC_MATCH` (default `spotify`, Soloist's name), and restored when the
+last holder releases. The Hermes core controls Spotify through the official
+plugin; it never runs `pactl` and never decides the stream level.
+
+A track started by the plugin can open its sink-input **after** the reply has
+already ducked. While ducking is active, the bridge runs `pactl subscribe` and
+on each `new` `sink-input` event reapplies the current level (with one short
+second look), so the new stream is lowered before the next spoken sentence.
+The reapply reads the refcount only while holding the same operation lock that
+the restore uses. If the last release wins, the reapply sees zero holders and
+does not touch the stream at all; if the reapply wins, the restore still runs
+last. Either order ends at full volume, and a Pulse event that arrives after
+the release cannot re-duck the music or override a user-set Spotify level.
+
+The watcher is local to the voice container and starts only when ducking is
+enabled (it is off in the null-sink fixture). It fails open: a missing
+`pactl subscribe` logs one warning and speech continues.
+
 ## Stage during the migration
 
 Use the running legacy Compose project name and its existing private `.env`.

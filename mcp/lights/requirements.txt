@@ -1,0 +1,4 @@
+# The resident BLE bridge only needs Bleak; it is not part of the Hermes
+# image. Pin the same release the legacy assistant image used so both drivers
+# talk to BlueZ the same way.
+bleak==1.1.1

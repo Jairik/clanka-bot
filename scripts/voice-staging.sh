@@ -22,9 +22,17 @@ require_stopped() {
 	[[ -z "$owners" ]] || die "$1 is still running"
 }
 
-restore_legacy() {
+stop_stage() {
 	"${stage[@]}" stop voice
 	require_stopped voice
+	if [[ -n "$(running lights)" ]]; then
+		"${stage[@]}" --profile lights stop lights
+	fi
+	require_stopped lights
+}
+
+restore_legacy() {
+	stop_stage
 	"${legacy[@]}" start --wait --wait-timeout "$timeout" assistant
 }
 
@@ -65,7 +73,16 @@ if [[ -n "$host_voice" && ( -z "$project_voice" || "$host_voice" == *$'\n'* ) ]]
 fi
 
 # Resolve images and confirm they are local before interrupting legacy audio.
-images="$("${stage[@]}" config --images core voice web-search wakeword stt tts)" || die 'cannot resolve staging images'
+services_to_start=(core voice web-search)
+if grep -qx lights <<<"$services"; then
+	host_lights="$(running lights)" || die 'cannot inspect running lights containers'
+	project_lights="$("${stage[@]}" ps --status running -q lights)" || die 'cannot inspect staged lights'
+	if [[ -n "$host_lights" && ( -z "$project_lights" || "$host_lights" == *$'\n'* ) ]]; then
+		die 'a lights service is already running outside this stage'
+	fi
+	services_to_start+=(lights)
+fi
+images="$("${stage[@]}" config --images "${services_to_start[@]}" wakeword stt tts)" || die 'cannot resolve staging images'
 while IFS= read -r image; do
 	docker image inspect "$image" >/dev/null 2>&1 || die "stage image missing: $image"
 done <<<"$images"
@@ -76,9 +93,8 @@ if [[ -n "$previous" ]]; then
 fi
 require_stopped assistant
 
-if ! "${stage[@]}" up -d --no-build --wait --wait-timeout "$timeout" core voice web-search; then
-	"${stage[@]}" stop voice
-	require_stopped voice
+if ! "${stage[@]}" up -d --no-build --wait --wait-timeout "$timeout" "${services_to_start[@]}"; then
+	stop_stage
 	if [[ -n "$previous" ]]; then
 		"${legacy[@]}" start --wait --wait-timeout "$timeout" assistant
 	fi
@@ -86,6 +102,6 @@ if ! "${stage[@]}" up -d --no-build --wait --wait-timeout "$timeout" core voice 
 fi
 
 if ! legacy_owners="$(running assistant)" || [[ -n "$legacy_owners" ]]; then
-	"${stage[@]}" stop voice
+	stop_stage
 	die 'could not confirm the legacy assistant stayed stopped'
 fi

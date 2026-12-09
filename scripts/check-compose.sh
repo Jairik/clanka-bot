@@ -24,7 +24,12 @@ COMPOSE_FILE="${COMPOSE_FILE:-$ROOT/docker-compose.yml}"
 ML_SERVICES="wakeword stt tts embed"
 # Services that need no capability and no privilege gain. assistant handles
 # untrusted text but still needs none; it keeps its system D-Bus mount for BLE.
-HARDENED_SERVICES="assistant embed wakeword stt tts web-search hermes core voice"
+HARDENED_SERVICES="assistant embed wakeword stt tts web-search hermes core voice lights"
+# Only these services may mount the host BlueZ system bus. The legacy assistant
+# keeps it until cutover; lights is the one new-stack owner. Everything else
+# (core, voice, model services) must stay off it.
+DBUS_SERVICES="assistant lights"
+DBUS_MOUNT="/run/dbus/system_bus_socket"
 # Soloist is out of scope for #241's cap_drop/pids_limit block, but its existing
 # no-new-privileges is still a documented convention and is enforced here.
 # Host networking is not a Linux capability, and it runs as the host UID.
@@ -347,6 +352,36 @@ check_assistant_search_dependency() {
 	fi
 }
 
+# The BlueZ system bus is a host trust boundary, not a Bluetooth-only socket.
+# Exactly one staged service may own it, and the legacy assistant may keep it
+# until cutover. Any other mount is a copy-paste mistake that would widen every
+# service's host access.
+check_dbus_mounts() {
+	local svc block count
+	while IFS= read -r svc; do
+		[[ -n "$svc" ]] || continue
+		block="$(service_block "$svc")"
+		count="$(grep -cF -- "$DBUS_MOUNT" <<<"$block" || true)"
+		if [[ "$count" -eq 0 ]]; then
+			continue
+		fi
+		if [[ "$count" -ne 1 ]]; then
+			fail "$svc: the BlueZ system-bus mount may appear exactly once (found $count)"
+			continue
+		fi
+		case " $DBUS_SERVICES " in
+		*" $svc "*) ;;
+		*) fail "$svc: the BlueZ system-bus mount is reserved for $DBUS_SERVICES; do not widen host access" ;;
+		esac
+	done < <(service_names)
+
+	local lights
+	lights="$(service_block lights)"
+	if [[ -n "$lights" ]] && ! grep -qF -- "$DBUS_MOUNT" <<<"$lights"; then
+		fail "lights: the resident BLE service must mount the BlueZ system bus"
+	fi
+}
+
 main() {
 	[[ -f "$COMPOSE_FILE" ]] || {
 		fail "missing compose file $COMPOSE_FILE"
@@ -361,6 +396,7 @@ main() {
 			[[ -n "$svc" ]] && check_service "$svc"
 		done <<<"$services"
 	fi
+	check_dbus_mounts
 
 	if ((FAILURES > 0)); then
 		printf 'check: %d failure(s), %d warning(s)\n' "$FAILURES" "$WARNINGS" >&2

@@ -1,0 +1,345 @@
+"""Streamable-HTTP MCP surface for the resident lights service.
+
+The protocol is the same small stateless implementation the voice speaker MCP
+uses: JSON-RPC over POST, bearer authentication, ``tools/list`` and
+``tools/call``. Two tools only: list the saved controllers and send one
+operation. There is no scan tool, so a model cannot enumerate nearby devices.
+
+The service is private by construction: Compose attaches it only to the
+internal ``core-lights`` network, and a bearer of at least 16 bytes is
+required. A missing token or an empty device list leaves the endpoint disabled
+and the health check green, so a plain stack deploy does not flap.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+import json
+import logging
+import os
+import signal
+from typing import Any, Optional
+
+from .ble import BleSessions
+from .service import LightService, LightsError, parse_devices
+
+VERSION = "1.0.0"
+MAX_BODY = 1 << 20
+SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
+LATEST_PROTOCOL = "2025-03-26"
+
+TOOLS = [
+    {
+        "name": "lights_list",
+        "description": "List the saved BLE lights on the Pi and the last command result.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "lights_set",
+        "description": (
+            "Send one operation to a saved BLE light: power on/off, color #rrggbb, "
+            "brightness 0-100, or rainbow/pulse/strobe mode. Omit device for all "
+            "lights. The controller does not report physical state."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device": {"type": "string", "description": "Saved light name, or omit for all."},
+                "operation": {"type": "string", "enum": ["power", "color", "brightness", "mode"]},
+                "value": {
+                    "type": "string",
+                    "description": "on/off, #rrggbb, 0-100, or rainbow/pulse/strobe.",
+                },
+            },
+            "required": ["operation", "value"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+log = logging.getLogger("lights")
+
+
+def bearer_ok(header: str, token: str) -> bool:
+    prefix = "Bearer "
+    if not header.startswith(prefix):
+        return False
+    got = header[len(prefix) :]
+    return len(got) == len(token) and hmac.compare_digest(got.encode(), token.encode())
+
+
+def rpc_result(request_id: Any, result: Any) -> dict:
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def rpc_error(request_id: Any, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+def tool_text(text: str, is_error: bool = False) -> dict:
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+class LightsMcp:
+    def __init__(self, service: LightService, token: str) -> None:
+        self.service = service
+        self.token = token
+
+    def initialize(self, params: dict) -> dict:
+        requested = str(params.get("protocolVersion", "")).strip() if isinstance(params, dict) else ""
+        if requested not in SUPPORTED_PROTOCOLS:
+            requested = LATEST_PROTOCOL
+        return {
+            "protocolVersion": requested,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "clanka-lights", "version": VERSION},
+        }
+
+    async def call_tool(self, params: dict) -> dict:
+        if not isinstance(params, dict):
+            raise ValueError("invalid tools/call params")
+        name = params.get("name", "")
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            raise ValueError("invalid tools/call params")
+        if name == "lights_list":
+            return tool_text(self.service.describe())
+        if name == "lights_set":
+            operation = args.get("operation")
+            value = args.get("value")
+            device = args.get("device", "")
+            if not isinstance(operation, str) or not isinstance(value, str) or not isinstance(device, str):
+                return tool_text("operation and value must be strings", True)
+            try:
+                return tool_text(await self.service.apply(device, operation, value))
+            except LightsError as exc:
+                return tool_text(str(exc), True)
+        raise KeyError(name)
+
+    async def dispatch(self, raw: Any) -> tuple[Optional[dict], bool]:
+        """Return (response, is_request). A notification returns (None, False)."""
+        if not isinstance(raw, dict):
+            return rpc_error(None, -32700, "parse error"), True
+        request_id = raw.get("id")
+        method = raw.get("method")
+        if not isinstance(method, str) or not method:
+            return rpc_error(request_id, -32600, "invalid request"), True
+        is_notification = request_id is None
+        params = raw.get("params") or {}
+        result: Any = None
+        error: Optional[dict] = None
+        try:
+            if method == "initialize":
+                result = self.initialize(params if isinstance(params, dict) else {})
+            elif method.startswith("notifications/"):
+                return None, False
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": TOOLS}
+            elif method == "tools/call":
+                try:
+                    result = await self.call_tool(params)
+                except KeyError:
+                    return rpc_error(request_id, -32602, "unknown tool"), True
+                except ValueError as exc:
+                    return rpc_error(request_id, -32602, str(exc)), True
+            else:
+                error = {"code": -32601, "message": "method not found"}
+        except Exception:  # noqa: BLE001 - never leak a traceback to the client
+            log.exception("lights: tool call failed")
+            error = {"code": -32603, "message": "internal error"}
+        if is_notification:
+            return None, False
+        response = {"jsonrpc": "2.0", "id": request_id}
+        if error is not None:
+            response["error"] = error
+        else:
+            response["result"] = result
+        return response, True
+
+
+async def read_request(reader: asyncio.StreamReader) -> Optional[tuple[str, str, dict[str, str], bytes]]:
+    try:
+        head = await reader.readuntil(b"\r\n\r\n")
+    except (asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        return None
+    lines = head.decode("latin-1").split("\r\n")
+    try:
+        method, target, _ = lines[0].split(" ", 2)
+    except ValueError:
+        return None
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        headers[name.strip().lower()] = value.strip()
+    try:
+        length = int(headers.get("content-length", "0"))
+    except ValueError:
+        return None
+    if length < 0:
+        return None
+    if length > MAX_BODY:
+        raise OverflowError("payload too large")
+    body = await reader.readexactly(length) if length else b""
+    return method, target, headers, body
+
+
+async def send(writer: asyncio.StreamWriter, status: int, body: bytes = b"", content_type: str = "application/json") -> None:
+    reason = {200: "OK", 202: "Accepted", 204: "No Content", 401: "Unauthorized", 404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large", 503: "Service Unavailable"}.get(status, "Error")
+    headers = [
+        f"HTTP/1.1 {status} {reason}",
+        f"Content-Type: {content_type}",
+        f"Content-Length: {len(body)}",
+        "Connection: close",
+    ]
+    if status == 401:
+        headers.append('WWW-Authenticate: Bearer realm="clanka-lights"')
+    writer.write(("\r\n".join(headers) + "\r\n\r\n").encode("latin-1") + body)
+    await writer.drain()
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, mcp: Optional[LightsMcp], token: str) -> None:
+    try:
+        try:
+            async with asyncio.timeout(5):
+                request = await read_request(reader)
+        except OverflowError:
+            await send(writer, 413, b'{"error":"payload too large"}')
+            return
+        except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+            return
+        if request is None:
+            return
+        method, target, headers, body = request
+        if target.split("?", 1)[0] == "/healthz" and method == "GET":
+            enabled = mcp is not None
+            payload = json.dumps({"status": "ok", "enabled": enabled}).encode()
+            await send(writer, 200, payload)
+            return
+        if target.split("?", 1)[0] != "/mcp":
+            await send(writer, 404, b'{"error":"not found"}')
+            return
+        if mcp is None:
+            await send(writer, 503, b'{"error":"lights integration disabled"}')
+            return
+        if not bearer_ok(headers.get("authorization", ""), token):
+            await send(writer, 401, b'{"error":"unauthorized"}')
+            return
+        if method == "GET":
+            await send(writer, 405, b'{"error":"method not allowed"}')
+            return
+        if method == "DELETE":
+            await send(writer, 204)
+            return
+        if method != "POST":
+            await send(writer, 405, b'{"error":"method not allowed"}')
+            return
+        try:
+            payload = json.loads(body or b"null")
+        except json.JSONDecodeError:
+            await send(writer, 200, json.dumps(rpc_error(None, -32700, "parse error")).encode())
+            return
+        if isinstance(payload, list):
+            responses = []
+            for item in payload:
+                response, is_request = await mcp.dispatch(item)
+                if is_request and response is not None:
+                    responses.append(response)
+            if not responses:
+                await send(writer, 202)
+            else:
+                await send(writer, 200, json.dumps(responses).encode())
+            return
+        response, is_request = await mcp.dispatch(payload)
+        if not is_request:
+            await send(writer, 202)
+            return
+        await send(writer, 200, json.dumps(response).encode())
+    except Exception:  # noqa: BLE001 - one bad connection must not stop the server
+        log.exception("lights: request failed")
+        try:
+            await send(writer, 500, b'{"error":"internal error"}')
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        writer.close()
+
+
+async def serve(addr: str, token: str, devices_raw: str, idle_s: float, enabled: bool) -> None:
+    host, _, port_text = addr.rpartition(":")
+    host = host or "0.0.0.0"
+    port = int(port_text)
+    service: Optional[LightService] = None
+    mcp: Optional[LightsMcp] = None
+    if enabled:
+        service = LightService(parse_devices(devices_raw), BleSessions(idle_s=idle_s))
+        mcp = LightsMcp(service, token)
+    server = await asyncio.start_server(
+        lambda r, w: handle(r, w, mcp, token), host=host, port=port, limit=MAX_BODY + 65536
+    )
+    expiry = asyncio.create_task(service.sessions.run_idle_expiry()) if service else None
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signame in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(signame, stop.set)
+        except NotImplementedError:  # pragma: no cover - non-Unix
+            pass
+    log.info(
+        "lights: MCP listening addr=%s enabled=%s devices=%d",
+        addr,
+        enabled,
+        len(service.devices) if service else 0,
+    )
+    async with server:
+        await stop.wait()
+    if expiry:
+        expiry.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await expiry
+    if service:
+        await service.sessions.close_all()
+    log.info("lights: stopped")
+
+
+def main() -> int:
+    logging.basicConfig(
+        level=os.environ.get("LIGHTS_LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    token = os.environ.get("LIGHTS_MCP_TOKEN", "").strip()
+    devices = os.environ.get("LIGHTS_DEVICES", "").strip()
+    if devices.startswith("@"):
+        from pathlib import Path
+
+        devices = Path(devices[1:]).read_text(encoding="utf-8")
+    addr = os.environ.get("LIGHTS_MCP_ADDR", ":8790")
+    try:
+        idle_s = float(os.environ.get("LIGHTS_IDLE_SECONDS", "60"))
+    except ValueError:
+        idle_s = 60.0
+    # Never expose an unauthenticated endpoint: a short token leaves it off.
+    opted_in = os.environ.get("CLANKA_LIGHTS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+    enabled = opted_in and len(token) >= 16 and bool(devices)
+    if not enabled:
+        log.info("lights: MCP disabled until opt-in, bearer and device list are configured")
+    try:
+        asyncio.run(serve(addr, token, devices, idle_s, enabled))
+    except (OSError, ValueError) as exc:
+        log.error("lights: %s", exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

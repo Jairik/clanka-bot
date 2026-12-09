@@ -485,8 +485,9 @@ services:
       - /run:mode=1777,size=32m
     # core-egress reaches OpenCode Go and integrations; core-search is the only
     # sibling network, so the gateway cannot reach assistant, TTS or Pulse.
-    # core-voice carries only the speaker MCP callbacks to the T-02 bridge.
-    networks: [core-egress, core-search, core-voice]
+    # core-voice carries only the speaker MCP callbacks to the T-02 bridge;
+    # core-lights carries only the authenticated lights tools.
+    networks: [core-egress, core-search, core-voice, core-lights]
     ports:
       # Loopback only. tailscale serve on the host proxies the Webapp (:9120)
       # and, when needed, the API (:8642) to the owner's tailnet. Never publish
@@ -503,6 +504,30 @@ services:
       API_SERVER_KEY: ${CLANKA_CORE_API_KEY:-}
       # Core seeds the speaker registration when the shared bearer is set.
       VOICE_MCP_TOKEN: ${VOICE_MCP_TOKEN:-}
+      # T-04 integrations. Every real integration is explicitly opt-in and
+      # every credential uses a Clanka-prefixed name, so legacy values in the
+      # shared .env (GITHUB_TOKEN, SPOTIFY_CLIENT_ID, NTFY_TOPIC) are never
+      # handed to the Hermes container. The entrypoint writes the active ones
+      # to the durable home .env and config.yaml references them.
+      CLANKA_GITHUB_MCP_ENABLED: ${CLANKA_GITHUB_MCP_ENABLED:-}
+      CLANKA_GITHUB_MCP_TOKEN: ${CLANKA_GITHUB_MCP_TOKEN:-}
+      CLANKA_LIGHTS_ENABLED: ${CLANKA_LIGHTS_ENABLED:-}
+      # Same service-local bearer as the lights container; the endpoint is
+      # reachable only on the internal core-lights network.
+      LIGHTS_MCP_TOKEN: ${LIGHTS_MCP_TOKEN:-}
+      CLANKA_SPOTIFY_ENABLED: ${CLANKA_SPOTIFY_ENABLED:-}
+      CLANKA_SPOTIFY_CLIENT_ID: ${CLANKA_SPOTIFY_CLIENT_ID:-}
+      CLANKA_SPOTIFY_REDIRECT_URI: ${CLANKA_SPOTIFY_REDIRECT_URI:-}
+      # Share the receiver's public label while keeping its credentials separate.
+      CLANKA_SPOTIFY_DEVICE_NAME: ${SPOTIFY_DEVICE_NAME:-Clanka}
+      CLANKA_NTFY_ENABLED: ${CLANKA_NTFY_ENABLED:-}
+      CLANKA_NTFY_TOPIC: ${CLANKA_NTFY_TOPIC:-}
+      CLANKA_NTFY_SERVER_URL: ${CLANKA_NTFY_SERVER_URL:-}
+      CLANKA_NTFY_TOKEN: ${CLANKA_NTFY_TOKEN:-}
+      CLANKA_NTFY_PUBLISH_TOPIC: ${CLANKA_NTFY_PUBLISH_TOPIC:-}
+      CLANKA_NTFY_ALLOWED_USERS: ${CLANKA_NTFY_ALLOWED_USERS:-}
+      CLANKA_NTFY_HOME_CHANNEL: ${CLANKA_NTFY_HOME_CHANNEL:-}
+      CLANKA_NTFY_MARKDOWN: ${CLANKA_NTFY_MARKDOWN:-}
       # Zero-retention inference route. Native Hermes env name; do not pass
       # OPENROUTER_API_KEY or any other provider key to this container.
       OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
@@ -530,6 +555,12 @@ services:
       - hermes-home:/opt/data
       # Separate tool workspace; terminal.cwd and the write-safe root point here.
       - hermes-workspace:/workspace
+    depends_on:
+      # Optional: the lights profile may be off. When it is on, starting core
+      # after the local endpoint is healthy avoids a first-boot MCP retry.
+      lights:
+        condition: service_healthy
+        required: false
     # Let a turn drain instead of SIGKILLing it; the gateway's own drain floor
     # is 30 s for API and cron work.
     stop_grace_period: 45s
@@ -541,6 +572,55 @@ services:
       timeout: 3s
       retries: 6
       start_period: 90s
+
+  # The T-04 resident BLE lights service (ADR-0009). One long-lived Bleak
+  # process owns the saved controllers, replacing the Go assistant's per-write
+  # python helper with the same wire protocol and reconnect behaviour. It is
+  # the only new-stack service with the host BlueZ system bus, and it lives
+  # only on the internal core-lights network with a service-local bearer.
+  # A missing token or device list leaves the MCP endpoint disabled and the
+  # health check green, so a plain deploy does not flap.
+  lights:
+    profiles: ["lights"]
+    build:
+      context: ./mcp/lights
+    image: clanka/lights:${CLANKA_TAG_LIGHTS:-${GIT_SHA:-dev}}
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 192m
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    # The same host UID the legacy assistant uses for BlueZ access. The image
+    # has no writable application state.
+    user: "${ASSISTANT_UID:-1000}:${ASSISTANT_GID:-1000}"
+    networks: [core-lights]
+    environment:
+      LIGHTS_MCP_ADDR: ":8790"
+      CLANKA_LIGHTS_ENABLED: ${CLANKA_LIGHTS_ENABLED:-}
+      # Shared with core. Empty or shorter than 16 bytes disables the endpoint.
+      LIGHTS_MCP_TOKEN: ${LIGHTS_MCP_TOKEN:-}
+      # JSON array copied from the legacy lights.devices setting:
+      # [{"address":"AA:BB:CC:DD:EE:FF","name":"Desk","protocol":"lotus"}]
+      LIGHTS_DEVICES: ${CLANKA_LIGHTS_DEVICES:-}
+      LIGHTS_IDLE_SECONDS: ${CLANKA_LIGHTS_IDLE_SECONDS:-60}
+      TZ: ${TZ:-UTC}
+    volumes:
+      # BLE uses the host BlueZ daemon; never run a second bluetoothd. This is
+      # the host system bus, so the service keeps the same trust boundary as
+      # the legacy assistant. No D-Bus mount belongs on any other T-04 service.
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   # The T-02 voice bridge: one process owns the microphone and speaker while
   # the legacy assistant is stopped. It streams the configured Hermes session
@@ -691,6 +771,10 @@ networks:
     internal: true
   # Core and voice share this link. The speaker requires its own bearer.
   core-voice:
+    internal: true
+  # Core and the resident BLE service share this link. The endpoint requires a
+  # service-local bearer and is never published on the host.
+  core-lights:
     internal: true
   # Voice and its three Wyoming services share this link.
   voice-models:

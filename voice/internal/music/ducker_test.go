@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeStreams struct {
@@ -97,5 +98,166 @@ func TestPulseStreamsMatchesOnlyMusic(t *testing.T) {
 	}
 	if p.matches(sinkInput{Properties: map[string]string{"application.name": "clanka-voice"}}) {
 		t.Fatal("voice stream must not duck itself")
+	}
+}
+
+// fakeEvents drives Watch from a test channel.
+type fakeEvents struct{ ch chan struct{} }
+
+func (e *fakeEvents) Watch(ctx context.Context, onNewInput func()) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-e.ch:
+			onNewInput()
+		}
+	}
+}
+
+// waitLevel polls until the last applied level is want, so the 100ms retry does
+// not make the test timing-sensitive.
+func waitLevel(t *testing.T, s *fakeStreams, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		got := 0
+		if len(s.levels) > 0 {
+			got = s.levels[len(s.levels)-1]
+		}
+		s.mu.Unlock()
+		if got == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t.Fatalf("last level = %v, want %d", s.levels, want)
+}
+
+func TestWatchLowersLateSinkInputAndStaysSafeAfterRelease(t *testing.T) {
+	streams := &fakeStreams{}
+	d := NewDucker(streams, 25, nil)
+	events := &fakeEvents{ch: make(chan struct{}, 4)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Watch(ctx, events) }()
+
+	restore, err := d.Duck(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events.ch <- struct{}{} // the track opens after the reply started
+	waitLevel(t, streams, 25)
+	events.ch <- struct{}{} // a second new input is lowered too
+	waitLevel(t, streams, 25)
+
+	restore()
+	waitLevel(t, streams, 100)
+
+	// A late event after the last release must leave the stream at full: the
+	// reapply re-reads depth under the same lock as release.
+	events.ch <- struct{}{}
+	waitLevel(t, streams, 100)
+	streams.mu.Lock()
+	last := streams.levels[len(streams.levels)-1]
+	streams.mu.Unlock()
+	if last != 100 {
+		t.Fatalf("late event left level %d after release", last)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not stop with its context")
+	}
+}
+
+// gatedStreams blocks the first SetPercent until the test opens the gate, so
+// the restore and the reapply genuinely contend for the operation lock.
+type gatedStreams struct {
+	mu      sync.Mutex
+	levels  []int
+	gate    chan struct{}
+	entered chan struct{}
+	block   bool
+}
+
+func (s *gatedStreams) SetPercent(_ context.Context, percent int) error {
+	if s.block {
+		s.block = false
+		close(s.entered)
+		<-s.gate
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.levels = append(s.levels, percent)
+	return nil
+}
+
+func TestReapplyAndRestoreCannotLandOutOfOrder(t *testing.T) {
+	streams := &gatedStreams{gate: make(chan struct{}), entered: make(chan struct{})}
+	d := NewDucker(streams, 25, nil)
+	restore, err := d.Duck(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	streams.block = true
+	reapplied := make(chan struct{})
+	go func() {
+		_ = d.Reapply(context.Background())
+		close(reapplied)
+	}()
+	<-streams.entered
+	restored := make(chan struct{})
+	go func() {
+		restore()
+		close(restored)
+	}()
+	// The restore must wait for the in-flight reapply; it cannot land first and
+	// be followed by a ducked level.
+	select {
+	case <-restored:
+		t.Fatal("restore overtook an in-flight reapply")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(streams.gate)
+	<-reapplied
+	<-restored
+	streams.mu.Lock()
+	defer streams.mu.Unlock()
+	if len(streams.levels) != 3 || streams.levels[0] != 25 || streams.levels[1] != 25 || streams.levels[2] != 100 {
+		t.Fatalf("levels = %v, want [25 25 100]", streams.levels)
+	}
+}
+
+func TestPulseSubscribeLineParsing(t *testing.T) {
+	for line, want := range map[string]bool{
+		"Event 'new' on sink-input #42":    true,
+		"Event 'remove' on sink-input #42": false,
+		"Event 'new' on source-output #7":  false,
+	} {
+		if got := isNewSinkInput(line); got != want {
+			t.Fatalf("isNewSinkInput(%q) = %v, want %v", line, got, want)
+		}
+	}
+}
+
+func TestReapplyDoesNothingWithoutAHolder(t *testing.T) {
+	streams := &fakeStreams{}
+	d := NewDucker(streams, 25, nil)
+	if err := d.Reapply(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	streams.mu.Lock()
+	defer streams.mu.Unlock()
+	if len(streams.setting) != 0 {
+		t.Fatalf("reapply touched %v without a duck", streams.setting)
 	}
 }

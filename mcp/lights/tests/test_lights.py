@@ -1,0 +1,330 @@
+"""Protocol, session and MCP-surface tests for the resident lights service.
+
+The protocol vectors are copied from the legacy Go tests so the Python driver
+cannot drift from the controllers the old assistant already operated. The BLE
+tests use a fake client: no adapter, BlueZ or device is touched.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from lights import mcp as mcp_module  # noqa: E402
+from lights import protocol  # noqa: E402
+from lights.ble import BleSessions  # noqa: E402
+from lights.mcp import LightsMcp  # noqa: E402
+from lights.service import Device, LightService, LightsError, parse_devices, select  # noqa: E402
+
+
+class FakeClient:
+    def __init__(self, address: str, timeout: float = 10):
+        self.address = address
+        self.timeout = timeout
+        self.connected = False
+        self.connects = 0
+        self.disconnects = 0
+        self.writes: list[tuple[str, bytes]] = []
+        self.fail_next_writes = 0
+        self.fail_connect = False
+
+    async def connect(self):
+        if self.fail_connect:
+            raise OSError("synthetic connect failure")
+        self.connected = True
+        self.connects += 1
+
+    async def disconnect(self):
+        self.connected = False
+        self.disconnects += 1
+
+    async def write_gatt_char(self, characteristic, data, response=False):
+        if self.fail_next_writes:
+            self.fail_next_writes -= 1
+            self.connected = False
+            raise OSError("synthetic lost link")
+        if not self.connected:
+            raise OSError("synthetic disconnected")
+        self.writes.append((characteristic, bytes(data)))
+
+    @property
+    def is_connected(self):
+        return self.connected
+
+
+class ClientFactory:
+    def __init__(self):
+        self.clients: list[FakeClient] = []
+        self.fail_writes = 0
+
+    def __call__(self, address, timeout=10):
+        client = FakeClient(address, timeout)
+        client.fail_next_writes = self.fail_writes
+        self.clients.append(client)
+        return client
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_known_bytes(self):
+        cases = [
+            ("lotus", "power", "on", "7e0004f00001ff00ef"),
+            ("lotus", "power", "off", "7e0004000000ff00ef"),
+            ("lotus", "color", "#123456", "7e00050312345600ef"),
+            ("lotus", "brightness", "50", "7e000132ff00ff00ef"),
+            ("lotus", "mode", "rainbow", "7e00038803000000ef"),
+            ("lotus", "mode", "pulse", "7e00038b03000000ef"),
+            ("lotus", "mode", "strobe", "7e00039603000000ef"),
+            ("happy", "power", "on", "cc2333"),
+            ("happy", "power", "off", "cc2433"),
+            ("happy", "color", "#123456", "5612345600f0aa"),
+            ("happy", "brightness", "0", "5600000000f0aa"),
+            ("happy", "brightness", "100", "56ffffff00f0aa"),
+            ("happy", "mode", "rainbow", "bb251044"),
+            ("happy", "mode", "pulse", "bb261044"),
+            ("happy", "mode", "strobe", "bb301044"),
+        ]
+        for device_protocol, operation, value, want in cases:
+            with self.subTest(protocol=device_protocol, operation=operation, value=value):
+                self.assertEqual(protocol.encode(device_protocol, operation, value).hex(), want)
+        for operation in ("power", "brightness", "color", "mode", "unknown"):
+            with self.subTest(operation=operation):
+                with self.assertRaises(ValueError):
+                    protocol.encode("lotus", operation, "invalid")
+
+    def test_happy_brightness_keeps_colour(self):
+        cases = [
+            ("#ff8000", "50", "5680400000f0aa"),
+            ("#ff8000", "0", "5600000000f0aa"),
+            ("", "50", "567f7f7f00f0aa"),
+            ("#010000", "1", "5601000000f0aa"),
+        ]
+        for colour, percent, want in cases:
+            with self.subTest(colour=colour, percent=percent):
+                self.assertEqual(protocol.encode("happy", "brightness", percent, colour).hex(), want)
+        self.assertEqual(
+            protocol.encode("lotus", "brightness", "50", "#ff8000").hex(),
+            "7e000132ff00ff00ef",
+        )
+
+
+class DeviceTests(unittest.TestCase):
+    def test_parse_and_select(self):
+        devices = parse_devices(
+            json.dumps(
+                [
+                    {"address": "AA:BB:CC:DD:EE:FF", "name": "Desk Lamp", "protocol": "happy"},
+                    {"address": "11:22:33:44:55:66", "name": "Shelf", "protocol": "lotus"},
+                ]
+            )
+        )
+        self.assertEqual(len(devices), 2)
+        self.assertEqual([d.name for d in select("", devices)], ["Desk Lamp", "Shelf"])
+        self.assertEqual([d.name for d in select("desk", devices)], ["Desk Lamp"])
+        self.assertEqual([d.name for d in select("aa:bb:cc:dd:ee:ff", devices)], ["Desk Lamp"])
+        with self.assertRaises(LightsError):
+            select("nope", devices)
+
+    def test_rejects_bad_rows(self):
+        for raw in (
+            "not json",
+            "{}",
+            json.dumps([{"address": "not-an-address", "name": "x", "protocol": "lotus"}]),
+            json.dumps([{"address": "AA:BB:CC:DD:EE:FF", "name": "", "protocol": "lotus"}]),
+            json.dumps([{"address": "AA:BB:CC:DD:EE:FF", "name": "x", "protocol": "other"}]),
+            json.dumps(
+                [
+                    {"address": "AA:BB:CC:DD:EE:FF", "name": "a", "protocol": "lotus"},
+                    {"address": "aa:bb:cc:dd:ee:ff", "name": "b", "protocol": "lotus"},
+                ]
+            ),
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(LightsError):
+                    parse_devices(raw)
+
+
+class SessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_two_operations_share_one_client(self):
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory)
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"second")
+        self.assertEqual(len(factory.clients), 1)
+        self.assertEqual(factory.clients[0].connects, 1)
+        self.assertEqual([data for _, data in factory.clients[0].writes], [b"first", b"second"])
+
+    async def test_reconnects_after_a_lost_link(self):
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory)
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
+        factory.clients[0].connected = False
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"second")
+        self.assertEqual(len(factory.clients), 2)
+        self.assertEqual(factory.clients[1].writes, [("char", b"second")])
+        # The dead client is already disconnected; no close I/O is attempted.
+        self.assertFalse(factory.clients[0].connected)
+
+    async def test_retries_one_write_on_the_same_link(self):
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory)
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
+        factory.clients[0].fail_next_writes = 1
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"retry")
+        # The lost link is dropped, one new client is opened, and the write is
+        # retried on it rather than surfacing a transient failure.
+        self.assertEqual(len(factory.clients), 2)
+        self.assertEqual(factory.clients[1].writes, [("char", b"retry")])
+
+    async def test_idle_expiry_closes_the_client(self):
+        factory = ClientFactory()
+        now = [100.0]
+        sessions = BleSessions(client_factory=factory, idle_s=60, clock=lambda: now[0])
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
+        now[0] += 61
+        await sessions.expire()
+        self.assertEqual(factory.clients[0].disconnects, 1)
+        self.assertEqual(sessions.sessions, {})
+
+
+class ServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_and_partial_failure(self):
+        factory = ClientFactory()
+        service = LightService(
+            parse_devices(
+                json.dumps(
+                    [
+                        {"address": "AA:BB:CC:DD:EE:FF", "name": "Desk", "protocol": "happy"},
+                        {"address": "11:22:33:44:55:66", "name": "Shelf", "protocol": "lotus"},
+                    ]
+                )
+            ),
+            BleSessions(client_factory=factory),
+        )
+        self.assertEqual(await service.apply("", "power", "on"), "Light command sent.")
+        # A happy colour is remembered in-process for the later brightness write.
+        await service.apply("Desk", "color", "#ff8000")
+        await service.apply("Desk", "brightness", "50")
+        self.assertEqual(factory.clients[0].writes[-1][1].hex(), "5680400000f0aa")
+        # Shelf's link is gone for both attempts; Desk still answers.
+        factory.clients[1].fail_next_writes = 2
+        factory.fail_writes = 2
+        result = await service.apply("", "power", "off")
+        self.assertEqual(result, "Done for 1 of 2 lights.")
+        self.assertIn("Shelf:", service.describe())
+
+    async def test_unknown_and_disabled(self):
+        service = LightService([], BleSessions(client_factory=ClientFactory()))
+        with self.assertRaises(LightsError):
+            await service.apply("", "power", "on")
+        self.assertIn("No lights configured", service.describe())
+
+
+class McpSurfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        factory = ClientFactory()
+        self.service = LightService(
+            parse_devices(
+                json.dumps([{"address": "AA:BB:CC:DD:EE:FF", "name": "Desk", "protocol": "lotus"}])
+            ),
+            BleSessions(client_factory=factory),
+        )
+        self.token = "lights-fixture-token-0123456789"
+        self.mcp = LightsMcp(self.service, self.token)
+        self.server = await asyncio.start_server(
+            lambda r, w: mcp_module.handle(r, w, self.mcp, self.token), "127.0.0.1", 0
+        )
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self):
+        self.server.close()
+        await self.server.wait_closed()
+
+    async def request(self, method, path, payload=None, token=None):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        body = b"" if payload is None else json.dumps(payload).encode()
+        headers = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1", "Connection: close"]
+        if token is not None:
+            headers.append(f"Authorization: Bearer {token}")
+        if payload is not None:
+            headers.append("Content-Type: application/json")
+            headers.append(f"Content-Length: {len(body)}")
+        writer.write(("\r\n".join(headers) + "\r\n\r\n").encode() + body)
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+        head, _, rest = raw.partition(b"\r\n\r\n")
+        status = int(head.split(b" ", 2)[1])
+        return status, rest
+
+    async def test_health_needs_no_token(self):
+        status, body = await self.request("GET", "/healthz")
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["enabled"])
+
+    async def test_mcp_requires_bearer(self):
+        for token in (None, "", "wrong-token"):
+            with self.subTest(token=token):
+                status, _ = await self.request("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token)
+                self.assertEqual(status, 401)
+
+    async def test_tools_are_scoped(self):
+        status, body = await self.request(
+            "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, self.token
+        )
+        self.assertEqual(status, 200)
+        tools = {tool["name"] for tool in json.loads(body)["result"]["tools"]}
+        self.assertEqual(tools, {"lights_list", "lights_set"})
+        self.assertNotIn("scan", tools)
+
+    async def test_initialize_and_call(self):
+        status, body = await self.request(
+            "POST",
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            self.token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["result"]["serverInfo"]["name"], "clanka-lights")
+        status, body = await self.request(
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "lights_set", "arguments": {"operation": "power", "value": "on"}},
+            },
+            self.token,
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["result"]["isError"])
+        self.assertIn("Light command sent", json.loads(body)["result"]["content"][0]["text"])
+        status, body = await self.request(
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "lights_set", "arguments": {"operation": "power", "value": "invalid"}},
+            },
+            self.token,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["result"]["isError"])
+
+    async def test_notification_is_accepted_without_a_body(self):
+        status, body = await self.request(
+            "POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, self.token
+        )
+        self.assertEqual(status, 202)
+        self.assertEqual(body, b"")
+
+
+if __name__ == "__main__":
+    unittest.main()

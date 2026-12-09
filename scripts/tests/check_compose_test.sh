@@ -558,7 +558,7 @@ test_real_compose_file_passes() {
 	(cd "$REPO_ROOT" && bash scripts/check-compose.sh) >"$OUT" 2>&1
 	STATUS=$?
 	assert_status 0 "the checked-in compose file passes"
-	assert_out_contains "the full stack, including optional services, is checked" "11 service(s)"
+	assert_out_contains "the full stack, including optional services, is checked" "12 service(s)"
 }
 
 write_assistant_web_search_health_dep() {
@@ -582,6 +582,76 @@ services:
       web-search:
         condition: service_healthy
 YAML
+}
+
+write_lights_service() {
+	mkdir -p "$FIXTURE/lights"
+	printf 'FROM python:3.12-slim\n' >"$FIXTURE/lights/Dockerfile"
+	cat >>"$FIXTURE/docker-compose.yml" <<'YAML'
+  lights:
+    build:
+      context: ./lights
+    image: clanka/lights:${CLANKA_TAG_LIGHTS:-${GIT_SHA:-dev}}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    volumes:
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=2)"]
+YAML
+}
+
+write_voice_service() {
+	mkdir -p "$FIXTURE/voice"
+	printf 'FROM alpine:3.22\n' >"$FIXTURE/voice/Dockerfile"
+	cat >>"$FIXTURE/docker-compose.yml" <<'YAML'
+  voice:
+    build:
+      context: ./voice
+    image: clanka/voice:${CLANKA_TAG_VOICE:-${GIT_SHA:-dev}}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8788/healthz"]
+YAML
+}
+
+test_accepts_lights_system_bus_mount() {
+	new_fixture
+	write_valid_assistant_compose
+	write_lights_service
+	run_check
+	assert_status 0 "lights may own the BlueZ mount"
+	assert_out_contains "checker reports success" "OK"
+}
+
+test_requires_lights_system_bus_mount() {
+	new_fixture
+	write_valid_assistant_compose
+	write_lights_service
+	sed -i '\|/run/dbus/system_bus_socket|d' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "lights without the BlueZ mount fails"
+	assert_out_contains "missing lights mount is named" "lights: the resident BLE service must mount"
+}
+
+test_rejects_system_bus_mount_on_another_service() {
+	new_fixture
+	write_valid_assistant_compose
+	write_lights_service
+	write_voice_service
+	sed -i '/^  voice:/a\    volumes:\n      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "voice with the BlueZ mount fails"
+	assert_out_contains "widened mount is named" "voice: the BlueZ system-bus mount is reserved"
 }
 
 test_rejects_web_search_health_dependency() {
@@ -631,6 +701,9 @@ run_test test_rejects_unclassified_commented_service
 run_test test_list_parsing_stops_at_other_keys
 run_test test_requires_no_new_privileges_on_soloist
 run_test test_real_compose_file_passes
+run_test test_accepts_lights_system_bus_mount
+run_test test_requires_lights_system_bus_mount
+run_test test_rejects_system_bus_mount_on_another_service
 run_test test_rejects_web_search_health_dependency
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

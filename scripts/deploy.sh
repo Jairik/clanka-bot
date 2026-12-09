@@ -292,6 +292,11 @@ ensure_one_audio_owner() {
 		{ grep -qx voice <<<"$active" && grep -qx assistant <<<"$running"; }; then
 		die "stop the running audio owner before switching services"
 	fi
+	# The legacy assistant and the resident lights service both operate BlueZ.
+	if { grep -qx assistant <<<"$active" && grep -qx lights <<<"$active"$'\n'"$running"; } ||
+		{ grep -qx lights <<<"$active" && grep -qx assistant <<<"$running"; }; then
+		die "assistant and lights cannot share BlueZ; use docker-compose.voice.yml for staging"
+	fi
 }
 
 # Tag every image by its content key instead of the commit: Compose recreates a

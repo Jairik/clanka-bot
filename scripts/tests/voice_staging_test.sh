@@ -29,13 +29,16 @@ image)
 	[[ ! -f "$state/missing-image" ]]
 	;;
 compose)
-	while [[ "$1" == -f ]]; do shift 2; done
+	while [[ "$1" == -f || "$1" == --profile ]]; do shift 2; done
 	cmd="$1"
 	shift
 	case "$cmd" in
 	config)
 		case "$1" in
-		--services) printf '%s\n' core voice web-search ;;
+		--services)
+			printf '%s\n' core voice web-search
+			if [[ -f "$state/lights-profile" ]]; then printf '%s\n' lights; fi
+			;;
 		--images) printf '%s\n' clanka/voice:fixture ;;
 		*) exit 2 ;;
 		esac
@@ -51,10 +54,11 @@ compose)
 	up)
 		[[ ! -f "$state/assistant" ]]
 		: > "$state/voice"
+		if [[ " ${*} " == *' lights '* ]]; then : > "$state/lights"; fi
 		[[ ! -f "$state/fail-health" ]]
 		;;
 	start)
-		[[ ! -f "$state/voice" && "${!#}" == assistant ]]
+		[[ ! -f "$state/voice" && ! -f "$state/lights" && "${!#}" == assistant ]]
 		: > "$state/assistant"
 		;;
 	*) exit 2 ;;
@@ -85,5 +89,11 @@ for failure in foreign-voice missing-image refuse-stop fail-health; do
 	expect_failed_start
 	rm "$VOICE_STAGE_FIXTURE/$failure"
 done
+
+: > "$VOICE_STAGE_FIXTURE/lights-profile"
+stage up
+[[ -f "$VOICE_STAGE_FIXTURE/lights" && ! -f "$VOICE_STAGE_FIXTURE/assistant" ]]
+stage down
+[[ -f "$VOICE_STAGE_FIXTURE/assistant" && ! -f "$VOICE_STAGE_FIXTURE/lights" ]]
 
 printf 'Voice staging handoff, rollback, and failure checks passed\n'

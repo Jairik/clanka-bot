@@ -103,6 +103,8 @@ test: ## Run assistant, voice, deployment, audio service and Compose checks.
 	python3 -m unittest discover -s scripts/prototype-run/tests -p 'test_*.py' -v
 	python3 -m unittest discover -s wakeword/tests -p 'test_*.py' -v
 	python3 -m unittest discover -s hermes/tests -p 'test_*.py' -v
+	python3 -m unittest discover -s core/tests -p 'test_*.py' -v
+	python3 -m unittest discover -s mcp/lights/tests -p 'test_*.py' -v
 	python3 -m pytest tts/tests stt/tests -q
 	bash scripts/check-compose.sh
 
@@ -143,3 +145,7 @@ latency-report: ## Summarize per-stage Response latency from the running stack.
 # real Wyoming service; it needs Docker and the trained models/clanker.tflite.
 wakeword-test: ## Build the wakeword image and assert clanker fires, near misses do not
 	bash wakeword/tests/run_detection_test.sh
+
+t04-test: ## Build core/lights and run the local T-04 integration fixtures.
+	GIT_SHA=dev docker compose build core lights
+	bash scripts/tests/t04_integrations_test.sh

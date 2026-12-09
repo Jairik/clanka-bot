@@ -101,10 +101,17 @@ set -uo pipefail
 dir="${STUB_CURL_DIR:?STUB_CURL_DIR is required}"
 printf 'curl %s\n' "$*" >>"$dir/curl-calls"
 # The Assistant's busy probe: refused (curl exit 7) unless a case scripts it.
+# An unset DEPLOY_WATCH_BUSY_URL probes the voice bridge first, so the default
+# hosts are distinct fixtures and the legacy explicit URL keeps the old body.
 for last; do :; done
 if [[ "$last" == */busy ]]; then
-	[[ -f "$dir/busy-body" ]] || exit 7
-	cat "$dir/busy-body"
+	case "$last" in
+	*:8789/busy) body="$dir/voice-busy-body" ;;
+	*:8080/busy) body="$dir/assistant-busy-body" ;;
+	*) body="$dir/busy-body" ;;
+	esac
+	[[ -f "$body" ]] || exit 7
+	cat "$body"
 	exit 0
 fi
 if [[ -f "$dir/curl-fail" ]]; then
@@ -130,6 +137,8 @@ new_scenario() {
 	# Each scenario starts with the watcher's own default settle window; a test
 	# that cares sets WATCH_MIN_AGE before calling run_watch.
 	WATCH_MIN_AGE=""
+	WATCH_BUSY_URL="http://assistant.test/busy"
+	WATCH_VOICE_PORT=""
 	printf 'assistant\n' >"$SCENARIO/services"
 	printf 'assistant\n' >"$SCENARIO/containers"
 	printf 'clanka/assistant:test\n' >"$SCENARIO/images"
@@ -218,20 +227,26 @@ advance_origin() {
 run_watch() {
 	local repo=$1
 	shift
+	local busy_url="${WATCH_BUSY_URL-http://assistant.test/busy}"
 	OUT="$TMP/output.$$"
 	(
 		cd "$repo" || exit 99
-		STUB_DOCKER_DIR="$SCENARIO" \
-			STUB_CURL_DIR="$SCENARIO" \
-			PATH="$STUB_BIN:$PATH" \
-			DEPLOY_WATCH_LOCK="$SCENARIO/watch.lock" \
-			DEPLOY_WATCH_API="http://api.test" \
-			DEPLOY_WATCH_REPO="example/clanka-bot" \
-			DEPLOY_WATCH_MIN_AGE="${WATCH_MIN_AGE-}" \
-			DEPLOY_WATCH_BUSY_URL="http://assistant.test/busy" \
-			DEPLOY_HEALTH_TIMEOUT="${DEPLOY_HEALTH_TIMEOUT:-5}" \
-			DEPLOY_POLL_INTERVAL="0.1" \
-			bash scripts/deploy-watch.sh "$@"
+		export STUB_DOCKER_DIR="$SCENARIO"
+		export STUB_CURL_DIR="$SCENARIO"
+		export PATH="$STUB_BIN:$PATH"
+		export DEPLOY_WATCH_LOCK="$SCENARIO/watch.lock"
+		export DEPLOY_WATCH_API="http://api.test"
+		export DEPLOY_WATCH_REPO="example/clanka-bot"
+		export DEPLOY_WATCH_MIN_AGE="${WATCH_MIN_AGE-}"
+		export DEPLOY_HEALTH_TIMEOUT="${DEPLOY_HEALTH_TIMEOUT:-5}"
+		export DEPLOY_POLL_INTERVAL="0.1"
+		export CLANKA_VOICE_BUSY_PORT="${WATCH_VOICE_PORT-}"
+		if [[ "$busy_url" == "__UNSET__" ]]; then
+			unset DEPLOY_WATCH_BUSY_URL
+		else
+			export DEPLOY_WATCH_BUSY_URL="$busy_url"
+		fi
+		bash scripts/deploy-watch.sh "$@"
 	) >"$OUT" 2>&1
 	STATUS=$?
 }
@@ -279,6 +294,11 @@ assert_env_contains() {
 assert_curl_contains() {
 	local desc=$1 needle=$2
 	if grep -qF -- "$needle" "$SCENARIO/curl-calls"; then pass; else fail "$desc: curl calls lack '$needle'"; fi
+}
+
+assert_curl_not_contains() {
+	local desc=$1 needle=$2
+	if grep -qF -- "$needle" "$SCENARIO/curl-calls"; then fail "$desc: curl calls unexpectedly contain '$needle'"; else pass; fi
 }
 
 test_help() {
@@ -667,7 +687,7 @@ test_busy_assistant_defers_the_deploy() {
 	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/busy-body"
 	run_watch "$repo"
 	assert_status 0 "a busy assistant is not an error"
-	assert_out_contains "the deferral names the reason" "assistant is busy (music); deferring $short"
+	assert_out_contains "the deferral names the reason" "audio owner is busy (music); deferring $short"
 	assert_calls_empty "a busy assistant is never restarted"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" != "$NEW_SHA" ]]; then pass; else fail "a deferred deploy leaves HEAD alone"; fi
 }
@@ -684,8 +704,96 @@ test_idle_assistant_deploys() {
 	assert_calls_contains "an idle assistant is restarted" "docker compose up -d --no-build --remove-orphans"
 }
 
-test_busy_deferral_is_capped() {
+test_voice_busy_probe_defers_by_default() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	WATCH_BUSY_URL="__UNSET__"
+	printf '{"busy":true,"reasons":["reply"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "a busy voice bridge is not an error"
+	assert_out_contains "the voice deferral names the reason" "audio owner is busy (reply); deferring $short"
+	assert_curl_contains "the voice bridge is probed first" "127.0.0.1:8789/busy"
+	assert_curl_not_contains "the legacy assistant is not probed when voice answers" "127.0.0.1:8080/busy"
+	assert_calls_empty "a busy voice bridge is never restarted"
+}
+
+test_idle_voice_probe_deploys_without_legacy_probe() {
 	local repo
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	WATCH_BUSY_URL="__UNSET__"
+	printf '{"busy":false,"reasons":[]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "an idle voice bridge deploys"
+	assert_curl_contains "the voice bridge is probed" "127.0.0.1:8789/busy"
+	assert_curl_not_contains "the legacy fallback is not called" "127.0.0.1:8080/busy"
+	assert_calls_contains "an idle voice bridge is restarted" "docker compose up -d --no-build --remove-orphans"
+}
+
+test_voice_probe_unreachable_falls_back_to_assistant() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	WATCH_BUSY_URL="__UNSET__"
+	# No voice-busy-body: curl exits 7 as if the voice profile is not running.
+	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/assistant-busy-body"
+	run_watch "$repo"
+	assert_status 0 "an unreachable voice probe is not an error"
+	assert_out_contains "the legacy deferral still works" "audio owner is busy (music); deferring $short"
+	assert_curl_contains "the voice bridge was tried" "127.0.0.1:8789/busy"
+	assert_curl_contains "the legacy assistant was tried" "127.0.0.1:8080/busy"
+	assert_calls_empty "the legacy busy report defers the deploy"
+}
+
+test_both_busy_probes_unreachable_deploys() {
+	local repo
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	WATCH_BUSY_URL="__UNSET__"
+	run_watch "$repo"
+	assert_status 0 "both probes unreachable is not an error"
+	assert_curl_contains "the voice bridge was tried" "127.0.0.1:8789/busy"
+	assert_curl_contains "the legacy assistant was tried" "127.0.0.1:8080/busy"
+	assert_calls_contains "unknown busy state deploys" "docker compose up -d --no-build --remove-orphans"
+}
+
+test_voice_busy_port_can_be_overridden() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	WATCH_BUSY_URL="__UNSET__"
+	WATCH_VOICE_PORT=9999
+	printf '{"busy":true,"reasons":["speaking"]}\n' >"$SCENARIO/busy-body"
+	run_watch "$repo"
+	assert_status 0 "an overridden voice busy port is not an error"
+	assert_curl_contains "the override port is used" "127.0.0.1:9999/busy"
+	assert_out_contains "the deferral still names the reason" "audio owner is busy (speaking); deferring $short"
+}
+
+test_explicit_empty_busy_url_disables_the_probe() {
+	local repo
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	WATCH_BUSY_URL=""
+	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/busy-body"
+	run_watch "$repo"
+	assert_status 0 "an explicitly disabled busy probe deploys"
+	assert_curl_not_contains "the voice bridge is not probed" "127.0.0.1:8789/busy"
+	assert_curl_not_contains "the legacy assistant is not probed" "127.0.0.1:8080/busy"
+	assert_calls_contains "a disabled probe does not defer" "docker compose up -d --no-build --remove-orphans"
+}
+
+test_busy_deferral_is_capped() {	local repo
 	repo=$(new_repo)
 	new_scenario
 	# No settle window + 120 minute cap = 7200s; this commit is older.
@@ -791,6 +899,12 @@ run_test test_settle_window_can_be_disabled
 run_test test_fresh_tip_deploys_by_default
 run_test test_busy_assistant_defers_the_deploy
 run_test test_idle_assistant_deploys
+run_test test_voice_busy_probe_defers_by_default
+run_test test_idle_voice_probe_deploys_without_legacy_probe
+run_test test_voice_probe_unreachable_falls_back_to_assistant
+run_test test_both_busy_probes_unreachable_deploys
+run_test test_voice_busy_port_can_be_overridden
+run_test test_explicit_empty_busy_url_disables_the_probe
 run_test test_busy_deferral_is_capped
 run_test test_force_ignores_a_busy_assistant
 run_test test_bad_max_defer_is_rejected

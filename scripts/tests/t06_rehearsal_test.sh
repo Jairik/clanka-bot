@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# Disposable T-06 rehearsal: smoke, backup/restore and a two-revision rollback.
+#
+# Requires Docker and the local core image:
+#
+#   make t06-rehearsal
+#   CORE_IMAGE=clanka/core:dev bash scripts/tests/t06_rehearsal_test.sh
+#
+# Everything runs in a fresh Compose project with synthetic credentials, random
+# loopback ports and disposable volumes. It never touches the Pi, the tailnet,
+# real credentials, the default Compose project or a real named volume. Every
+# container, network, volume and rehearsal image is removed on exit.
+set -euo pipefail
+umask 077
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+IMAGE="${CORE_IMAGE:-clanka/core:dev}"
+PROJECT="t06-rehearsal-$$-$RANDOM"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/t06-rehearsal.XXXXXX")"
+COMPOSE=()
+
+API_KEY="t06-core-api-key-$$-$RANDOM"
+PROVIDER_KEY="t06-provider-key-$$-$RANDOM"
+WEB_USER="owner"
+WEB_PASS="t06-webapp-pass-$$-$RANDOM"
+WEB_SECRET="t06-webapp-secret-$$-$RANDOM"
+PUBLIC_URL="https://pi.example.ts.net:8443"
+new_revision() {
+	local rev
+	while :; do
+		rev="$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
+		if ! docker image inspect "clanka/core:$rev" >/dev/null 2>&1; then
+			printf '%s\n' "$rev"
+			return 0
+		fi
+	done
+}
+REV_A="$(new_revision)"
+REV_B="$(new_revision)"
+
+free_port() {
+	python3 - <<'PY'
+import socket
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+print(sock.getsockname()[1])
+sock.close()
+PY
+}
+
+API_PORT="$(free_port)"
+WEB_PORT="$(free_port)"
+
+compose() {
+	"${COMPOSE[@]}" "$@"
+}
+
+pass() { printf 't06-rehearsal: %s\n' "$*"; }
+
+fail() {
+	printf 't06-rehearsal: FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+cleanup() {
+	compose down --remove-orphans >/dev/null 2>&1 || true
+	docker volume rm "${PROJECT}_hermes-home" "${PROJECT}_hermes-workspace" \
+		"${PROJECT}_assistant-data" "${PROJECT}_assistant-voices" \
+		"${PROJECT}_assistant-samples" >/dev/null 2>&1 || true
+	docker image rm "clanka/core:$REV_A" "clanka/core:$REV_B" >/dev/null 2>&1 || true
+	rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# Keep the shell's real environment out of the disposable project.
+unset CLANKA_CORE_API_KEY OPENCODE_GO_API_KEY VOICE_MCP_TOKEN LIGHTS_MCP_TOKEN \
+	CLANKA_GITHUB_MCP_ENABLED CLANKA_GITHUB_MCP_TOKEN CLANKA_LIGHTS_ENABLED \
+	CLANKA_SPOTIFY_ENABLED CLANKA_SPOTIFY_CLIENT_ID CLANKA_SPOTIFY_REDIRECT_URI \
+	CLANKA_SPOTIFY_DEVICE_NAME CLANKA_NTFY_ENABLED CLANKA_NTFY_TOPIC \
+	CLANKA_NTFY_SERVER_URL CLANKA_NTFY_TOKEN CLANKA_NTFY_PUBLISH_TOPIC \
+	CLANKA_NTFY_ALLOWED_USERS CLANKA_NTFY_HOME_CHANNEL CLANKA_NTFY_MARKDOWN \
+	CLANKA_CORE_WEBAPP_USERNAME CLANKA_CORE_WEBAPP_PASSWORD \
+	CLANKA_CORE_WEBAPP_SECRET CLANKA_CORE_WEBAPP_PUBLIC_URL \
+	CLANKA_CORE_API_PORT CLANKA_CORE_WEBAPP_PORT CLANKA_VOICE_BUSY_PORT \
+	COMPOSE_PROFILES TZ GIT_SHA CLANKA_TAG_CORE 2>/dev/null || true
+
+docker image inspect "$IMAGE" >/dev/null 2>&1 ||
+	fail "missing $IMAGE; run: make t06-rehearsal"
+
+cat >"$WORK/compose.env" <<EOF
+GIT_SHA=dev
+CLANKA_TAG_CORE=dev
+COMPOSE_PROFILES=
+CLANKA_CORE_API_KEY=$API_KEY
+OPENCODE_GO_API_KEY=$PROVIDER_KEY
+CLANKA_CORE_WEBAPP_USERNAME=$WEB_USER
+CLANKA_CORE_WEBAPP_PASSWORD=$WEB_PASS
+CLANKA_CORE_WEBAPP_SECRET=$WEB_SECRET
+CLANKA_CORE_WEBAPP_PUBLIC_URL=$PUBLIC_URL
+CLANKA_CORE_API_PORT=$API_PORT
+CLANKA_CORE_WEBAPP_PORT=$WEB_PORT
+EOF
+
+COMPOSE=(docker compose --project-name "$PROJECT" --project-directory "$ROOT" \
+	--env-file "$WORK/compose.env" -f "$ROOT/docker-compose.yml")
+export COMPOSE_FILE="$ROOT/docker-compose.yml"
+
+wait_core() {
+	local cid
+	for _ in $(seq 1 120); do
+		if curl -fsS --max-time 2 "http://127.0.0.1:$API_PORT/health" >/dev/null 2>&1 &&
+			curl -fsS --max-time 2 "http://127.0.0.1:$WEB_PORT/api/status" >/dev/null 2>&1; then
+			return 0
+		fi
+		cid="$(compose ps -q core 2>/dev/null || true)"
+		if [[ -n "$cid" ]] && ! docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/null | grep -qx true; then
+			docker logs --tail 40 "$cid" >&2 || true
+			return 1
+		fi
+		sleep 2
+	done
+	cid="$(compose ps -q core 2>/dev/null || true)"
+	[[ -n "$cid" ]] && docker logs --tail 80 "$cid" >&2 || true
+	return 1
+}
+
+start_core() {
+	local rev=${1:-dev}
+	CLANKA_TAG_CORE="$rev" compose up -d --no-build core >/dev/null ||
+		fail "docker compose up core failed (revision $rev)"
+	wait_core || fail "core did not become healthy (revision $rev)"
+}
+
+core_cid() {
+	compose ps -q core | head -n 1
+}
+
+write_marker() {
+	local cid
+	cid="$(core_cid)"
+	docker exec "$cid" sh -c 'printf "t06 marker %s\n" "$(date -u +%s)" > /opt/data/t06-rehearsal-marker.txt'
+}
+
+marker_present() {
+	local cid
+	cid="$(core_cid)"
+	docker exec "$cid" sh -c 'grep -q "t06 marker" /opt/data/t06-rehearsal-marker.txt'
+}
+
+env_mode() {
+	local cid
+	cid="$(core_cid)"
+	docker exec "$cid" stat -c '%a %u:%g' /opt/data/.env
+}
+
+smoke() {
+	local key=$1 out=$2
+	(
+		export CLANKA_CORE_API_KEY="$key"
+		export CLANKA_CORE_API_PORT="$API_PORT"
+		export CLANKA_CORE_WEBAPP_PORT="$WEB_PORT"
+		export CLANKA_CORE_WEBAPP_USERNAME="$WEB_USER"
+		export CLANKA_CORE_WEBAPP_PASSWORD="$WEB_PASS"
+		export CLANKA_CORE_WEBAPP_SECRET="$WEB_SECRET"
+		export SMOKE_ENV_FILE="$WORK/absent.env"
+		export SMOKE_TIMEOUT=10
+		bash "$ROOT/scripts/smoke.sh"
+	) >"$out" 2>&1
+}
+
+expect_smoke_failure() {
+	local desc=$1 key=$2 out=$3
+	if smoke "$key" "$out"; then
+		fail "$desc: smoke unexpectedly passed"
+	fi
+	if grep -qF -- "$API_KEY" "$out"; then
+		fail "$desc: the API key leaked into smoke output"
+	fi
+}
+
+volume_state() {
+	local vol=$1
+	docker run --rm --network none --user 0:0 -v "${PROJECT}_${vol}:/data:ro" \
+		--entrypoint sh "$IMAGE" -c 'find /data -type f -exec sha256sum {} +' | sort
+}
+
+seed_volume() {
+	local vol=$1 script=$2
+	docker volume create "${PROJECT}_${vol}" >/dev/null
+	docker run --rm --network none --user 0:0 -v "${PROJECT}_${vol}:/data" \
+		--entrypoint sh "$IMAGE" -c "$script" >/dev/null
+}
+
+build_revision() {
+	local rev=$1
+	local dir="$WORK/build-$rev"
+	mkdir -p "$dir"
+	cat >"$dir/Dockerfile" <<EOF
+FROM $IMAGE
+LABEL com.clanka.t06.rehearsal.revision="$rev"
+EOF
+	docker build -q -t "clanka/core:$rev" "$dir" >/dev/null ||
+		fail "could not build the $rev rehearsal image"
+}
+
+assert_image_revision() {
+	local rev=$1 cid expected actual
+	cid="$(core_cid)"
+	expected="$(docker image inspect -f '{{.Id}}' "clanka/core:$rev")"
+	actual="$(docker inspect -f '{{.Image}}' "$cid")"
+	[[ "$expected" == "$actual" ]] ||
+		fail "core is not running the $rev image (expected $expected, got $actual)"
+	pass "core is running the $rev revision image"
+}
+
+# 1. Start the real core and prove the smoke check end-to-end.
+start_core dev
+write_marker
+[[ "$(env_mode)" == "600 10000:10000" ]] ||
+	fail "durable .env mode/owner is $(env_mode), want 600 10000:10000"
+pass "core started with a 0600 hermes-owned durable .env"
+
+smoke "$API_KEY" "$WORK/smoke-ok.log" || {
+	cat "$WORK/smoke-ok.log" >&2
+	fail "smoke failed against the running core"
+}
+grep -qF 'smoke: ok' "$WORK/smoke-ok.log" || fail "smoke did not report success"
+if grep -qF -- "$API_KEY" "$WORK/smoke-ok.log"; then
+	fail "the API key leaked into smoke output"
+fi
+pass "smoke passed end-to-end against the running core"
+
+expect_smoke_failure "a bad API key" "wrong-$API_KEY" "$WORK/smoke-bad-key.log"
+pass "smoke failed with a bad API key"
+
+(
+	unset CLANKA_CORE_API_KEY
+	export CLANKA_CORE_API_PORT="$API_PORT"
+	export CLANKA_CORE_WEBAPP_PORT="$WEB_PORT"
+	export SMOKE_ENV_FILE="$WORK/absent.env"
+	bash "$ROOT/scripts/smoke.sh"
+) >"$WORK/smoke-missing-key.log" 2>&1 && fail "smoke passed with a missing API key"
+pass "smoke failed with a missing API key"
+
+compose stop core >/dev/null
+expect_smoke_failure "a stopped core" "$API_KEY" "$WORK/smoke-stopped.log"
+compose start core >/dev/null
+wait_core || fail "core did not restart after the stopped-container check"
+pass "smoke failed against a stopped core"
+
+# 2. Backup, wipe and restore the disposable hermes-home.
+BACKUP_OUT="$WORK/hermes-home.tar.gz"
+CLANKA_TAG_CORE=dev bash "$ROOT/scripts/backup.sh" --project "$PROJECT" --out "$BACKUP_OUT" >"$WORK/backup.log" 2>&1 ||
+	fail "backup failed: $(cat "$WORK/backup.log")"
+[[ -f "$BACKUP_OUT" ]] || fail "backup archive was not created"
+[[ "$(stat -c '%a' "$BACKUP_OUT")" == "600" ]] || fail "backup archive is not mode 0600"
+tar -tzf "$BACKUP_OUT" >/dev/null || fail "backup archive does not list cleanly"
+tar -tzf "$BACKUP_OUT" | grep -qF './t06-rehearsal-marker.txt' ||
+	fail "backup archive does not contain the marker"
+pass "backup wrote a 0600 archive that lists the marker"
+
+wait_core || fail "core did not return after the backup"
+compose stop core >/dev/null
+compose down --remove-orphans >/dev/null 2>&1 || true
+docker volume rm "${PROJECT}_hermes-home" >/dev/null 2>&1 || fail "could not wipe the disposable hermes-home"
+CLANKA_TAG_CORE=dev bash "$ROOT/scripts/backup.sh" --project "$PROJECT" --restore "$BACKUP_OUT" --volume hermes-home \
+	>"$WORK/restore.log" 2>&1 || fail "restore failed: $(cat "$WORK/restore.log")"
+pass "restore completed into a freshly created hermes-home"
+
+start_core dev
+marker_present || fail "the marker was not restored"
+[[ "$(env_mode)" == "600 10000:10000" ]] ||
+	fail "restored .env mode/owner is $(env_mode), want 600 10000:10000"
+pass "restored hermes-home has the marker and a 0600 hermes-owned .env"
+
+smoke "$API_KEY" "$WORK/smoke-restored.log" || {
+	cat "$WORK/smoke-restored.log" >&2
+	fail "smoke failed after the restore"
+}
+pass "smoke passed after the restore"
+
+# 3. Legacy volumes are read-only inputs and survive the rollback untouched.
+seed_volume assistant-data 'printf "legacy database\n" > /data/assistant.db && chmod 600 /data/assistant.db'
+seed_volume assistant-voices 'printf "safetensors voice\n" > /data/t06-voice.safetensors && chmod 600 /data/t06-voice.safetensors'
+seed_volume assistant-samples 'printf "wake samples\n" > /data/t06-sample.marker'
+VOICE_BEFORE="$(volume_state assistant-voices)"
+DATA_BEFORE="$(volume_state assistant-data)"
+SAMPLES_BEFORE="$(volume_state assistant-samples)"
+
+docker run --rm --network none --user 0:0 -v "${PROJECT}_assistant-voices:/voices:ro" \
+	--entrypoint sh "$IMAGE" -c 'grep -q "safetensors voice" /voices/t06-voice.safetensors' ||
+	fail "a read-only mount cannot see the synthetic voice state"
+pass "a read-only mount sees the synthetic assistant-voices state"
+
+CLANKA_TAG_CORE=dev bash "$ROOT/scripts/backup.sh" --project "$PROJECT" --no-stop --include-legacy \
+	--out "$WORK/hermes-home-with-legacy.tar.gz" >"$WORK/backup-legacy.log" 2>&1 ||
+	fail "legacy backup failed: $(cat "$WORK/backup-legacy.log")"
+for vol in assistant-data assistant-voices assistant-samples; do
+	archive="$(find "$WORK" -maxdepth 1 -name "${vol}-*.tar.gz" -print -quit)"
+	[[ -n "$archive" ]] || fail "the $vol archive was not created"
+	tar -tzf "$archive" >/dev/null || fail "the $vol archive does not list cleanly"
+done
+pass "legacy volumes were snapshotted read-only"
+
+[[ "$(volume_state assistant-voices)" == "$VOICE_BEFORE" ]] ||
+	fail "the assistant-voices volume changed during the backup"
+[[ "$(volume_state assistant-data)" == "$DATA_BEFORE" ]] ||
+	fail "the assistant-data volume changed during the backup"
+[[ "$(volume_state assistant-samples)" == "$SAMPLES_BEFORE" ]] ||
+	fail "the assistant-samples volume changed during the backup"
+pass "legacy volumes are byte-identical after the backup"
+
+# 4. Two local SHA-tagged revisions switch with --no-build, keeping the home.
+build_revision "$REV_A"
+build_revision "$REV_B"
+[[ "$REV_A" != "$REV_B" ]] || fail "the two rehearsal revisions are not distinct"
+
+switch_revision() {
+	local rev=$1
+	CLANKA_TAG_CORE="$rev" compose up -d --no-build --wait --wait-timeout 180 core >/dev/null ||
+		fail "the $rev revision did not start"
+	wait_core || fail "the $rev revision did not become healthy"
+	assert_image_revision "$rev"
+	marker_present || fail "hermes-home lost the marker on the $rev revision"
+}
+
+switch_revision "$REV_A"
+switch_revision "$REV_B"
+switch_revision "$REV_A"
+pass "two-revision rollback switched A -> B -> A with --no-build"
+
+[[ "$(volume_state assistant-voices)" == "$VOICE_BEFORE" ]] ||
+	fail "the rollback changed the assistant-voices volume"
+[[ "$(volume_state assistant-data)" == "$DATA_BEFORE" ]] ||
+	fail "the rollback changed the assistant-data volume"
+[[ "$(volume_state assistant-samples)" == "$SAMPLES_BEFORE" ]] ||
+	fail "the rollback changed the assistant-samples volume"
+pass "the rollback left every legacy volume untouched"
+
+smoke "$API_KEY" "$WORK/smoke-rollback.log" || {
+	cat "$WORK/smoke-rollback.log" >&2
+	fail "smoke failed after the rollback"
+}
+pass "smoke passed after the rollback"
+
+pass "all disposable T-06 rehearsal checks passed in project $PROJECT"

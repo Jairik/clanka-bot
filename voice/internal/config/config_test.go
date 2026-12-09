@@ -51,3 +51,39 @@ func TestNullSinkDisablesTheMicrophone(t *testing.T) {
 		t.Fatal("the headless fixture path must not open the microphone")
 	}
 }
+
+func TestBusyAddrDefaultsOff(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BusyAddr != "" {
+		t.Fatalf("BusyAddr = %q, want empty (disabled)", cfg.BusyAddr)
+	}
+}
+
+func TestBusyAddrAcceptsLoopbackAndWildcard(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	for _, addr := range []string{":8789", "127.0.0.1:8789", "0.0.0.0:8789", "[::1]:8789"} {
+		t.Setenv("VOICE_BUSY_ADDR", addr)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load(%q): %v", addr, err)
+		}
+		if cfg.BusyAddr != addr {
+			t.Fatalf("BusyAddr = %q, want %q", cfg.BusyAddr, addr)
+		}
+	}
+}
+
+func TestBusyAddrRejectsAPublicHost(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	t.Setenv("VOICE_BUSY_ADDR", "192.0.2.10:8789")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected a public busy address to fail")
+	}
+}

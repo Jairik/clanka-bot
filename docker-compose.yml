@@ -674,10 +674,18 @@ services:
       VOICE_DUCK_PERCENT: ${VOICE_DUCK_PERCENT:-25}
       VOICE_MCP_ADDR: ":8788"
       VOICE_MCP_TOKEN: ${VOICE_MCP_TOKEN:-}
+      # The deploy watcher's /busy probe. It is a separate listener so /mcp
+      # never leaves the private core-voice network; Compose publishes only
+      # this port, and only on loopback.
+      VOICE_BUSY_ADDR: ":8789"
       PULSE_SERVER: "unix:/run/pulse/native"
       PULSE_COOKIE: "/pulse-cookie/cookie"
       HOME: /tmp
       TZ: ${TZ:-UTC}
+    ports:
+      # The deploy watcher's busy probe only. Never publish :8788 (/mcp) or
+      # bind anything other than loopback.
+      - "127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}:8789"
     volumes:
       # Voice-owned run markers survive bridge restarts without the Hermes home.
       - voice-state:/data

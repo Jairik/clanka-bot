@@ -172,6 +172,20 @@ serve)
 	*) echo "stub tailscale serve $sub" ;;
 	esac
 	;;
+funnel)
+	sub="${1:-}"
+	shift || true
+	case "$sub" in
+	status)
+		if [[ -f "$dir/tailscale-funnel" ]]; then
+			cat "$dir/tailscale-funnel"
+		else
+			echo "No funnel routes configured"
+		fi
+		;;
+	*) echo "stub tailscale funnel $sub" ;;
+	esac
+	;;
 *) echo "stub tailscale $cmd" ;;
 esac
 EOF
@@ -257,11 +271,16 @@ new_repo() {
 setup_passing_fixture() {
 	local repo=$1
 
-	# .env file with owner
+	# .env file with owner and the Hermes core inputs
 	cat >"$repo/.env" <<'EOF'
 ASSISTANT_UID=1000
 ASSISTANT_GID=1000
 ASSISTANT_DASHBOARD_OWNER=operator@example.ts.net
+CLANKA_CORE_API_KEY=synthetic-core-api-key
+OPENCODE_GO_API_KEY=synthetic-provider-key
+CLANKA_CORE_WEBAPP_USERNAME=owner
+CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
+CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
 EOF
 
 	# Pulse socket and cookie
@@ -377,6 +396,11 @@ cat >"$REPO/.env" <<'EOF'
 ASSISTANT_UID=1000
 ASSISTANT_GID=1000
 ASSISTANT_DASHBOARD_OWNER=
+CLANKA_CORE_API_KEY=synthetic-core-api-key
+OPENCODE_GO_API_KEY=synthetic-provider-key
+CLANKA_CORE_WEBAPP_USERNAME=owner
+CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
+CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
 EOF
 run_doctor "$REPO" \
 	XDG_RUNTIME_DIR="$RUN_USER" \
@@ -395,6 +419,11 @@ cat >"$REPO/.env" <<EOF
 ASSISTANT_UID=1000
 ASSISTANT_GID=1000
 ASSISTANT_DASHBOARD_OWNER=$SECRET_OWNER
+CLANKA_CORE_API_KEY=synthetic-core-api-key
+OPENCODE_GO_API_KEY=synthetic-provider-key
+CLANKA_CORE_WEBAPP_USERNAME=owner
+CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
+CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
 EOF
 run_doctor "$REPO" \
 	XDG_RUNTIME_DIR="$RUN_USER" \
@@ -440,6 +469,11 @@ cat >"$REPO/.env" <<'EOF'
 ASSISTANT_UID=1005
 ASSISTANT_GID=1005
 ASSISTANT_DASHBOARD_OWNER=user@example.ts.net
+CLANKA_CORE_API_KEY=synthetic-core-api-key
+OPENCODE_GO_API_KEY=synthetic-provider-key
+CLANKA_CORE_WEBAPP_USERNAME=owner
+CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
+CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
 EOF
 echo "1005" >"$SCENARIO/id-u"
 echo "1005" >"$SCENARIO/id-g"
@@ -675,8 +709,87 @@ run_doctor "$REPO" \
 	HOME="$SCENARIO/home" \
 	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
 assert_status 0 "check 10: missing mapping warns"
-assert_out_contains "check 10: warns on missing mapping" "10. tailscale serve mapping: warn: no tailscale serve mapping for port 8082 found"
-assert_out_contains "check 10: suggests serve fix" "fix: tailscale serve --bg 8082"
+assert_out_contains "check 10: warns on missing mapping" "no tailscale serve mapping for the Hermes Webapp (8443 -> 9120) or the legacy Dashboard (8082) found"
+assert_out_contains "check 10: suggests the Webapp serve fix" "tailscale serve --bg --https=8443 http://127.0.0.1:9120"
+
+# Check passes when the Hermes Webapp route is mapped.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+cat >"$SCENARIO/tailscale-status" <<'EOF'
+https://clanka.example.ts.net:8443 (tailnet only)
+|-- / proxy http://127.0.0.1:9120
+EOF
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_status 0 "check 10: Webapp serve mapping passes"
+assert_out_contains "check 10: names the Webapp route" "Hermes Webapp 8443 -> 127.0.0.1:9120"
+
+# Check fails when Tailscale Funnel publishes a route publicly.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+cat >"$SCENARIO/tailscale-funnel" <<'EOF'
+https://clanka.example.ts.net (Funnel on)
+|-- / proxy http://127.0.0.1:8082
+EOF
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_nonzero "check 10: enabled Funnel fails"
+assert_out_contains "check 10: Funnel is named" "tailscale Funnel is enabled"
+assert_out_contains "check 10: Funnel has a fix" "tailscale funnel --bg off"
+
+# The negative Funnel status is not a failure.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+echo "Funnel is not enabled on this node" >"$SCENARIO/tailscale-funnel"
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_status 0 "check 10: a disabled Funnel still passes"
+assert_out_contains "check 10: legacy mapping still passes" "legacy Dashboard 8082 mapped"
+
+# Check 11 fails for each missing or empty Hermes core input without echoing values.
+for key in CLANKA_CORE_API_KEY OPENCODE_GO_API_KEY CLANKA_CORE_WEBAPP_USERNAME \
+	CLANKA_CORE_WEBAPP_PASSWORD CLANKA_CORE_WEBAPP_SECRET; do
+	new_scenario
+	REPO="$(new_repo)"
+	setup_passing_fixture "$REPO"
+	RUN_USER="$SCENARIO/run_user"
+	grep -v "^${key}=" "$REPO/.env" >"$REPO/.env.tmp"
+	mv "$REPO/.env.tmp" "$REPO/.env"
+	run_doctor "$REPO" \
+		XDG_RUNTIME_DIR="$RUN_USER" \
+		HOME="$SCENARIO/home" \
+		DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+	assert_nonzero "check 11: missing $key fails"
+	assert_out_contains "check 11: names the missing $key" "missing or empty: $key"
+	assert_out_not_contains "check 11: redacts the core key value" "synthetic-core-api-key"
+	assert_out_not_contains "check 11: redacts the provider key value" "synthetic-provider-key"
+	assert_out_not_contains "check 11: redacts the Webapp password" "synthetic-webapp-password"
+done
+
+# An empty value is treated as missing.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+sed -i 's/^CLANKA_CORE_API_KEY=.*/CLANKA_CORE_API_KEY=/' "$REPO/.env"
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_nonzero "check 11: empty core key fails"
+assert_out_contains "check 11: names the empty core key" "missing or empty: CLANKA_CORE_API_KEY"
 
 # Clean dev box passes all checks and exits 0.
 new_scenario
@@ -699,6 +812,7 @@ assert_out_contains "check 7 ok" "7. soloist receiver: ok"
 assert_out_contains "check 8 ok" "8. d-bus system bus socket: ok"
 assert_out_contains "check 9 ok" "9. git status and branch: ok"
 assert_out_contains "check 10 ok" "10. tailscale serve mapping: ok"
+assert_out_contains "check 11 ok" "11. hermes core .env: ok"
 
 if ((FAIL > 0)); then
 	printf '\n%d test(s) failed, %d passed\n' "$FAIL" "$PASS" >&2

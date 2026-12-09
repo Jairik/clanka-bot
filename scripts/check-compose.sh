@@ -17,6 +17,8 @@
 #     socket, D-Bus, Pulse socket or device, publishes only loopback ports,
 #     joins only the four core networks, and receives no other service's
 #     credential
+#   - the voice bridge publishes only its loopback busy probe (:8789); /mcp on
+#     :8788 never leaves the private core-voice network
 #
 # The compose file is expected to keep the flat layout used here: top-level
 # `services:` with two-space service keys. Keys may carry a trailing comment.
@@ -57,6 +59,9 @@ CORE_ENV_ALLOWED="API_SERVER_ENABLED API_SERVER_HOST API_SERVER_PORT API_SERVER_
 # VOICE_HERMES_API_KEY, never through a second core environment entry.
 CORE_ONLY_ENV="OPENCODE_GO_API_KEY CLANKA_CORE_API_KEY CLANKA_CORE_WEBAPP_USERNAME CLANKA_CORE_WEBAPP_PASSWORD CLANKA_CORE_WEBAPP_SECRET CLANKA_GITHUB_MCP_TOKEN CLANKA_NTFY_TOKEN CLANKA_SPOTIFY_CLIENT_ID"
 SHARED_ENV_RESERVATIONS="LIGHTS_MCP_TOKEN:core,lights VOICE_MCP_TOKEN:core,voice"
+VOICE_SERVICE="voice"
+VOICE_MCP_PORT=8788
+VOICE_BUSY_PORT=8789
 
 FAILURES=0
 WARNINGS=0
@@ -867,6 +872,37 @@ check_credential_boundaries() {
 	done < <(service_names)
 }
 
+# The voice bridge's speaker MCP stays on the private core-voice network. Its
+# only host publication is the deploy-watcher status probe, and that must stay
+# on loopback. A bare/0.0.0.0 entry or a publication of /mcp (:8788) would widen
+# speaker control past the bearer and the internal link.
+check_voice_publications() {
+	local block ports count=0 value
+	block="$(service_block "$VOICE_SERVICE")"
+	[[ -n "$block" ]] || return
+
+	ports="$(list_values ports "$block")"
+	if [[ -z "$ports" ]]; then
+		fail "voice: the loopback busy publication (:${VOICE_BUSY_PORT}) is required so deploy-watch can defer maintenance"
+		return
+	fi
+	while IFS= read -r value; do
+		[[ -n "$value" ]] || continue
+		count=$((count + 1))
+		if [[ "$value" != 127.0.0.1:* ]]; then
+			fail "voice: host publication must bind 127.0.0.1, found '$value'"
+		fi
+		case "$value" in
+		*:"$VOICE_BUSY_PORT") ;;
+		*:"$VOICE_MCP_PORT") fail "voice: /mcp (:$VOICE_MCP_PORT) must never be published; publish only the loopback busy port (:$VOICE_BUSY_PORT)" ;;
+		*) fail "voice: unexpected host publication '$value'; only the loopback busy port (:$VOICE_BUSY_PORT) may be published" ;;
+		esac
+	done <<<"$ports"
+	if ((count != 1)); then
+		fail "voice: publish exactly one loopback busy port (:$VOICE_BUSY_PORT), found $count"
+	fi
+}
+
 main() {
 	[[ -f "$COMPOSE_FILE" ]] || {
 		fail "missing compose file $COMPOSE_FILE"
@@ -888,6 +924,7 @@ main() {
 	check_core_network_definitions
 	check_core_volume_definitions
 	check_credential_boundaries
+	check_voice_publications
 
 	if ((FAILURES > 0)); then
 		printf 'check: %d failure(s), %d warning(s)\n' "$FAILURES" "$WARNINGS" >&2

@@ -8,9 +8,11 @@
 # so only the newest tip goes green. DEPLOY_WATCH_MIN_AGE adds an optional
 # settle window on top (off by default) for when the Pi has to build itself.
 #
-# A deploy also waits while the Assistant reports it is busy (GET /busy: music
+# The deploy waits while an audio owner reports it is busy (GET /busy: music
 # playing, a reply being spoken, an alarm ringing), up to DEPLOY_WATCH_MAX_DEFER
 # minutes past the settle window, so a restart does not cut a song in half.
+# Unset, the probe tries the T-02 voice bridge first and falls back to the
+# legacy Assistant only when the voice probe is unreachable.
 #
 #   scripts/deploy-watch.sh              deploy origin/main when it moves
 #   scripts/deploy-watch.sh --dry-run    report what would happen, change nothing
@@ -34,9 +36,16 @@ CI_ENABLED="${DEPLOY_WATCH_CI:-1}"
 # changed services. It was 15 when the Pi rebuilt every image itself; raise it
 # again if the Pi has to build (see docs/auto-deploy.md "Build load").
 SETTLE_MINUTES="${DEPLOY_WATCH_MIN_AGE:-0}"
-# The Assistant's busy probe on the host-published health port. Empty disables
-# the wait. An unreachable probe (the assistant is down) never blocks a deploy.
-BUSY_URL="${DEPLOY_WATCH_BUSY_URL-http://127.0.0.1:${ASSISTANT_HTTP_PORT:-8080}/busy}"
+# The busy probe. An explicit DEPLOY_WATCH_BUSY_URL wins; an explicit empty
+# value disables the wait. When it is unset, probe the voice bridge first and
+# fall back to the legacy Assistant only if the voice listener is unreachable.
+BUSY_URL="${DEPLOY_WATCH_BUSY_URL-}"
+BUSY_URL_EXPLICIT=0
+if [[ -n "${DEPLOY_WATCH_BUSY_URL+x}" ]]; then
+	BUSY_URL_EXPLICIT=1
+fi
+VOICE_BUSY_URL="http://127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}/busy"
+LEGACY_BUSY_URL="http://127.0.0.1:${ASSISTANT_HTTP_PORT:-8080}/busy"
 # Minutes past the settle window a busy Assistant may hold a deploy back, so
 # music left on all day cannot stall deploys forever.
 MAX_DEFER_MINUTES="${DEPLOY_WATCH_MAX_DEFER:-120}"
@@ -72,8 +81,12 @@ Environment:
   DEPLOY_WATCH_MIN_AGE   minutes a commit must have been on main before it is
                          deployed, so a burst of merges coalesces into one
                          deploy (default: 0, off)
-  DEPLOY_WATCH_BUSY_URL  the Assistant's busy probe
-                         (default: http://127.0.0.1:8080/busy; empty disables)
+  DEPLOY_WATCH_BUSY_URL  the busy probe (default: unset, which probes the voice
+                         bridge at 127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}/busy
+                         and falls back to the legacy assistant at
+                         127.0.0.1:${ASSISTANT_HTTP_PORT:-8080}/busy only when
+                         the voice listener is unreachable; an explicit empty
+                         value disables the wait)
   DEPLOY_WATCH_MAX_DEFER minutes past the settle window that a busy Assistant
                          may hold a deploy back (default: 120)
 
@@ -163,24 +176,46 @@ else:
 PY
 )"
 
-# Print "busy <reasons>", "idle" or "unknown" for the Assistant right now.
+# Print "busy <reasons>", "idle" or "unknown" for the active audio owner right
+# now. An explicit URL is used alone; otherwise the voice bridge is asked first
+# and the legacy Assistant is tried only when that probe cannot be reached.
 # Never fails the caller: unknown deploys, because an assistant that does not
 # answer is one a restart cannot interrupt (and may well fix).
 busy_state() {
-	local body state
-	if [[ -z "$BUSY_URL" ]] || ! command -v python3 >/dev/null 2>&1; then
+	local body state url
+	if ! command -v python3 >/dev/null 2>&1; then
 		printf 'unknown\n'
 		return 0
 	fi
-	if ! body="$(curl -fsS --max-time 5 "$BUSY_URL" 2>/dev/null)"; then
-		printf 'unknown\n'
+	if [[ "$BUSY_URL_EXPLICIT" -eq 1 ]]; then
+		[[ -n "$BUSY_URL" ]] || {
+			printf 'unknown\n'
+			return 0
+		}
+		if ! body="$(curl -fsS --max-time 5 "$BUSY_URL" 2>/dev/null)"; then
+			printf 'unknown\n'
+			return 0
+		fi
+		state="$(printf '%s' "$body" | python3 -c "$BUSY_PARSER" 2>/dev/null || true)"
+		case "$state" in
+		idle | busy\ *) printf '%s\n' "$state" ;;
+		*) printf 'unknown\n' ;;
+		esac
 		return 0
 	fi
-	state="$(printf '%s' "$body" | python3 -c "$BUSY_PARSER" 2>/dev/null || true)"
-	case "$state" in
-	idle | busy\ *) printf '%s\n' "$state" ;;
-	*) printf 'unknown\n' ;;
-	esac
+
+	for url in "$VOICE_BUSY_URL" "$LEGACY_BUSY_URL"; do
+		if ! body="$(curl -fsS --max-time 5 "$url" 2>/dev/null)"; then
+			continue
+		fi
+		state="$(printf '%s' "$body" | python3 -c "$BUSY_PARSER" 2>/dev/null || true)"
+		case "$state" in
+		idle | busy\ *) printf '%s\n' "$state" ;;
+		*) printf 'unknown\n' ;;
+		esac
+		return 0
+	done
+	printf 'unknown\n'
 }
 
 # Seconds since a commit landed on main, clamped at zero. A commit timestamped
@@ -203,7 +238,8 @@ target_age() {
 
 main() {
 	local dry_run=0 force=0 arg changes err target current target_short current_short status
-	local branch upstream built settle_secs age busy state_file deployed
+	local branch upstream built settle_secs age busy state_file deployed busy_probe=1
+	[[ "$BUSY_URL_EXPLICIT" -eq 1 && -z "$BUSY_URL" ]] && busy_probe=0
 
 	for arg in "$@"; do
 		case "$arg" in
@@ -311,15 +347,15 @@ main() {
 
 	# Do not restart the stack in the middle of a song, a reply or a ringing
 	# alarm. The next tick asks again; past the cap the deploy goes ahead.
-	if ((force == 0)) && [[ -n "$BUSY_URL" ]]; then
+	if ((force == 0 && busy_probe == 1)); then
 		busy="$(busy_state)"
 		if [[ "$busy" == busy\ * ]]; then
 			age="$(target_age "$target")"
 			if ((age < settle_secs + MAX_DEFER_MINUTES * 60)); then
-				log "assistant is busy (${busy#busy }); deferring $target_short to a later tick"
+				log "audio owner is busy (${busy#busy }); deferring $target_short to a later tick"
 				exit 0
 			fi
-			warn "assistant is still busy (${busy#busy }) after ${MAX_DEFER_MINUTES}m of deferral; deploying $target_short anyway"
+			warn "audio owner is still busy (${busy#busy }) after ${MAX_DEFER_MINUTES}m of deferral; deploying $target_short anyway"
 		fi
 	fi
 

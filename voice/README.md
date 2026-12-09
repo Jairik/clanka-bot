@@ -79,6 +79,22 @@ reply, which is what avoids a deadlock when Hermes invokes its own speaker tool
 inline. `set_volume` runs through the same floor. `play_sound` and `speak` duck
 music once they acquire it. A wake interrupts the current unit before its earcon.
 
+## Deploy status endpoint
+
+`VOICE_BUSY_ADDR` (Compose: `:8789`) enables a listener separate from the MCP
+server. It serves only `GET /busy`:
+
+```json
+{"busy": true, "reasons": ["speaking", "reply", "music"]}
+```
+
+The reasons are `speaking` (speaker floor), `listening` (microphone capture),
+`reply` (a reply turn in flight) and `music` (a matched Pulse stream, probed
+with a short timeout). `scripts/deploy-watch.sh` uses it to defer a restart
+while audio work is active. `/mcp` stays on `VOICE_MCP_ADDR` (`:8788`) on the
+private `core-voice` network; Compose publishes only the busy port, on
+`127.0.0.1`. An empty `VOICE_BUSY_ADDR` disables the listener.
+
 ## Reply streaming and timing
 
 Only `message.delta` / `assistant.delta` text reaches TTS. Tool events,

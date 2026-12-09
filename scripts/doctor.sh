@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Preflight health and configuration checks for the deployment host.
 #
-# Inspects Docker, .env, PulseAudio/PipeWire sockets and cookies, runtime
-# directories, exports permissions, disk space, Soloist receiver keys, D-Bus,
-# git status, and Tailscale serve proxy mappings.
+# Inspects Docker, .env, Hermes core credentials, PulseAudio/PipeWire sockets
+# and cookies, runtime directories, exports permissions, disk space, Soloist
+# receiver keys, D-Bus, git status, and Tailscale Serve/Funnel mappings.
+# Values are never printed: a check names a missing key or host only.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -330,19 +331,60 @@ check_git() {
 	fi
 }
 
-# Verify Tailscale reverse proxy configuration for port 8082 if installed.
+# Verify the Hermes core's private .env inputs are present without printing any
+# value. The API key is required by the smoke check; the Webapp triad is what
+# turns on its fail-closed sign-in.
+check_core_env() {
+	local env_file="${ENV_FILE:-$ROOT/.env}"
+	local key value missing=()
+
+	if [[ ! -f "$env_file" ]]; then
+		check_fail 11 "hermes core .env" ".env file not found" "cp .env.example .env && chmod 600 .env"
+		return
+	fi
+
+	for key in CLANKA_CORE_API_KEY OPENCODE_GO_API_KEY \
+		CLANKA_CORE_WEBAPP_USERNAME CLANKA_CORE_WEBAPP_PASSWORD \
+		CLANKA_CORE_WEBAPP_SECRET; do
+		value="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$env_file" 2>/dev/null |
+			tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+		[[ -n "$value" ]] || missing+=("$key")
+	done
+
+	if ((${#missing[@]} > 0)); then
+		check_fail 11 "hermes core .env" "missing or empty: ${missing[*]}" \
+			"set ${missing[*]} in $env_file; values are never printed"
+		return
+	fi
+	check_ok 11 "hermes core .env"
+}
+
+# Verify Tailscale reverse proxy configuration for the Hermes Webapp
+# (HTTPS 8443 -> 9120) or the legacy Dashboard (8082), and refuse Funnel.
 check_tailscale() {
 	if ! command -v tailscale >/dev/null 2>&1 || ! tailscale version >/dev/null 2>&1; then
 		check_ok 10 "tailscale serve mapping" "tailscale not installed"
 		return
 	fi
 
-	local serve_out
+	local funnel_out serve_out
+	funnel_out="$(tailscale funnel status 2>&1 || true)"
+	if grep -qiE 'funnel[[:space:]]+(on|enabled)' <<<"$funnel_out" ||
+		{ grep -qi 'funnel' <<<"$funnel_out" && grep -qi '[[:space:]]proxy[[:space:]]' <<<"$funnel_out"; }; then
+		check_fail 10 "tailscale serve mapping" "tailscale Funnel is enabled; a public route exposes the Pi without tailnet identity" \
+			"tailscale funnel --bg off (or: tailscale funnel reset) and keep only tailscale serve routes"
+		return
+	fi
+
 	serve_out="$(tailscale serve status 2>&1 || true)"
-	if grep -q '8082' <<<"$serve_out"; then
-		check_ok 10 "tailscale serve mapping" "port 8082 mapped"
+	if grep -q '8443' <<<"$serve_out" && grep -q '9120' <<<"$serve_out"; then
+		check_ok 10 "tailscale serve mapping" "Hermes Webapp 8443 -> 127.0.0.1:9120"
+	elif grep -q '8082' <<<"$serve_out"; then
+		check_ok 10 "tailscale serve mapping" "legacy Dashboard 8082 mapped"
 	else
-		check_warn 10 "tailscale serve mapping" "no tailscale serve mapping for port 8082 found" "tailscale serve --bg 8082"
+		check_warn 10 "tailscale serve mapping" \
+			"no tailscale serve mapping for the Hermes Webapp (8443 -> 9120) or the legacy Dashboard (8082) found" \
+			"tailscale serve --bg --https=8443 http://127.0.0.1:9120 (or legacy: tailscale serve --bg 8082)"
 	fi
 }
 
@@ -358,6 +400,7 @@ main() {
 	check_dbus
 	check_git
 	check_tailscale
+	check_core_env
 
 	if ((FAILURES > 0)); then
 		printf '\ndoctor: %d check(s) failed, %d warning(s)\n' "$FAILURES" "$WARNINGS" >&2

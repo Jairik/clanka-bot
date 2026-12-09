@@ -619,6 +619,8 @@ write_voice_service() {
     cap_drop:
       - ALL
     pids_limit: 256
+    ports:
+      - "127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}:8789"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8788/healthz"]
 YAML
@@ -975,8 +977,55 @@ test_rejects_core_extra_port_and_host_escape_keys() {
 	assert_out_contains "device_cgroup_rules is named" "core: device_cgroup_rules is not allowed"
 }
 
-test_rejects_dbus_directory_mount_on_another_service() {
+test_voice_requires_one_loopback_busy_publication() {
 	new_fixture
+	write_valid_assistant_compose
+	write_voice_service
+	sed -i '/^    ports:$/,+1d' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "voice without a busy publication fails"
+	assert_out_contains "the missing busy publication is named" "voice: the loopback busy publication (:8789) is required"
+}
+
+test_rejects_voice_non_loopback_publication() {
+	new_fixture
+	write_valid_assistant_compose
+	write_voice_service
+	sed -i 's|"127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}:8789"|"0.0.0.0:${CLANKA_VOICE_BUSY_PORT:-8789}:8789"|' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "a LAN-bound voice publication fails"
+	assert_out_contains "the loopback rule is named" "voice: host publication must bind 127.0.0.1"
+
+	new_fixture
+	write_valid_assistant_compose
+	write_voice_service
+	sed -i 's|"127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}:8789"|"8789:8789"|' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "a bare voice publication fails"
+	assert_out_contains "the bare port is refused" "voice: host publication must bind 127.0.0.1"
+}
+
+test_rejects_voice_mcp_publication() {
+	new_fixture
+	write_valid_assistant_compose
+	write_voice_service
+	sed -i 's|"127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}:8789"|"127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}:8788"|' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "publishing the MCP port fails"
+	assert_out_contains "the MCP port is named" "voice: /mcp (:8788) must never be published"
+}
+
+test_rejects_voice_extra_publication() {
+	new_fixture
+	write_valid_assistant_compose
+	write_voice_service
+	sed -i '/^      - "127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}:8789"$/a\      - "127.0.0.1:18790:8790"' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "an extra voice publication fails"
+	assert_out_contains "the unexpected publication is named" "voice: unexpected host publication"
+}
+
+test_rejects_dbus_directory_mount_on_another_service() {	new_fixture
 	write_valid_assistant_compose
 	write_voice_service
 	sed -i '/^  voice:/,$ s|^    pids_limit: 256$|    pids_limit: 256\n    volumes:\n      - /run/dbus:/run/dbus:ro|' "$FIXTURE/docker-compose.yml"
@@ -1131,6 +1180,10 @@ run_test test_real_compose_file_passes
 run_test test_accepts_lights_system_bus_mount
 run_test test_requires_lights_system_bus_mount
 run_test test_rejects_system_bus_mount_on_another_service
+run_test test_voice_requires_one_loopback_busy_publication
+run_test test_rejects_voice_non_loopback_publication
+run_test test_rejects_voice_mcp_publication
+run_test test_rejects_voice_extra_publication
 run_test test_rejects_web_search_health_dependency
 run_test test_accepts_core_isolation_policy
 run_test test_rejects_core_host_bind

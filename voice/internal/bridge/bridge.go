@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Jairik/clanka-bot/voice/internal/hermes"
@@ -94,6 +95,9 @@ type Bridge struct {
 
 	reconcileTimeout time.Duration
 	sentenceBuffer   int
+	// active counts in-flight reply turns. The deploy watcher reads it through
+	// Active so a busy status never depends on speech already having started.
+	active atomic.Int32
 }
 
 const defaultSentenceBuffer = 8
@@ -151,6 +155,8 @@ func (b *Bridge) Respond(ctx context.Context, req Request) error {
 	if transcript == "" {
 		return nil
 	}
+	b.active.Add(1)
+	defer b.active.Add(-1)
 	started := time.Now()
 
 	if err := b.reconcilePending(ctx); err != nil {
@@ -266,6 +272,11 @@ func (b *Bridge) Respond(ctx context.Context, req Request) error {
 		b.cancelAndClear(turn, "turn ended without a terminal event")
 		return errors.New("bridge: run ended without a terminal event")
 	}
+}
+
+// Active reports whether a non-empty voice reply turn is in flight.
+func (b *Bridge) Active() bool {
+	return b.active.Load() > 0
 }
 
 // reconcilePending settles a marker left by an earlier process before a new

@@ -20,6 +20,8 @@ make check       # check compose/Dockerfile deployment conventions
 make deploy      # the Pi path: pull, build, start, wait for health, prune
 make rollback SHA=<commit>
 make prune-images  # reclaim old SHA-tagged images (policy below)
+make backup      # stop core, snapshot hermes-home as a 0600 archive, restart
+make t06-rehearsal  # disposable smoke/backup/rollback rehearsal (never the Pi)
 make build-arm64 # optional QEMU arm64 build of every image (not for latency)
 sudo bash scripts/install-deploy-watch.sh  # opt in to the auto-deploy timer (auto-deploy.md)
 ```
@@ -639,7 +641,90 @@ container never inherits the legacy Compose env vars (`GITHUB_TOKEN`,
 when `CLANKA_NTFY_ENABLED` is enabled with `CLANKA_NTFY_TOPIC` and a non-empty
 `CLANKA_NTFY_TOKEN`) into `$HERMES_HOME/.env`.
 
+### Hermes cutover preparation (T-06 Stage A)
+
+Stage A replaces the operator workflows that depended on the legacy Dashboard
+without deleting the legacy stack. The live Pi cutover, hands-on audio checks,
+tailnet ACL changes and legacy deletion remain gated for T-06b.
+
+#### Post-deploy smoke
+
+`make smoke` (or `scripts/smoke.sh`) checks the loopback core:
+
+- `CLANKA_CORE_API_KEY` is required. A missing or empty key fails non-zero; a
+  missing legacy `ASSISTANT_DASHBOARD_OWNER` never skips the check.
+- It reads `CLANKA_CORE_API_PORT` (default 8642), `CLANKA_CORE_WEBAPP_PORT`
+  (default 9120) and the Webapp auth triad from the environment or
+  `SMOKE_ENV_FILE` (`$ROOT/.env`).
+- `GET /health` must return 200. `GET /v1/models` without a bearer must return
+  401; with the bearer it must return 200 and a non-empty `data` list. The
+  bearer is passed through a mode-0600 header file and is never printed.
+- When the Webapp triad is configured, or `SMOKE_REQUIRE_WEBAPP=1` demands it,
+  `GET /api/status` must return 200 with `auth_required == true` and `"basic"`
+  in `auth_providers`.
+- `SMOKE_TIMEOUT`, `SMOKE_CORE_URL` and `SMOKE_WEBAPP_URL` tune the probe.
+
+#### Voice busy deferral
+
+The T-02 voice bridge serves a separate `GET /busy` endpoint returning
+`{"busy": bool, "reasons": [...]}`. Reasons come from live state: `speaking`
+(speaker floor), `listening` (microphone capture), `reply` (a voice reply turn
+in flight) and `music` (a matched Pulse stream, probed with a short timeout).
+Set `VOICE_BUSY_ADDR` (`:8789` in Compose) to enable it; empty disables it.
+
+Compose publishes only
+`127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}:8789` for that service. `/mcp`
+stays on `:8788` on the private `core-voice` network and is never published;
+`scripts/check-compose.sh` rejects any other voice host publication, including
+`0.0.0.0` and the MCP port.
+
+When `DEPLOY_WATCH_BUSY_URL` is unset, `scripts/deploy-watch.sh` probes the
+voice bridge first and falls back to the legacy assistant
+(`ASSISTANT_HTTP_PORT`, default 8080) only when the voice probe is
+unreachable. An explicitly empty `DEPLOY_WATCH_BUSY_URL` disables the wait, and
+an explicit URL still overrides both. Past `DEPLOY_WATCH_MAX_DEFER` minutes the
+deploy proceeds with a warning.
+
+#### Backup and restore
+
+```sh
+make backup                                   # hermes-home, mode 0600
+make backup INCLUDE_LEGACY=1                  # plus the three legacy volumes
+AGE_RECIPIENT=age1... make backup             # encrypted .tar.gz.age
+scripts/backup.sh --restore <archive> --volume hermes-home
+```
+
+The script resolves the Compose project (or takes `--project`), stops `core`
+around the snapshot unless `--no-stop` is passed, mounts the source volume
+read-only, verifies the archive lists cleanly, and restarts `core`. A restore
+refuses to run while `core` is running, extracts as `10000:10000` and forces
+`/data/.env` to mode 0600. Legacy volumes are optional read-only inputs and are
+never modified or deleted.
+
+#### Disposable rehearsal
+
+`make t06-rehearsal` runs `scripts/tests/t06_rehearsal_test.sh` with a fresh
+Compose project, synthetic credentials and random loopback ports. It proves:
+
+1. the real core passes `scripts/smoke.sh`, and fails with a bad key, a missing
+   key or a stopped container;
+2. `scripts/backup.sh` snapshots a marker and the durable `.env`, the volume is
+   wiped, restore brings both back with mode `0600` / `10000:10000`, and smoke
+   still passes;
+3. legacy volumes are readable through a read-only mount and are byte-identical
+   after `--include-legacy`, and a two-revision `--no-build` rollback
+   (A → B → A) keeps `hermes-home` and every legacy volume intact.
+
+Every container, network, volume and rehearsal image is removed on exit. It
+never touches the Pi, tailnet, real credentials or real volumes.
+
+**Gated for T-06b:** the controlled Pi deploy, real microphone/speaker and
+Funnel checks, live tailnet policy changes, real integrations, and deletion of
+the legacy services, models, demos and ADRs 0001–0008.
+
 ### Shipping a Dashboard UI-only change
+
+
 
 The UI and the API ship separately (ADR
 [0007](adr/0007-the-ui-is-a-versioned-artifact.md)). A page fix does not need a
@@ -949,16 +1034,22 @@ without the other.
       survives container restarts and image rebuilds. `assistant` is its only
       mounter. It holds settings overrides and unencrypted secrets (API keys,
       tokens) in a file mode 0600; treat a backup like the secrets it contains.
-- [ ] Back up and restore the database. `make backup OWNER=<your-tailnet-login>`
-      downloads an authenticated copy of the live SQLite file to `backups/`
-      (`POST /api/ui/backup`; owner-only and same-origin). The backup is
-      published with mode 0600 after the download succeeds. It contains the
-      secrets table, so keep it in a private location. To restore, stop the assistant
-      (`docker compose stop assistant`), replace `assistant-data/assistant.db`
-      (and its `-wal`/`-shm` siblings if present) with the backup on the same
-      volume, start it (`docker compose start assistant`) and check the migration
-      log in `docker compose logs assistant` for a clean startup and no failed
-      migrations.
+- [ ] Back up the Hermes core's durable volume. `make backup` runs
+      `scripts/backup.sh`: it stops `core` for a consistent snapshot, writes a
+      `backups/hermes-home-<UTC>.tar.gz` archive with mode 0600, verifies that
+      it lists cleanly, and starts `core` again. `--include-legacy` (or
+      `make backup INCLUDE_LEGACY=1`) also snapshots the existing
+      `assistant-data`, `assistant-voices` and `assistant-samples` volumes
+      read-only; legacy volumes are never mutated or deleted. Set
+      `AGE_RECIPIENT=age1...` to write a `.tar.gz.age` archive instead. Restore
+      with `scripts/backup.sh --restore <archive> --volume hermes-home` while
+      `core` is stopped; extraction is chowned to `10000:10000` and
+      `/data/.env` is forced to mode 0600. The archive contains the durable
+      `.env`, so treat it like the secrets it holds. The legacy database and
+      wake recordings stay in their own volumes for rollback and are not
+      imported. To restore one of them, stop `assistant`, extract the matching
+      legacy archive into that volume, start it, and check the migration log in
+      `docker compose logs assistant` for a clean startup.
 - [ ] The `web-search` (SearXNG) service is internal-only: Compose publishes no
       host port for it, runs no valkey and keeps no data volume. It reads
       `searxng/config/settings.yml` (JSON output, limiter off, three engines,

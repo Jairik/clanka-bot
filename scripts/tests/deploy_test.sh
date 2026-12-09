@@ -249,7 +249,12 @@ new_repo() {
 	cp "$REPO_ROOT/scripts/soloist-setup.sh" "$repo/scripts/soloist-setup.sh"
 	cp "$REPO_ROOT/scripts/prune-images.sh" "$repo/scripts/prune-images.sh"
 	cp "$REPO_ROOT/scripts/image-keys.py" "$repo/scripts/image-keys.py"
-	cp "$REPO_ROOT/scripts/smoke.sh" "$repo/scripts/smoke.sh"
+	# A deterministic smoke fixture: real smoke.sh is covered by smoke_test.sh
+	# and needs a live core, which this deploy fixture deliberately lacks.
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "smoke: ok fixture"
+EOF
 	mkdir -p "$repo/assistant"
 	echo 'FROM scratch' >"$repo/assistant/Dockerfile"
 	chmod +x "$repo/scripts/deploy.sh" "$repo/scripts/soloist-setup.sh" "$repo/scripts/prune-images.sh" "$repo/scripts/smoke.sh"
@@ -987,44 +992,6 @@ EOF
 	assert_out_not_contains "smoke turn did not run" "running post-deploy smoke turn"
 }
 
-# A partial or colliding backup must never be published as a successful copy.
-test_backup_is_private_and_atomic() {
-	local repo out
-	repo=$(new_repo)
-	new_scenario
-	mkdir "$SCENARIO/bin"
-	cat >"$SCENARIO/bin/curl" <<'EOF'
-#!/usr/bin/env bash
-# curl's final argument is its output file.
-printf '%s' "${BACKUP_BODY:?}" >"${!#}"
-exit "${BACKUP_STATUS:-0}"
-EOF
-	cat >"$SCENARIO/bin/date" <<'EOF'
-#!/usr/bin/env bash
-# Use a fixed name to exercise same-second backups.
-echo 20261117-010203
-EOF
-	chmod +x "$SCENARIO/bin/"{curl,date}
-	out="$repo/backups/assistant-20261117-010203.db"
-	OUT="$SCENARIO/backup-output"
-	(
-		cd "$repo" || exit
-		umask 022
-		export PATH="$SCENARIO/bin:$PATH" OWNER=owner@example.test
-		BACKUP_BODY=partial BACKUP_STATUS=18 make backup && exit 1
-		[[ -z "$(find backups -mindepth 1 -print -quit)" ]] || exit 1
-		BACKUP_BODY=complete make backup || exit 1
-		[[ "$(cat "$out")" == complete && "$(stat -c '%a' "$out")" == 600 ]] || exit 1
-		if BACKUP_BODY=duplicate make backup; then
-			exit 1
-		fi
-		[[ "$(cat "$out")" == complete ]]
-	) >"$OUT" 2>&1
-	STATUS=$?
-	assert_status 0 "backup publishes only a complete mode-0600 file"
-	[[ "$(grep -c '^Wrote ' "$OUT")" == 1 ]] && pass || fail "only the complete backup reports success"
-}
-
 run_test() {
 	local name=$1
 	printf '== %s\n' "$name"
@@ -1073,7 +1040,6 @@ run_test test_dashboard_change_only_updates_its_image_key
 run_test test_deploy_runs_smoke_turn
 run_test test_deploy_smoke_failure_fails_deploy
 run_test test_deploy_smoke_disabled_skips
-run_test test_backup_is_private_and_atomic
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

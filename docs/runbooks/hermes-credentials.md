@@ -19,68 +19,64 @@ merged with core.
 | Soloist receiver key | `~/.cache/clanka/soloist/api-key` | Private to `soloist`; never in the core home or this archive |
 | Voice state | `voice-state` volume | Run markers only; no credential |
 
-The legacy assistant database (`assistant-data`) and its `make backup` target
-are a separate backup. Do not mix the two generations in one archive.
+The legacy `assistant-data`, `assistant-voices` and `assistant-samples`
+volumes are a separate generation. `scripts/backup.sh --include-legacy` can
+snapshot them read-only alongside the core home, but nothing is imported
+between generations and a backup never mutates them.
 
 ## Backup
 
-Use an encrypted destination outside the checkout. `age` is shown; `gpg
---encrypt --recipient <id>` is equivalent. Never put a passphrase in argv.
-Never leave a plaintext archive in the repo, `/tmp` or a chat attachment.
+`scripts/backup.sh` owns the safe path: it resolves the Compose project, stops
+`core` around a read-only snapshot (unless `--no-stop`), writes a mode-0600
+archive, verifies it lists cleanly and restarts `core`. Use an encrypted
+destination outside the checkout. `age` is shown; `gpg --encrypt --recipient
+<id>` is equivalent. Never put a passphrase in argv, and never leave a plaintext
+archive in the repo, `/tmp` or a chat attachment.
 
 The core (and therefore the Webapp and voice replies) is unavailable during the
 stop window. Do not start a second gateway to cover it.
 
 ```sh
-# Run from the checkout. Stop the one gateway so SQLite and .env are consistent.
-repo="${CLANKA_REPO:-$PWD}"
-cd "$repo"
-compose_project="$(docker compose config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
-umask 077
-mkdir -p "$HOME/clanka-backups"
-stamp="$(date +%Y%m%d-%H%M%S)"
-docker compose stop core
-docker run --rm -v "${compose_project}_hermes-home:/data:ro" alpine \
-  tar -C /data -czf - . |
-  age -r "$AGE_RECIPIENT" -o "$HOME/clanka-backups/hermes-home-$stamp.tar.gz.age"
-tar -C "$repo" -czf - .env |
-  age -r "$AGE_RECIPIENT" -o "$HOME/clanka-backups/hermes-env-$stamp.tar.gz.age"
-docker compose start core
+# Run from the checkout. Stops/starts core and writes a 0600 archive.
+AGE_RECIPIENT="$AGE_RECIPIENT" OUT="$HOME/clanka-backups/hermes-home-$(date +%Y%m%d-%H%M%S).tar.gz.age" \
+  bash scripts/backup.sh
+# Add the legacy data/voice/wake volumes read-only:
+bash scripts/backup.sh --include-legacy --out "$HOME/clanka-backups/hermes-home-$(date +%Y%m%d-%H%M%S).tar.gz"
+# Keep the host inputs, which live outside the named volume, separate:
+tar -C "$PWD" -czf - .env |
+  age -r "$AGE_RECIPIENT" -o "$HOME/clanka-backups/hermes-env-$(date +%Y%m%d-%H%M%S).tar.gz.age"
 ```
 
-Keep the host `.env` backup separate: it is outside the named volume. Verify
-the archives decrypt and list without restoring or printing values:
+Verify an encrypted archive decrypts and lists without restoring or printing
+values:
 
 ```sh
-age -d -i "$AGE_KEY" "$HOME/clanka-backups/hermes-home-$stamp.tar.gz.age" |
-  tar -tzf - | sed -n '1,20p'
+age -d -i "$AGE_KEY" "$HOME/clanka-backups/hermes-home-<stamp>.tar.gz.age" |
+  tar -tf - | sed -n '1,20p'
 ```
 
 Record only the file name, date, size, checksum and the key identity in the
 operator log. Do not record secret values, transcript content or device
-identifiers. Restart core, then repeat the local checks in
-[hermes-access.md](hermes-access.md#owner-proof).
+identifiers. Restart core (the script already does), then repeat the local
+checks in [hermes-access.md](hermes-access.md#owner-proof).
 
 ## Restore
 
 Restore into a stopped core. Never start a second gateway against the same
-`hermes-home`.
+`hermes-home`. `scripts/backup.sh` refuses while `core` runs, recreates a wiped
+volume with the Compose labels, extracts as `10000:10000` and forces
+`/data/.env` to mode 0600.
 
 ```sh
-repo="${CLANKA_REPO:-$PWD}"
-cd "$repo"
-compose_project="$(docker compose config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
 docker compose stop core
-
-# Volume first: ownership and the durable .env mode are part of the restore.
-age -d -i "$AGE_KEY" "$HOME/clanka-backups/hermes-home-<stamp>.tar.gz.age" |
-  docker run --rm -i -v "${compose_project}_hermes-home:/data" alpine \
-    sh -c 'tar -C /data -xzf - && chown -R 10000:10000 /data && chmod 0600 /data/.env'
+AGE_IDENTITY_FILE="$AGE_KEY" bash scripts/backup.sh \
+  --restore "$HOME/clanka-backups/hermes-home-<stamp>.tar.gz.age" \
+  --volume hermes-home
 
 # Host inputs second.
 age -d -i "$AGE_KEY" "$HOME/clanka-backups/hermes-env-<stamp>.tar.gz.age" |
-  tar -C "$repo" -xzf -
-chmod 600 "$repo/.env"
+  tar -C "$PWD" -xzf -
+chmod 600 "$PWD/.env"
 
 docker compose up -d --force-recreate core
 ```
@@ -135,6 +131,7 @@ switch or removing only the token leaves a dangling `${...}` reference in
 - The Compose policy (`scripts/check-compose.sh`) allows only the core's own
   environment names and the two named volumes. A backup command that mounts a
   host path into core is a policy violation, not a shortcut.
-- The local runtime fixture in `scripts/tests/t05_access_test.sh` uses synthetic
-  values only; it proves the boundary, not a real restore. A real restore drill
-  is an owner action.
+- The local runtime fixtures `scripts/tests/t05_access_test.sh` and
+  `make t06-rehearsal` use synthetic values only. They prove the boundary and a
+  disposable backup/restore, not a real Pi restore; the production drill is an
+  owner action.

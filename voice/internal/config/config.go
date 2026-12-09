@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -55,6 +56,10 @@ type Config struct {
 	MCPAddr  string
 	MCPToken string
 
+	// Deploy-watcher status listener. Empty disables it; the only host
+	// publication is loopback, and /mcp is never served here.
+	BusyAddr string
+
 	LogLevel string
 }
 
@@ -91,6 +96,7 @@ func Load() (Config, error) {
 		ThresholdDBFS: float("VOICE_THRESHOLD_DBFS", -50),
 		MCPAddr:       env("VOICE_MCP_ADDR", ":8788"),
 		MCPToken:      os.Getenv("VOICE_MCP_TOKEN"),
+		BusyAddr:      env("VOICE_BUSY_ADDR", ""),
 		LogLevel:      env("VOICE_LOG_LEVEL", "info"),
 	}
 	if strings.TrimSpace(cfg.HermesAPIKey) == "" {
@@ -124,6 +130,17 @@ func Load() (Config, error) {
 		// A null sink is the headless fixture path; the mic could still run,
 		// but the fixture keeps both off so no host audio is touched.
 		cfg.MicEnabled = false
+	}
+	if cfg.BusyAddr != "" {
+		host, _, err := net.SplitHostPort(cfg.BusyAddr)
+		if err != nil {
+			return Config{}, fmt.Errorf("VOICE_BUSY_ADDR must be a host:port address: %w", err)
+		}
+		switch host {
+		case "", "0.0.0.0", "127.0.0.1", "::1":
+		default:
+			return Config{}, fmt.Errorf("VOICE_BUSY_ADDR host %q is not loopback; the busy listener must stay local", host)
+		}
 	}
 	return cfg, nil
 }

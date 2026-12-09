@@ -178,7 +178,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install wire-format and test dependencies
-        run: pip install "wyoming==1.11.0" numpy pytest
+        run: pip install "wyoming==1.11.0" numpy pytest "ruamel.yaml==0.18.6"
       - name: scripts/tests Python suites
         run: python -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - name: scripts/prototype-run/tests Python suites
@@ -187,6 +187,10 @@ jobs:
         run: python -m unittest discover -s wakeword/tests -p 'test_*.py' -v
       - name: Hermes sidecar tests
         run: python -m unittest discover -s hermes/tests -p 'test_*.py' -v
+      - name: Hermes core tests
+        run: python -m unittest discover -s core/tests -p 'test_*.py' -v
+      - name: Lights MCP tests
+        run: python -m unittest discover -s mcp/lights/tests -p 'test_*.py' -v
       - name: TTS and STT server tests
         run: python -m pytest tts/tests stt/tests -q
       - name: deploy.sh black-box tests
@@ -195,6 +199,18 @@ jobs:
         run: bash scripts/tests/deploy_watch_test.sh
       - name: check-compose.sh black-box tests
         run: bash scripts/tests/check_compose_test.sh
+      - name: voice staging black-box tests
+        run: bash scripts/tests/voice_staging_test.sh
+      - name: smoke.sh black-box tests
+        run: bash scripts/tests/smoke_test.sh
+      - name: doctor.sh black-box tests
+        run: bash scripts/tests/doctor_test.sh
+      - name: prune-images black-box tests
+        run: bash scripts/tests/prune_images_test.sh
+      - name: check-dockerignore black-box tests
+        run: bash scripts/tests/check_dockerignore_test.sh
+      - name: backup.sh black-box tests
+        run: bash scripts/tests/backup_test.sh
 
   compose:
     # Validates the compose file itself and the deployment conventions the

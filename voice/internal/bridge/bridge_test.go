@@ -607,3 +607,44 @@ func TestRespondFallsBackToRunCompletedOutput(t *testing.T) {
 		t.Fatalf("spoken = %q", got)
 	}
 }
+
+func TestActiveTracksAnInFlightReply(t *testing.T) {
+	turn := newScriptTurn("run_voice")
+	block := make(chan struct{})
+	released := make(chan struct{}, 1)
+	speaker := &fakeSpeaker{block: block, released: released}
+	b := newBridge(t, &scriptEngine{turn: turn}, speaker, nil, nil)
+	if b.Active() {
+		t.Fatal("a fresh bridge must be idle")
+	}
+	done := make(chan error, 1)
+	go func() { done <- b.Respond(context.Background(), Request{Transcript: "synthetic"}) }()
+
+	turn.events <- hermes.Event{Name: "message.delta", Data: map[string]any{"delta": "First sentence. "}}
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("the reply did not reach the speaker")
+	}
+	if !b.Active() {
+		t.Fatal("a reply blocked in the speaker must be active")
+	}
+	close(block)
+	turn.events <- hermes.Event{Name: "run.completed", Data: map[string]any{"output": "First sentence."}}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if b.Active() {
+		t.Fatal("a finished reply must be inactive")
+	}
+}
+
+func TestActiveIgnoresAnEmptyTranscript(t *testing.T) {
+	b := newBridge(t, &scriptEngine{turn: newScriptTurn("run_voice")}, &fakeSpeaker{}, nil, nil)
+	if err := b.Respond(context.Background(), Request{Transcript: "   "}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Active() {
+		t.Fatal("an empty transcript must not mark the bridge active")
+	}
+}

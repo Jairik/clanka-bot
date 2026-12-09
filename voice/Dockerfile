@@ -21,5 +21,5 @@ COPY --from=build /out/voice /usr/local/bin/voice
 # stays writable without a root stage.
 USER 1000:1000
 WORKDIR /app
-EXPOSE 8788
+EXPOSE 8788 8789
 ENTRYPOINT ["/usr/local/bin/voice"]

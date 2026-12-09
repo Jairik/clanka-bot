@@ -17,6 +17,7 @@ import (
 
 	"github.com/Jairik/clanka-bot/voice/internal/audio"
 	"github.com/Jairik/clanka-bot/voice/internal/bridge"
+	"github.com/Jairik/clanka-bot/voice/internal/busy"
 	"github.com/Jairik/clanka-bot/voice/internal/config"
 	"github.com/Jairik/clanka-bot/voice/internal/earcon"
 	"github.com/Jairik/clanka-bot/voice/internal/hermes"
@@ -84,9 +85,11 @@ func run(cfg config.Config, logger *slog.Logger) error {
 
 	var ducker *music.Ducker
 	var musicEvents music.PulseEvents
+	var musicProbe busy.MusicProbe
 	if cfg.Duck && cfg.SinkMode == "pulse" {
 		streams := music.NewPulseStreams(cfg.Pacat, cfg.MusicMatch)
 		musicEvents = streams
+		musicProbe = streams
 		ducker = music.NewDucker(streams, cfg.DuckPercent, logger)
 		// A crash can leave a Pulse stream input at the ducked level; restore
 		// it once before any speech starts.
@@ -116,6 +119,14 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	mcp, err := mcpserver.New(cfg.MCPAddr, cfg.MCPToken, audioService, logger)
 	if err != nil {
 		return err
+	}
+
+	var busyServer *busy.Server
+	if cfg.BusyAddr != "" {
+		busyServer, err = busy.New(cfg.BusyAddr, gate, reply.Active, musicProbe, logger)
+		if err != nil {
+			return err
+		}
 	}
 
 	// A marker left by the previous process is settled before a new turn can
@@ -187,11 +198,19 @@ func run(cfg config.Config, logger *slog.Logger) error {
 
 	var wg sync.WaitGroup
 	wg.Add(1)
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		defer wg.Done()
 		errCh <- mcp.Run(ctx)
 	}()
+	if busyServer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errCh <- busyServer.Run(ctx)
+		}()
+		logger.Info("voice: busy status enabled", "addr", cfg.BusyAddr)
+	}
 	if cfg.MicEnabled {
 		wg.Add(1)
 		go func() {

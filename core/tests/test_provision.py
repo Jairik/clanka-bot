@@ -7,7 +7,11 @@ rule that a legacy environment name alone cannot register an integration.
 
 from __future__ import annotations
 
+import json
+import re
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +25,53 @@ from ruamel.yaml import YAML  # noqa: E402
 import provision  # noqa: E402
 
 SOURCE = CORE
+
+_POSIX_VARIABLE = re.compile(r"\$\{(?P<name>[^\}:]*)(?::-(?P<default>[^\}]*))?\}")
+
+
+def reference_dotenv_values(text: str) -> dict[str, str]:
+    """A minimal pinned-parser model for the lines provision writes.
+
+    It mirrors python-dotenv's parse_binding unquoting for the two quoting
+    styles provision emits and then resolves the same ``${NAME}`` /
+    ``${NAME:-default}`` grammar against earlier file lines.
+    """
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, raw = line.split("=", 1)
+        raw = raw.strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+            raw = raw[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        elif len(raw) >= 2 and raw[0] == raw[-1] == "'":
+            raw = raw[1:-1].replace("\\'", "'").replace("\\\\", "\\")
+
+        def resolve(match: re.Match[str]) -> str:
+            referenced = match.group("name")
+            if referenced in values:
+                return values[referenced]
+            default = match.group("default")
+            return default if default is not None else ""
+
+        values[name.strip()] = _POSIX_VARIABLE.sub(resolve, raw)
+    return values
+
+
+def pinned_core_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        probe = subprocess.run(
+            ["docker", "image", "inspect", "clanka/core:dev"],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
 
 
 class ProvisionTests(unittest.TestCase):
@@ -209,6 +260,83 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(config["mcp_servers"]["github"]["headers"]["Authorization"], "Bearer ${GITHUB_MCP_TOKEN}")
         text = self.env_file()
         self.assertIn('GITHUB_MCP_TOKEN="token with space and \\"quote\\""', text)
+
+    def test_literal_dotenv_references_survive_a_round_trip(self):
+        secret = 'sk-literal-${FOO}-and-$BAR-${BAZ:-qux}-with "space"'
+        self.run_provision(
+            CLANKA_GITHUB_MCP_ENABLED="true",
+            CLANKA_GITHUB_MCP_TOKEN=secret,
+        )
+        text = self.env_file()
+        raw_line = next(line for line in text.splitlines() if line.startswith("GITHUB_MCP_TOKEN="))
+        # A literal ${NAME} in the credential must not remain expandable in
+        # the raw file; ${:-$} resolves to the literal $ before the brace.
+        self.assertNotIn("${FOO}", raw_line)
+        self.assertIn("${:-$}{FOO}", raw_line)
+        self.assertEqual(reference_dotenv_values(text)["GITHUB_MCP_TOKEN"], secret)
+
+        # A second boot must be byte-idempotent, not double-escape.
+        self.run_provision(
+            CLANKA_GITHUB_MCP_ENABLED="true",
+            CLANKA_GITHUB_MCP_TOKEN=secret,
+        )
+        self.assertEqual(self.env_file(), text)
+
+    def test_bare_dollar_references_are_not_escaped(self):
+        self.run_provision(
+            CLANKA_GITHUB_MCP_ENABLED="true",
+            CLANKA_GITHUB_MCP_TOKEN="token-$BAR-only",
+        )
+        text = self.env_file()
+        self.assertIn("GITHUB_MCP_TOKEN=token-$BAR-only", text)
+        self.assertEqual(reference_dotenv_values(text)["GITHUB_MCP_TOKEN"], "token-$BAR-only")
+
+    @unittest.skipUnless(pinned_core_available(), "pinned clanka/core:dev image is unavailable")
+    def test_literal_references_match_the_pinned_dotenv_parser(self):
+        secret = 'sk-literal-${FOO}-$BAR-${BAZ:-qux}-with "space" and \\backslash'
+        self.run_provision(
+            CLANKA_GITHUB_MCP_ENABLED="true",
+            CLANKA_GITHUB_MCP_TOKEN=secret,
+        )
+        text = self.env_file()
+        script = (
+            "import io, json, sys\n"
+            "from pathlib import Path\n"
+            "from dotenv import dotenv_values\n"
+            "sys.path.insert(0, '/opt/hermes')\n"
+            "from hermes_cli.env_loader import _parse_dotenv_file, _resolve_dotenv_assignments\n"
+            "text = sys.stdin.read()\n"
+            "Path('/tmp/provision-check.env').write_text(text, encoding='utf-8')\n"
+            "raw = dotenv_values(stream=io.StringIO(text))\n"
+            "assignments = _parse_dotenv_file(Path('/tmp/provision-check.env'))\n"
+            "resolved = _resolve_dotenv_assignments(assignments, {}, override=True)\n"
+            "print(json.dumps({\n"
+            "    'dotenv_values': raw.get('GITHUB_MCP_TOKEN'),\n"
+            "    'hermes_loader': resolved.get('GITHUB_MCP_TOKEN'),\n"
+            "}))\n"
+        )
+        result = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-i",
+                "--entrypoint",
+                "/opt/hermes/.venv/bin/python",
+                "clanka/core:dev",
+                "-c",
+                script,
+            ],
+            input=text,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        got = json.loads(result.stdout)
+        self.assertEqual(got["dotenv_values"], secret)
+        self.assertEqual(got["hermes_loader"], secret)
 
 
 if __name__ == "__main__":

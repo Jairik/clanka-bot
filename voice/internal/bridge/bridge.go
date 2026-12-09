@@ -29,6 +29,10 @@ import (
 // it; tests supply a scripted fake.
 type Turn interface {
 	RunID() string
+	// SessionID is the live session the run was admitted into (a compression
+	// child after a rotation). ParentSessionID is the configured transcript.
+	SessionID() string
+	ParentSessionID() string
 	Next() (hermes.Event, error)
 	Err() error
 	Status() string
@@ -44,9 +48,9 @@ type Engine interface {
 }
 
 // Reconciler settles a run recorded by a previous process. It must not stop a
-// run that belongs to another session.
+// run that belongs to another transcript.
 type Reconciler interface {
-	ReconcileRun(ctx context.Context, sessionID, runID string, timeout time.Duration) (hermes.RunStatus, error)
+	ReconcileRun(ctx context.Context, owner hermes.RunOwnership, runID string, timeout time.Duration) (hermes.RunStatus, error)
 }
 
 // Marker persists the one run this process owns. It contains no prompt text.
@@ -174,7 +178,15 @@ func (b *Bridge) Respond(ctx context.Context, req Request) error {
 
 	runID := turn.RunID()
 	if b.marker != nil {
-		if err := b.marker.SetActiveRun(state.Record{RunID: runID, SessionID: b.sessionID}); err != nil {
+		record := state.Record{RunID: runID, SessionID: b.sessionID}
+		// Persist the live session Hermes admitted the run into. A compression
+		// rotation makes it a child of the configured transcript, so keep the
+		// configured parent for the restart ownership check.
+		if admitted := strings.TrimSpace(turn.SessionID()); admitted != "" && admitted != b.sessionID {
+			record.SessionID = admitted
+			record.ParentSessionID = b.sessionID
+		}
+		if err := b.marker.SetActiveRun(record); err != nil {
 			// The run is live but cannot be recovered after a crash. Stop it
 			// now rather than leave an unowned run behind.
 			if stopErr := turn.CancelAndWait(ctx); stopErr != nil {
@@ -293,12 +305,19 @@ func (b *Bridge) reconcilePending(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	if record.SessionID != b.sessionID {
-		return fmt.Errorf("recorded run belongs to session %q, not %q", record.SessionID, b.sessionID)
+	if record.SessionID == "" {
+		return fmt.Errorf("recorded run %s has no session identity", record.RunID)
+	}
+	parent := record.Parent()
+	if parent != b.sessionID {
+		return fmt.Errorf("recorded run belongs to session %q, not %q", parent, b.sessionID)
 	}
 	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), b.reconcileTimeout)
 	defer cancel()
-	status, err := b.reconciler.ReconcileRun(reconcileCtx, b.sessionID, record.RunID, b.reconcileTimeout)
+	status, err := b.reconciler.ReconcileRun(reconcileCtx, hermes.RunOwnership{
+		ParentSessionID:   b.sessionID,
+		AdmittedSessionID: record.Admitted(),
+	}, record.RunID, b.reconcileTimeout)
 	if err != nil {
 		return fmt.Errorf("reconcile run %s: %w", record.RunID, err)
 	}
@@ -374,6 +393,13 @@ func (b *Bridge) readTurn(ctx context.Context, turn Turn, chunks chan<- string) 
 					return readOutcome{err: fmt.Errorf("stream ended before a terminal event: %w", confirmErr)}
 				}
 				if status.Status == "completed" {
+					// The stream can close before any delta arrives (a buffered
+					// replay miss or an early proxy close). The terminal status
+					// still carries the reply text; speak it instead of flushing
+					// an empty chunker and returning without speech.
+					if !spokeAny && fallback == "" && strings.TrimSpace(status.Output) != "" {
+						fallback = status.Output
+					}
 					if !flush() {
 						return readOutcome{err: ctx.Err()}
 					}

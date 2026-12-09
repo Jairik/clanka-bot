@@ -63,21 +63,33 @@ compose)
 		esac
 		;;
 	ps)
-		if [[ "${1:-}" == "--status" ]]; then
+		while [[ "${1:-}" == "--status" ]]; do
 			shift 2
-		fi
-		if [[ "${1:-}" == "-q" ]]; then
-			if [[ "${2:-}" == "voice" ]]; then
-				if [[ -f "$dir/voice-running" ]]; then
-					echo "cid-voice"
-				fi
-			elif grep -qxF "${2:-}" "$dir/containers" 2>/dev/null; then
-				echo "cid-${2:-}"
-			fi
-		elif [[ "${1:-}" == "--services" ]]; then
+		done
+		all=0
+		quiet=0
+		services=0
+		svc=""
+		for arg in "$@"; do
+			case "$arg" in
+			-a | --all) all=1 ;;
+			-q) quiet=1 ;;
+			--services) services=1 ;;
+			-*) ;;
+			*) svc="$arg" ;;
+			esac
+		done
+		if [[ "$services" -eq 1 ]]; then
 			# Only running, defined services: `docker compose ps --services`
 			# drops orphans and profiled services whose profile is inactive.
 			grep -xF -f "$dir/services" "$dir/containers" 2>/dev/null || true
+		elif [[ "$quiet" -eq 1 && -n "$svc" ]]; then
+			if [[ "$svc" == "voice" && -f "$dir/voice-running" ]]; then
+				echo "cid-voice"
+			elif grep -qxF "$svc" "$dir/containers" 2>/dev/null ||
+				{ [[ "$all" -eq 1 ]] && grep -qxF "$svc" "$dir/all-containers" 2>/dev/null; }; then
+				echo "cid-$svc"
+			fi
 		else
 			echo "stub compose ps"
 		fi
@@ -192,8 +204,9 @@ git_config() {
 new_repo() {
 	local repo remote
 	repo="$(mktemp -d "$TMP/repo.XXXXXX")"
-	mkdir -p "$repo/scripts"
+	mkdir -p "$repo/scripts/lib"
 	cp "$WATCH_SRC" "$repo/scripts/deploy-watch.sh"
+	cp "$REPO_ROOT/scripts/lib/dotenv.sh" "$repo/scripts/lib/dotenv.sh"
 	if [[ "${1:-}" == "stub-deploy" ]]; then
 		printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/deploy.sh"
 	else
@@ -201,7 +214,7 @@ new_repo() {
 	fi
 	cp "$REPO_ROOT/scripts/soloist-setup.sh" "$repo/scripts/soloist-setup.sh"
 	chmod +x "$repo/scripts/deploy-watch.sh" "$repo/scripts/deploy.sh"
-	printf 'exports/\n' >"$repo/.gitignore"
+	printf 'exports/\n.env\n' >"$repo/.gitignore"
 	cat >"$repo/docker-compose.yml" <<'YAML'
 services:
   assistant:
@@ -800,6 +813,39 @@ test_voice_busy_port_can_be_overridden() {
 	assert_out_contains "the deferral still names the reason" "audio owner is busy (speaking); deferring $short"
 }
 
+test_voice_busy_port_is_read_from_the_env_file() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	printf 'CLANKA_VOICE_BUSY_PORT=9876\n' >"$repo/.env"
+	WATCH_BUSY_URL="__UNSET__"
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "a voice busy port from .env is not an error"
+	grep -qF 'http://127.0.0.1:9876/busy' "$SCENARIO/exec-calls" &&
+		pass || fail "the .env CLANKA_VOICE_BUSY_PORT was not honoured"
+	assert_out_contains "the .env deferral names the reason" "audio owner is busy (music); deferring $short"
+}
+
+test_legacy_busy_port_is_read_from_the_env_file() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	printf 'ASSISTANT_HTTP_PORT=9090\n' >"$repo/.env"
+	WATCH_BUSY_URL="__UNSET__"
+	# No running voice container: the legacy fallback must use the .env port.
+	printf '{"busy":true,"reasons":["reply"]}\n' >"$SCENARIO/busy-body"
+	run_watch "$repo"
+	assert_status 0 "a legacy busy port from .env is not an error"
+	assert_curl_contains "the .env ASSISTANT_HTTP_PORT is used" "127.0.0.1:9090/busy"
+	assert_out_contains "the legacy .env deferral works" "audio owner is busy (reply); deferring $short"
+}
+
 test_explicit_empty_busy_url_disables_the_probe() {
 	local repo
 	repo=$(new_repo)
@@ -928,6 +974,8 @@ run_test test_idle_voice_probe_deploys_without_legacy_probe
 run_test test_voice_probe_unreachable_falls_back_to_assistant
 run_test test_both_busy_probes_unreachable_deploys
 run_test test_voice_busy_port_can_be_overridden
+run_test test_voice_busy_port_is_read_from_the_env_file
+run_test test_legacy_busy_port_is_read_from_the_env_file
 run_test test_explicit_empty_busy_url_disables_the_probe
 run_test test_busy_deferral_is_capped
 run_test test_force_ignores_a_busy_assistant

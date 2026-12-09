@@ -3,11 +3,14 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Jairik/clanka-bot/voice/internal/audio"
+	"github.com/Jairik/clanka-bot/voice/internal/busy"
 	"github.com/Jairik/clanka-bot/voice/internal/playback"
 	"github.com/Jairik/clanka-bot/voice/internal/speech"
 )
@@ -62,9 +65,10 @@ func (s *fakeSTTStream) Close() error            { return nil }
 func (s *fakeSTTStream) Refused() <-chan error   { return s.refused }
 
 type fakePlayer struct {
-	mu     sync.Mutex
-	cue    int
-	events *[]string
+	mu         sync.Mutex
+	cue        int
+	interrupts int
+	events     *[]string
 }
 
 func (p *fakePlayer) PlayCue(context.Context, []byte, audio.Format) (speech.Result, error) {
@@ -77,25 +81,64 @@ func (p *fakePlayer) PlayCue(context.Context, []byte, audio.Format) (speech.Resu
 	return speech.Result{StartedAt: time.Now(), FirstAudio: time.Millisecond}, nil
 }
 
+func (p *fakePlayer) Interrupt() {
+	p.mu.Lock()
+	p.interrupts++
+	p.mu.Unlock()
+}
+
+func (p *fakePlayer) interruptCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.interrupts
+}
+
 type fakeResponder struct {
-	events  *[]string
-	started chan struct{}
-	block   bool
-	err     error
+	mu              sync.Mutex
+	events          *[]string
+	started         chan struct{}
+	startOnce       sync.Once
+	block           bool
+	err             error
+	calls           []string
+	holdAfterCancel bool
+	release         chan struct{}
 }
 
 func (r *fakeResponder) Respond(ctx context.Context, req Request) error {
+	r.mu.Lock()
+	r.calls = append(r.calls, req.Transcript)
+	first := len(r.calls) == 1
 	if r.events != nil {
 		*r.events = append(*r.events, "respond:"+req.Transcript)
 	}
-	if r.started != nil {
-		close(r.started)
+	started := r.started
+	block := r.block
+	err := r.err
+	hold := r.holdAfterCancel && first
+	release := r.release
+	r.mu.Unlock()
+	if started != nil {
+		r.startOnce.Do(func() { close(started) })
 	}
-	if r.block {
+	if hold {
+		<-ctx.Done()
+		if release != nil {
+			<-release
+		}
+		return ctx.Err()
+	}
+	if block {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return r.err
+	return err
+}
+
+func (r *fakeResponder) transcripts() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.calls...)
 }
 
 type fakeDucker struct {
@@ -103,6 +146,8 @@ type fakeDucker struct {
 	ducks   int
 	restore int
 	events  *[]string
+	gate    chan struct{}
+	entered chan struct{}
 }
 
 func (d *fakeDucker) Duck(context.Context) (func(), error) {
@@ -111,7 +156,15 @@ func (d *fakeDucker) Duck(context.Context) (func(), error) {
 	if d.events != nil {
 		*d.events = append(*d.events, "duck")
 	}
+	gate, entered := d.gate, d.entered
+	d.gate = nil
 	d.mu.Unlock()
+	if gate != nil {
+		if entered != nil {
+			close(entered)
+		}
+		<-gate
+	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -212,11 +265,10 @@ func TestSessionSpeaksAfterTranscriptionAndRestoresDuck(t *testing.T) {
 }
 
 func TestSessionBargeInCancelsTheReplyAndKeepsDuckRestored(t *testing.T) {
-	var events []string
-	player := &fakePlayer{events: &events}
-	ducker := &fakeDucker{events: &events}
+	player := &fakePlayer{}
+	ducker := &fakeDucker{}
 	started := make(chan struct{})
-	responder := &fakeResponder{events: &events, started: started, block: true}
+	responder := &fakeResponder{started: started, block: true}
 	loop := newTestLoop(&fakeSTT{transcript: "synthetic question"}, responder, player, ducker)
 	// The watch stream fires on its first mic write, which happens while the
 	// reply is still playing.
@@ -344,5 +396,247 @@ func TestSessionReleasesTheCapturePhaseBeforeTheReply(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("session did not finish after the fake reply was interrupted")
+	}
+}
+
+func TestWakeOpensCaptureBeforeDucking(t *testing.T) {
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	ducker := &fakeDucker{gate: gate, entered: entered}
+	loop := newTestLoop(&fakeSTT{}, &fakeResponder{}, &fakePlayer{}, ducker)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = loop.session(ctx, "clanker")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("duck was not entered")
+	}
+	// The duck is deliberately still blocked. /busy must already report the
+	// microphone capture that began on wake.
+	if !loop.deps.Arbiter.Capturing() {
+		t.Fatal("capture was not held while the duck was still blocking")
+	}
+	server, err := busy.New("127.0.0.1:0", loop.deps.Arbiter, nil, nil, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reasons := server.Reasons(context.Background()); !hasReason(reasons, "listening") {
+		t.Fatalf("busy reasons = %v, want listening", reasons)
+	}
+	close(gate)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not stop after cancel")
+	}
+}
+
+func hasReason(reasons []string, want string) bool {
+	for _, reason := range reasons {
+		if reason == want {
+			return true
+		}
+	}
+	return false
+}
+
+// countingSTT records the frames each stream receives. It proves a barge-in
+// does not starve the replacement utterance's capture.
+type countingSTT struct {
+	mu          sync.Mutex
+	opens       int
+	transcripts []string
+	streams     []*countingSTTStream
+}
+
+func (s *countingSTT) Open(context.Context) (STTStream, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	transcript := ""
+	if s.opens < len(s.transcripts) {
+		transcript = s.transcripts[s.opens]
+	}
+	stream := &countingSTTStream{
+		transcript: transcript,
+		refused:    make(chan error),
+		finished:   make(chan struct{}),
+	}
+	s.opens++
+	s.streams = append(s.streams, stream)
+	return stream, nil
+}
+
+func (s *countingSTT) stream(index int) *countingSTTStream {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index >= len(s.streams) {
+		return nil
+	}
+	return s.streams[index]
+}
+
+type countingSTTStream struct {
+	mu         sync.Mutex
+	frames     int
+	transcript string
+	refused    chan error
+	finished   chan struct{}
+	finishOnce sync.Once
+}
+
+func (s *countingSTTStream) Write([]byte) error {
+	s.mu.Lock()
+	s.frames++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *countingSTTStream) Finish() (string, error) {
+	s.finishOnce.Do(func() { close(s.finished) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return fmt.Sprintf("%s:%d", s.transcript, s.frames), nil
+}
+
+func (s *countingSTTStream) Close() error          { return nil }
+func (s *countingSTTStream) Refused() <-chan error { return s.refused }
+func (s *countingSTTStream) frameCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.frames
+}
+
+func TestBargeInCapturesReplacementWhileStopIsHeld(t *testing.T) {
+	release := make(chan struct{})
+	player := &fakePlayer{}
+	responder := &fakeResponder{
+		started:         make(chan struct{}),
+		holdAfterCancel: true,
+		release:         release,
+	}
+	stt := &countingSTT{transcripts: []string{"first question", "second question"}}
+	loop := newTestLoop(stt, responder, player, &fakeDucker{})
+	// The watch stream fires on its first mic write, which happens while the
+	// reply is still playing.
+	loop.deps.Wake = firingWake{}
+
+	go func() {
+		feed(loop, speechFrames(3))
+		feed(loop, silenceFrames(5))
+	}()
+	type sessionResult struct {
+		bargeIn bool
+		name    string
+		err     error
+	}
+	firstDone := make(chan sessionResult, 1)
+	go func() {
+		bargeIn, name, err := loop.session(context.Background(), "clanker")
+		firstDone <- sessionResult{bargeIn: bargeIn, name: name, err: err}
+	}()
+	select {
+	case <-responder.started:
+	case <-time.After(time.Second):
+		t.Fatal("first responder did not start")
+	}
+	interruptsBefore := player.interruptCount()
+	// One live frame triggers the barge-in. Its reply's stop confirmation is
+	// held open by the fake responder.
+	loop.frames <- micFrame{pcm: make([]byte, 320), at: time.Now()}
+	var first sessionResult
+	select {
+	case first = <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("barge-in blocked on the Hermes stop confirmation")
+	}
+	if first.err != nil || !first.bargeIn || first.name != "clanker" {
+		t.Fatalf("first session = %#v", first)
+	}
+	if player.interruptCount() <= interruptsBefore {
+		t.Fatalf("barge-in did not interrupt playback (before=%d after=%d)", interruptsBefore, player.interruptCount())
+	}
+	// Drop the silence tail the first turn left queued; the replacement
+	// stream's frame count must be exactly its own utterance.
+	for len(loop.frames) > 0 {
+		<-loop.frames
+	}
+
+	// The next turn opens its own STT and captures the replacement utterance
+	// while the first reply is still confirming its stop.
+	secondDone := make(chan error, 1)
+	go func() {
+		_, _, err := loop.session(context.Background(), "clanker")
+		secondDone <- err
+	}()
+	feed(loop, speechFrames(3))
+	feed(loop, silenceFrames(5))
+	deadline := time.Now().Add(2 * time.Second)
+	var secondStream *countingSTTStream
+	for {
+		secondStream = stt.stream(1)
+		if secondStream != nil && hasFinished(secondStream) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replacement utterance was not transcribed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// 3 speech frames plus the 5 silence frames that reach the configured
+	// 50 ms endpoint window (10 ms each). Every one must reach STT.
+	if got := secondStream.frameCount(); got != 8 {
+		t.Fatalf("replacement stream saw %d frames, want 8 (no dropped capture frames)", got)
+	}
+	if calls := responder.transcripts(); len(calls) != 1 {
+		t.Fatalf("responder calls = %v; the next run must wait for the held stop", calls)
+	}
+	close(release)
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second session: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second session did not finish after the stop was released")
+	}
+	calls := responder.transcripts()
+	if len(calls) != 2 || !strings.HasPrefix(calls[0], "first question") || !strings.HasPrefix(calls[1], "second question") {
+		t.Fatalf("responder calls = %v", calls)
+	}
+}
+
+func hasFinished(s *countingSTTStream) bool {
+	select {
+	case <-s.finished:
+		return true
+	default:
+		return false
+	}
+}
+
+func TestShutdownWaitsForADetachedReply(t *testing.T) {
+	loop := newTestLoop(&fakeSTT{}, &fakeResponder{}, &fakePlayer{}, &fakeDucker{})
+	done := make(chan error, 1)
+	loop.detachReply(done)
+	finished := make(chan struct{})
+	go func() {
+		loop.waitPendingReply()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+		t.Fatal("shutdown did not wait for the detached reply")
+	case <-time.After(30 * time.Millisecond):
+	}
+	done <- context.Canceled
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish after the detached reply settled")
 	}
 }

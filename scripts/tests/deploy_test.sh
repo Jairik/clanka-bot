@@ -59,7 +59,15 @@ compose)
 	version) echo "Docker Compose version v2.test" ;;
 	config)
 		case "${1:-}" in
-		--services) cat "$dir/services" ;;
+		--services)
+			# config --services honours active COMPOSE_PROFILES: a service
+			# listed in inactive-services is defined but not active.
+			if [[ -f "$dir/inactive-services" ]]; then
+				grep -vxF -f "$dir/inactive-services" "$dir/services"
+			else
+				cat "$dir/services"
+			fi
+			;;
 		--images) cat "$dir/images" ;;
 		--environment) cat "$dir/compose-environment" 2>/dev/null || true ;;
 		--format) cat "$dir/config.json" 2>/dev/null || echo '{"services":{}}' ;;
@@ -67,18 +75,32 @@ compose)
 		esac
 		;;
 	ps)
-		if [[ "${1:-}" == "-q" ]]; then
-			svc="${2:-}"
-			if grep -qxF "$svc" "$dir/containers" 2>/dev/null; then
-				echo "cid-$svc"
-			fi
-		elif [[ "${1:-}" == "--services" ]]; then
+		all=0
+		quiet=0
+		services=0
+		svc=""
+		for arg in "$@"; do
+			case "$arg" in
+			-a | --all) all=1 ;;
+			-q) quiet=1 ;;
+			--services) services=1 ;;
+			-*) ;;
+			*) svc="$arg" ;;
+			esac
+		done
+		if [[ "$services" -eq 1 ]]; then
 			# Only running, defined services: `docker compose ps --services`
 			# drops orphans (not in the current compose) and profiled
 			# services that were not started because their profile is
 			# inactive. Model that as the intersection of the container
 			# set with the service set.
 			grep -xF -f "$dir/services" "$dir/containers" 2>/dev/null || true
+		elif [[ "$quiet" -eq 1 && -n "$svc" ]]; then
+			# `ps -a -q` also sees a container that exited right after up.
+			if grep -qxF "$svc" "$dir/containers" 2>/dev/null ||
+				{ [[ "$all" -eq 1 ]] && grep -qxF "$svc" "$dir/all-containers" 2>/dev/null; }; then
+				echo "cid-$svc"
+			fi
 		else
 			echo "stub compose ps"
 		fi
@@ -159,7 +181,42 @@ image)
 	esac
 	;;
 ps)
-	cat "$dir/running" 2>/dev/null || true
+	# Host-wide audio-owner probe. `--format` asks for service names,
+	# `-q` asks for ids, and a label filter selects one service.
+	svc=""
+	ids=0
+	format=0
+	for arg in "$@"; do
+		case "$arg" in
+		label=com.docker.compose.service=*) svc="${arg##*=}" ;;
+		-q) ids=1 ;;
+		--format | --format=*) format=1 ;;
+		esac
+	done
+	if [[ -n "$svc" ]]; then
+		if grep -qxF "$svc" "$dir/running" 2>/dev/null; then
+			if [[ "$ids" -eq 1 ]]; then
+				echo "cid-$svc"
+			else
+				echo "$svc"
+			fi
+		fi
+	else
+		cat "$dir/running" 2>/dev/null || true
+	fi
+	;;
+stop)
+	for arg in "$@"; do
+		case "$arg" in
+		cid-*)
+			svc="${arg#cid-}"
+			grep -vxF "$svc" "$dir/running" >"$dir/running.new" 2>/dev/null || true
+			mv "$dir/running.new" "$dir/running"
+			echo "stopped $svc" >>"$dir/calls"
+			;;
+		esac
+	done
+	echo "stopped"
 	;;
 tag)
 	[[ -f "$dir/local-images" ]] && printf '%s\n' "${2:-}" >>"$dir/local-images"
@@ -408,6 +465,17 @@ test_deploy_refuses_a_running_voice_owner() {
 	assert_calls_not_contains "owner conflict prevents Compose up" "docker compose up"
 }
 
+test_make_up_refuses_a_running_voice_owner() {
+	local repo
+	repo=$(new_repo)
+	new_scenario
+	printf '%s\n' voice >"$SCENARIO/running"
+	run_make "$repo" up
+	assert_nonzero "make up refuses while voice runs"
+	assert_out_contains "make up explains the audio-owner conflict" "stop the running audio owner"
+	assert_calls_not_contains "the refusal prevents compose up" "docker compose up -d"
+}
+
 test_deploys_behind_upstream() {
 	local repo other remote sha
 	repo=$(new_repo)
@@ -438,7 +506,7 @@ test_waits_for_every_service() {
 	run_deploy "$repo"
 	assert_status 0 "multi-service deploy succeeds"
 	assert_out_contains "deploy waits for all services" "all 2 service"
-	assert_calls_contains "deploy checks the second service" "docker compose ps -q tts"
+	assert_calls_contains "deploy checks the second service" "docker compose ps -a -q tts"
 }
 
 test_provisions_the_receiver_before_compose_up() {
@@ -459,15 +527,16 @@ test_deploy_without_spotify_key_skips_receiver() {
 	repo=$(new_repo)
 	new_scenario
 	# The checked-in compose defines soloist behind the spotify profile, but
-	# with no key the profile is inactive: config --services still names it,
-	# yet ps --services (after up) must not.
+	# with no key the profile is inactive: config --services (like Compose)
+	# omits it, and ps --services (after up) cannot list it either.
 	set_services assistant soloist
+	printf 'soloist\n' >"$SCENARIO/inactive-services"
 	printf 'assistant\n' >"$SCENARIO/containers"
 	rm -f "$SCENARIO/soloist/api-key"
 	run_deploy "$repo"
 	assert_status 0 "deploy without a Spotify key succeeds"
 	assert_out_not_contains "deploy never provisions the receiver" "using existing receiver binary"
-	assert_calls_not_contains "deploy never health-checks the profiled service" "docker compose ps -q soloist"
+	assert_calls_not_contains "deploy never health-checks the profiled service" "docker compose ps -a -q soloist"
 	assert_out_contains "deploy waits only for the running service" "all 1 service"
 }
 
@@ -484,7 +553,7 @@ test_deploy_with_spotify_key_enables_profile() {
 	assert_status 0 "deploy with a Spotify key succeeds"
 	assert_env_contains "deploy exports the spotify profile" "COMPOSE_PROFILES=spotify"
 	assert_out_contains "deploy provisions the receiver" "using existing receiver binary"
-	assert_calls_contains "deploy health-checks the receiver" "docker compose ps -q soloist"
+	assert_calls_contains "deploy health-checks the receiver" "docker compose ps -a -q soloist"
 	assert_out_contains "deploy waits for both services" "all 2 service"
 }
 
@@ -531,7 +600,32 @@ test_rollback_removes_orphans_from_a_newer_service_set() {
 	assert_status 0 "rollback with orphan containers succeeds"
 	assert_calls_contains "rollback removes newer services" "docker compose up -d --no-build --remove-orphans"
 	assert_out_contains "rollback waits only for its own service set" "all 1 service"
-	assert_calls_contains "rollback still checks its service" "docker compose ps -q assistant"
+	assert_calls_contains "rollback still checks its service" "docker compose ps -a -q assistant"
+}
+
+test_rollback_stops_staged_audio_owners_before_the_legacy_stack() {
+	local repo first short
+	repo=$(new_repo)
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	# The rollback target's Compose defines the legacy assistant; the newer
+	# generation's voice bridge and lights service are still running.
+	set_services assistant
+	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_status 0 "rollback with staged audio owners succeeds"
+	assert_calls_contains "the staged voice bridge is stopped" "stopped voice"
+	assert_calls_contains "the staged lights service is stopped" "stopped lights"
+	assert_calls_order "voice stops before the legacy stack starts" "stopped voice" "docker compose up -d"
+	assert_calls_order "lights stops before the legacy stack starts" "stopped lights" "docker compose up -d"
+	assert_out_not_contains "the rollback never hits the audio-owner conflict" "stop the running audio owner"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$first" ]]; then pass; else fail "rollback stays on the requested commit"; fi
+	if [[ "$(cat "$repo/.git/deployed-sha" 2>/dev/null)" == "$first" ]]; then pass; else fail "rollback records its full SHA after the handoff"; fi
 }
 
 test_reports_timeout_with_diagnostics() {
@@ -598,6 +692,28 @@ test_crash_loop_fails_immediately() {
 	assert_elapsed_under "crash-loop is not waited out" 8 "$start"
 }
 
+test_health_checks_an_expected_service_that_exited() {
+	local repo recent
+	repo=$(new_repo)
+	new_scenario
+	# A voice-staging profile makes `voice` the expected active service (the
+	# legacy assistant is behind the inactive legacy profile), but its
+	# container exited right after `up`, so `docker compose ps --services`
+	# (the old source of truth) omits it. The deploy must still fail and must
+	# not advance the ledger.
+	set_services assistant voice
+	printf 'assistant\n' >"$SCENARIO/inactive-services"
+	: >"$SCENARIO/containers"
+	printf 'voice\n' >"$SCENARIO/all-containers"
+	recent="$(date -u -d '2 seconds ago' +%Y-%m-%dT%H:%M:%SZ)"
+	echo "exited $recent" >"$SCENARIO/health/cid-voice"
+	DEPLOY_HEALTH_TIMEOUT=30 run_deploy "$repo"
+	assert_nonzero "a service that exited after up fails the deploy"
+	assert_out_contains "the exited service is named" "voice (exited)"
+	assert_calls_contains "the health wait inspects every expected service" "docker compose ps -a -q voice"
+	[[ ! -e "$repo/.git/deployed-sha" ]] && pass || fail "a failed health wait must not advance deployed-sha"
+}
+
 test_warns_when_pulse_socket_missing() {
 	local repo
 	repo=$(new_repo)
@@ -626,21 +742,26 @@ test_rollback_reuses_images_without_build() {
 	assert_calls_contains "rollback brings the stack up without building" "docker compose up -d --no-build --remove-orphans"
 	assert_calls_not_contains "rollback never builds" "compose build"
 	assert_calls_not_contains "rollback never pulls" "docker pull"
+	assert_calls_not_contains "rollback never retags key images" "docker tag "
 	assert_env_contains "rollback tags with the rollback SHA" "GIT_SHA=$short"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$first" ]]; then pass; else fail "rollback checks out the requested commit"; fi
 	if [[ "$(cat "$repo/.git/deployed-sha")" == "$first" ]]; then pass; else fail "rollback records its full SHA"; fi
 }
 
 test_rollback_refuses_missing_image() {
-	local repo first
+	local repo first before current
 	repo=$(new_repo)
 	first=$(git -C "$repo" rev-parse HEAD)
+	before=$(git -C "$repo" rev-parse --abbrev-ref HEAD)
 	new_scenario
 	: >"$SCENARIO/images-missing"
 	run_deploy "$repo" "$first"
 	assert_nonzero "rollback without an image is refused"
 	assert_out_contains "missing image is named" "missing image"
 	assert_calls_not_contains "missing image never starts containers" "docker compose up"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$first" ]]; then pass; else fail "missing image leaves HEAD on the original commit"; fi
+	current=$(git -C "$repo" rev-parse --abbrev-ref HEAD)
+	if [[ "$current" == "$before" ]]; then pass; else fail "missing image leaves the original branch checked out (got '$current')"; fi
 }
 
 test_rollback_refuses_unknown_commit() {
@@ -768,7 +889,7 @@ test_prunes_old_images_after_health() {
 	assert_status 0 "a deploy that prunes succeeds"
 	assert_calls_contains "an old SHA tag is removed" "docker image rmi clanka/assistant:abcdef1"
 	assert_calls_not_contains "the deployed SHA tag is kept" "docker image rmi clanka/assistant:$sha"
-	assert_calls_order "pruning runs after the health wait" "docker compose ps -q assistant" "docker image rmi clanka/assistant:abcdef1"
+	assert_calls_order "pruning runs after the health wait" "docker compose ps -a -q assistant" "docker image rmi clanka/assistant:abcdef1"
 	assert_out_contains "the deploy reports the removal" "removed clanka/assistant:abcdef1"
 	assert_out_contains "the deploy still reports success" "deployed $sha"
 }
@@ -884,21 +1005,29 @@ test_deploy_reuses_a_local_key_image() {
 	assert_env_contains "compose runs the unchanged key tag" "CLANKA_TAG_ASSISTANT=key-$key"
 }
 
-test_rollback_restores_a_pruned_key_tag() {
-	local repo first short
+test_rollback_uses_the_sha_tag_without_key_tags() {
+	local repo first short before
 	repo=$(new_repo)
 	first=$(git -C "$repo" rev-parse HEAD)
 	short=$(git -C "$repo" rev-parse --short "$first")
 	echo two >"$repo/second.txt"
 	git -C "$repo" add -A
 	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
 	new_scenario
-	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/local-images"
 	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/images"
+	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/local-images"
+	# A stale content-key tag from an earlier deploy must not survive into the
+	# rollback: Compose has to run clanka/<service>:$sha directly.
+	export CLANKA_TAG_ASSISTANT=key-stale
 	run_deploy "$repo" "$first"
-	assert_status 0 "rollback with only the SHA ledger tag succeeds"
-	assert_calls_contains "rollback re-creates the key tag from the SHA tag" "docker tag clanka/assistant:$short clanka/assistant:key-"
-	assert_calls_not_contains "rollback never pulls" "docker pull"
+	unset CLANKA_TAG_ASSISTANT
+	assert_status 0 "rollback with only the SHA tag succeeds"
+	assert_env_contains "rollback clears every content-key tag" "CLANKA_TAG_ASSISTANT="
+	assert_calls_not_contains "rollback never creates a content-key tag" "docker tag "
+	assert_calls_contains "rollback starts from the SHA image without building" "docker compose up -d --no-build --remove-orphans"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$first" ]]; then pass; else fail "rollback checks out the requested commit"; fi
+	if [[ "$before" != "$first" ]] && [[ -n "$before" ]]; then pass; else fail "fixture did not have two commits"; fi
 }
 
 test_same_commit_and_args_give_the_same_key() {
@@ -1002,6 +1131,7 @@ run_test test_help
 run_test test_refuses_dirty_worktree
 run_test test_deploys_current_branch
 run_test test_deploy_refuses_a_running_voice_owner
+run_test test_make_up_refuses_a_running_voice_owner
 run_test test_deploys_behind_upstream
 run_test test_waits_for_every_service
 run_test test_provisions_the_receiver_before_compose_up
@@ -1010,10 +1140,12 @@ run_test test_deploy_with_spotify_key_enables_profile
 run_test test_receiver_preserves_selected_profiles
 run_test test_make_up_runs_optional_setup_without_key
 run_test test_rollback_removes_orphans_from_a_newer_service_set
+run_test test_rollback_stops_staged_audio_owners_before_the_legacy_stack
 run_test test_reports_timeout_with_diagnostics
 run_test test_reports_unhealthy_service
 run_test test_cold_start_grace_then_healthy
 run_test test_crash_loop_fails_immediately
+run_test test_health_checks_an_expected_service_that_exited
 run_test test_warns_when_pulse_socket_missing
 run_test test_rollback_reuses_images_without_build
 run_test test_rollback_refuses_missing_image
@@ -1034,7 +1166,7 @@ run_test test_deploy_uses_published_images
 run_test test_deploy_builds_an_unpublished_image
 run_test test_deploy_without_registry_builds_everything
 run_test test_deploy_reuses_a_local_key_image
-run_test test_rollback_restores_a_pruned_key_tag
+run_test test_rollback_uses_the_sha_tag_without_key_tags
 run_test test_same_commit_and_args_give_the_same_key
 run_test test_dashboard_change_only_updates_its_image_key
 run_test test_deploy_runs_smoke_turn

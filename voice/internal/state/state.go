@@ -19,12 +19,36 @@ import (
 
 const markerFile = "active-run.json"
 
-// Record is the private ownership marker. SessionID proves which configured
-// transcript admitted the run; RunID is the only identity needed for a targeted
-// stop.
+// Record is the private ownership marker. RunID is the only identity needed for
+// a targeted stop; the session fields prove which transcript admitted it.
+//
+// Hermes resolves the configured session id to its live compression child at
+// admission, so SessionID may name that child after a rotation. ParentSessionID
+// keeps the configured transcript identity, which is what a later process
+// checks before trusting the marker. Markers written before rotation tracking
+// carry only SessionID; it is then the configured parent.
 type Record struct {
-	RunID     string `json:"run_id"`
-	SessionID string `json:"session_id"`
+	RunID           string `json:"run_id"`
+	SessionID       string `json:"session_id"`
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+}
+
+// Parent is the configured transcript identity the marker belongs to. It is
+// the only identity compared with this process's configured session id.
+func (r Record) Parent() string {
+	if parent := strings.TrimSpace(r.ParentSessionID); parent != "" {
+		return parent
+	}
+	return strings.TrimSpace(r.SessionID)
+}
+
+// Admitted is the live session the run was admitted into when it differs from
+// the configured parent. An older marker has no separate admitted identity.
+func (r Record) Admitted() string {
+	if strings.TrimSpace(r.ParentSessionID) == "" {
+		return ""
+	}
+	return strings.TrimSpace(r.SessionID)
 }
 
 // Store is a directory with atomic, mode-0600 files.
@@ -66,8 +90,12 @@ func (s *Store) ActiveRun() (Record, bool, error) {
 	}
 	record.RunID = strings.TrimSpace(record.RunID)
 	record.SessionID = strings.TrimSpace(record.SessionID)
+	record.ParentSessionID = strings.TrimSpace(record.ParentSessionID)
 	if record.RunID == "" {
 		return Record{}, false, errors.New("state: active run marker has no run id")
+	}
+	if record.SessionID == "" {
+		return Record{}, false, errors.New("state: active run marker has no session id")
 	}
 	return record, true, nil
 }
@@ -85,8 +113,9 @@ func (s *Store) SetActiveRun(record Record) error {
 		return errors.New("state: session id is required")
 	}
 	raw, err := json.Marshal(Record{
-		RunID:     strings.TrimSpace(record.RunID),
-		SessionID: strings.TrimSpace(record.SessionID),
+		RunID:           strings.TrimSpace(record.RunID),
+		SessionID:       strings.TrimSpace(record.SessionID),
+		ParentSessionID: strings.TrimSpace(record.ParentSessionID),
 	})
 	if err != nil {
 		return fmt.Errorf("state: encode active run: %w", err)

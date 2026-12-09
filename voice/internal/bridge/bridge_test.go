@@ -23,22 +23,39 @@ type scriptTurn struct {
 	events chan hermes.Event
 	closed chan struct{}
 
-	mu         sync.Mutex
-	status     string
-	terminal   bool
-	canceled   bool
-	cancelErr  error
-	err        error
-	confirm    hermes.RunStatus
-	confirmErr error
-	nextErr    error
+	mu              sync.Mutex
+	status          string
+	terminal        bool
+	canceled        bool
+	cancelErr       error
+	err             error
+	confirm         hermes.RunStatus
+	confirmErr      error
+	nextErr         error
+	sessionID       string
+	parentSessionID string
 }
 
 func newScriptTurn(runID string) *scriptTurn {
-	return &scriptTurn{events: make(chan hermes.Event, 32), closed: make(chan struct{})}
+	return &scriptTurn{
+		events:          make(chan hermes.Event, 32),
+		closed:          make(chan struct{}),
+		sessionID:       "clanka-voice",
+		parentSessionID: "clanka-voice",
+	}
 }
 
 func (t *scriptTurn) RunID() string { return "run_voice" }
+func (t *scriptTurn) SessionID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.sessionID
+}
+func (t *scriptTurn) ParentSessionID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.parentSessionID
+}
 func (t *scriptTurn) Next() (hermes.Event, error) {
 	t.mu.Lock()
 	nextErr := t.nextErr
@@ -191,12 +208,14 @@ type fakeReconciler struct {
 	status hermes.RunStatus
 	err    error
 	calls  int
+	owner  hermes.RunOwnership
 }
 
-func (r *fakeReconciler) ReconcileRun(context.Context, string, string, time.Duration) (hermes.RunStatus, error) {
+func (r *fakeReconciler) ReconcileRun(_ context.Context, owner hermes.RunOwnership, _ string, _ time.Duration) (hermes.RunStatus, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls++
+	r.owner = owner
 	return r.status, r.err
 }
 
@@ -204,6 +223,12 @@ func (r *fakeReconciler) callCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.calls
+}
+
+func (r *fakeReconciler) ownership() hermes.RunOwnership {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.owner
 }
 
 func newBridge(t *testing.T, engine Engine, speaker Speaker, marker Marker, reconciler Reconciler) *Bridge {
@@ -605,6 +630,131 @@ func TestRespondFallsBackToRunCompletedOutput(t *testing.T) {
 	}
 	if got := strings.Join(speaker.spoken(), " "); got != "One output-only answer." {
 		t.Fatalf("spoken = %q", got)
+	}
+}
+
+func TestRespondSpeaksOutputWhenTheStreamClosesBeforeDeltas(t *testing.T) {
+	turn := newScriptTurn("run_voice")
+	turn.confirm = hermes.RunStatus{ID: "run_voice", Status: "completed", Output: "The completed answer."}
+	speaker := &fakeSpeaker{}
+	b := newBridge(t, &scriptEngine{turn: turn}, speaker, nil, nil)
+	done := make(chan error, 1)
+	go func() { done <- b.Respond(context.Background(), Request{Transcript: "synthetic"}) }()
+	// The SSE stream closes before delivering any delta (a proxy or replay
+	// miss). The status poll is the only place the reply text exists.
+	close(turn.events)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(speaker.spoken(), " "); got != "The completed answer." {
+		t.Fatalf("spoken = %q; an early stream close must not drop the reply", got)
+	}
+}
+
+type recordingMarker struct {
+	store *state.Store
+	mu    sync.Mutex
+	set   state.Record
+}
+
+func (m *recordingMarker) ActiveRun() (state.Record, bool, error) { return m.store.ActiveRun() }
+func (m *recordingMarker) SetActiveRun(record state.Record) error {
+	m.mu.Lock()
+	m.set = record
+	m.mu.Unlock()
+	return m.store.SetActiveRun(record)
+}
+func (m *recordingMarker) ClearActiveRun(runID string) error { return m.store.ClearActiveRun(runID) }
+func (m *recordingMarker) recorded() state.Record {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.set
+}
+
+func TestRespondPersistsTheAdmittedCompressionChildAndParent(t *testing.T) {
+	store, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := &recordingMarker{store: store}
+	turn := newScriptTurn("run_voice")
+	turn.sessionID = "clanka-voice-c1"
+	turn.parentSessionID = "clanka-voice"
+	b := newBridge(t, &scriptEngine{turn: turn}, &fakeSpeaker{}, marker, &fakeReconciler{})
+	done := make(chan error, 1)
+	go func() { done <- b.Respond(context.Background(), Request{Transcript: "synthetic"}) }()
+	turn.events <- hermes.Event{Name: "run.completed"}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	want := state.Record{RunID: "run_voice", SessionID: "clanka-voice-c1", ParentSessionID: "clanka-voice"}
+	if got := marker.recorded(); got != want {
+		t.Fatalf("marker = %#v, want %#v", got, want)
+	}
+	if _, ok, _ := store.ActiveRun(); ok {
+		t.Fatal("a completed rotated run must clear its marker")
+	}
+}
+
+func TestRespondReconcilesARotatedChildMarker(t *testing.T) {
+	store, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetActiveRun(state.Record{
+		RunID:           "run_old",
+		SessionID:       "clanka-voice-c1",
+		ParentSessionID: "clanka-voice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reconciler := &fakeReconciler{status: hermes.RunStatus{ID: "run_old", Status: "cancelled"}}
+	turn := newScriptTurn("run_voice")
+	b := newBridge(t, &scriptEngine{turn: turn}, &fakeSpeaker{}, store, reconciler)
+	done := make(chan error, 1)
+	go func() { done <- b.Respond(context.Background(), Request{Transcript: "synthetic"}) }()
+	deadline := time.Now().Add(time.Second)
+	for reconciler.callCount() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("rotated marker was not reconciled")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got, want := reconciler.ownership(), (hermes.RunOwnership{ParentSessionID: "clanka-voice", AdmittedSessionID: "clanka-voice-c1"}); got != want {
+		t.Fatalf("ownership = %#v, want %#v", got, want)
+	}
+	turn.events <- hermes.Event{Name: "run.completed"}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := store.ActiveRun(); ok {
+		t.Fatal("the settled rotated marker was not cleared")
+	}
+}
+
+func TestRespondKeepsTheMarkerWhenTheChildIsProvenForeign(t *testing.T) {
+	store, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetActiveRun(state.Record{
+		RunID:           "run_old",
+		SessionID:       "clanka-voice-c1",
+		ParentSessionID: "clanka-voice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	engine := &scriptEngine{turn: newScriptTurn("run_voice")}
+	reconciler := &fakeReconciler{err: hermes.ErrForeignRun}
+	b := newBridge(t, engine, &fakeSpeaker{}, store, reconciler)
+	if err := b.Respond(context.Background(), Request{Transcript: "synthetic"}); !errors.Is(err, hermes.ErrForeignRun) {
+		t.Fatalf("err = %v, want ErrForeignRun", err)
+	}
+	if engine.calls() != 0 {
+		t.Fatal("a foreign marker must block admission")
+	}
+	if record, ok, _ := store.ActiveRun(); !ok || record.RunID != "run_old" {
+		t.Fatal("a foreign result must retain the marker")
 	}
 }
 

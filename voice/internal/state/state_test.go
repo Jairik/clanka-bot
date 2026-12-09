@@ -76,3 +76,37 @@ func TestNewIDIsUUIDLikeAndUnique(t *testing.T) {
 		t.Fatalf("ids = %q %q", first, second)
 	}
 }
+
+func TestRecordKeepsParentAndRotatedAdmittedIdentity(t *testing.T) {
+	legacy := Record{RunID: "run_one", SessionID: "clanka-voice"}
+	if got := legacy.Parent(); got != "clanka-voice" {
+		t.Fatalf("legacy parent = %q", got)
+	}
+	if got := legacy.Admitted(); got != "" {
+		t.Fatalf("legacy admitted = %q, want empty", got)
+	}
+
+	rotated := Record{
+		RunID:           "run_two",
+		SessionID:       "clanka-voice-c1",
+		ParentSessionID: "clanka-voice",
+	}
+	if got := rotated.Parent(); got != "clanka-voice" {
+		t.Fatalf("rotated parent = %q", got)
+	}
+	if got := rotated.Admitted(); got != "clanka-voice-c1" {
+		t.Fatalf("rotated admitted = %q", got)
+	}
+
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetActiveRun(rotated); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := store.ActiveRun()
+	if err != nil || !ok || got != rotated {
+		t.Fatalf("active run = %#v, %v, %v", got, ok, err)
+	}
+}

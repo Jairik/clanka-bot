@@ -294,10 +294,14 @@ func ensureSession(ctx context.Context, client *hermes.Client, logger *slog.Logg
 // the runtime confirms a terminal status or positively reports the run gone.
 // An uncertain or foreign result keeps the marker for a later attempt.
 func reconcileOrphan(ctx context.Context, client *hermes.Client, store *state.Store, record state.Record, logger *slog.Logger) {
-	if record.SessionID != client.SessionID() {
+	if parent := record.Parent(); parent != client.SessionID() {
 		logger.Error("voice: orphan marker belongs to another session",
-			"run_id", record.RunID, "recorded_session", record.SessionID, "session", client.SessionID())
+			"run_id", record.RunID, "recorded_session", parent, "session", client.SessionID())
 		return
+	}
+	owner := hermes.RunOwnership{
+		ParentSessionID:   client.SessionID(),
+		AdmittedSessionID: record.Admitted(),
 	}
 	delay := 500 * time.Millisecond
 	for {
@@ -307,7 +311,7 @@ func reconcileOrphan(ctx context.Context, client *hermes.Client, store *state.St
 			}
 			logger.Warn("voice: orphan session not ready", "error", err.Error())
 		} else {
-			status, err := client.ReconcileRun(ctx, record.SessionID, record.RunID, 5*time.Second)
+			status, err := client.ReconcileRun(ctx, owner, record.RunID, 5*time.Second)
 			switch {
 			case errors.Is(err, hermes.ErrForeignRun):
 				logger.Error("voice: orphan run belongs to another session", "run_id", record.RunID)

@@ -27,71 +27,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ENV_FILE="${SMOKE_ENV_FILE:-$ROOT/.env}"
 
-# Read one value from the env file using Compose-compatible quote and inline
-# comment rules, without echoing it. A value already exported wins.
-env_file_value() {
-	local key=$1
-	[[ -f "$ENV_FILE" ]] || return 0
-	if command -v python3 >/dev/null 2>&1; then
-		python3 -I - "$ENV_FILE" "$key" <<'PY' 2>/dev/null || true
-import re
-import sys
-
-path, target = sys.argv[1], sys.argv[2]
-found = ""
-key_re = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
-with open(path, "r", encoding="utf-8", errors="replace") as f:
-    for raw in f:
-        line = raw.rstrip("\r\n")
-        m = key_re.match(line)
-        if not m or m.group(1) != target:
-            continue
-        val = m.group(2).lstrip()
-        if not val:
-            found = ""
-            continue
-        if val[0] in ("'", '"'):
-            quote = val[0]
-            out = []
-            escaped = False
-            closed = False
-            for ch in val[1:]:
-                if quote == '"' and escaped:
-                    out.append(ch)
-                    escaped = False
-                elif quote == '"' and ch == "\\":
-                    escaped = True
-                elif ch == quote:
-                    closed = True
-                    break
-                else:
-                    out.append(ch)
-            found = "".join(out) if closed else val.rstrip()
-        else:
-            # Strip trailing inline comment preceded by whitespace.
-            out = []
-            for idx, ch in enumerate(val):
-                if ch == "#" and (idx == 0 or val[idx - 1].isspace()):
-                    break
-                out.append(ch)
-            found = "".join(out).rstrip()
-sys.stdout.write(found)
-PY
-		return 0
-	fi
-	local line
-	line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$ENV_FILE" 2>/dev/null | tail -n 1 || true)"
-	[[ -n "$line" ]] || return 0
-	line="${line#*=}"
-	line="${line%$'\r'}"
-	line="${line%%[[:space:]]#*}"
-	if [[ ${#line} -ge 2 ]]; then
-		case "${line:0:1}${line: -1}" in
-		'""' | "''") line="${line:1:${#line}-2}" ;;
-		esac
-	fi
-	printf '%s' "$line"
-}
+# The shared Compose-compatible parser (quotes, inline comments and ${VAR}
+# interpolation), so a value here is the value Compose passes to the stack.
+[[ -f "$SCRIPT_DIR/lib/dotenv.sh" ]] ||
+	{ printf 'smoke: error: missing %s\n' "$SCRIPT_DIR/lib/dotenv.sh" >&2; exit 1; }
+# shellcheck source=scripts/lib/dotenv.sh
+. "$SCRIPT_DIR/lib/dotenv.sh"
 
 value() {
 	local key=$1 fallback=${2:-} current="${!1:-}"
@@ -99,7 +40,7 @@ value() {
 		printf '%s' "$current"
 		return 0
 	fi
-	current="$(env_file_value "$key")"
+	current="$(dotenv_value "$ENV_FILE" "$key")"
 	if [[ -n "$current" ]]; then
 		printf '%s' "$current"
 	else

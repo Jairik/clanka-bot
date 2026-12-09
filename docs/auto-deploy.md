@@ -242,7 +242,7 @@ nothing here publishes images to a registry.
 | --- | --- | --- |
 | `DEPLOY_WATCH_CI` | `1` | `0` deploys without asking GitHub about the checks |
 | `DEPLOY_WATCH_MIN_AGE` | `0` | minutes a commit must have been on `main` before it is deployed; `0` (the default) disables the settle window, `--force` skips it |
-| `DEPLOY_WATCH_BUSY_URL` | unset (`voice` via `docker exec`, fallback `http://127.0.0.1:8080/busy`) | explicit busy probe URL; empty disables the busy wait |
+| `DEPLOY_WATCH_BUSY_URL` | unset (`voice` via `docker exec`, fallback `http://127.0.0.1:8080/busy`) | explicit busy probe URL; empty disables the busy wait. The voice and legacy ports are read from the environment or `$ROOT/.env` when unset (`CLANKA_VOICE_BUSY_PORT`, `ASSISTANT_HTTP_PORT`) |
 | `DEPLOY_WATCH_MAX_DEFER` | `120` | minutes past the settle window a busy Assistant may hold a deploy back |
 | `DEPLOY_WATCH_REPO` | `Jairik/clanka-bot` | repository whose check runs gate the deploy |
 | `DEPLOY_WATCH_API` | `https://api.github.com` | API base; tests point it at a stub |

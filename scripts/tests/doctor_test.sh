@@ -255,10 +255,11 @@ new_scenario() {
 new_repo() {
 	local repo
 	repo="$(mktemp -d "$TMP/repo.XXXXXX")"
-	mkdir -p "$repo/scripts"
+	mkdir -p "$repo/scripts/lib"
 	cp "$DOCTOR_SRC" "$repo/scripts/doctor.sh"
 	cp "$MAKE_SRC" "$repo/Makefile"
 	cp "$REPO_ROOT/scripts/prune-images.sh" "$repo/scripts/prune-images.sh"
+	cp "$REPO_ROOT/scripts/lib/dotenv.sh" "$repo/scripts/lib/dotenv.sh"
 	chmod +x "$repo/scripts/doctor.sh" "$repo/scripts/prune-images.sh"
 
 	git -C "$repo" init -q -b main
@@ -825,6 +826,20 @@ run_doctor "$REPO" \
 	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
 assert_nonzero "check 11: empty core key fails"
 assert_out_contains "check 11: names the empty core key" "missing or empty: CLANKA_CORE_API_KEY"
+
+# A quoted-empty value followed by an inline comment is empty, not the literal
+# text `"" # ...` that the old cut/tr -d parser produced.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+sed -i 's/^OPENCODE_GO_API_KEY=.*/OPENCODE_GO_API_KEY="" # intentionally empty/' "$REPO/.env"
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_nonzero "check 11: quoted-empty value with a comment fails"
+assert_out_contains "check 11: names the quoted-empty provider key" "missing or empty: OPENCODE_GO_API_KEY"
 
 # Clean dev box passes all checks and exits 0.
 new_scenario

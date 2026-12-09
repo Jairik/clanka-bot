@@ -24,13 +24,21 @@ type fakeRun struct {
 	stopOnce  sync.Once
 }
 
+type fakeSession struct {
+	id        string
+	parent    string
+	endReason string
+}
+
 type fakeRuntime struct {
-	mu      sync.Mutex
-	created int
-	runs    map[string]*fakeRun
-	byKey   map[string]string
-	next    int
-	keys    []string
+	mu       sync.Mutex
+	created  int
+	sessions map[string]*fakeSession
+	live     map[string]string
+	runs     map[string]*fakeRun
+	byKey    map[string]string
+	next     int
+	keys     []string
 
 	admissionCalls     int
 	dropFirstAdmission bool
@@ -42,10 +50,30 @@ type fakeRuntime struct {
 
 func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{
+		sessions:         map[string]*fakeSession{},
+		live:             map[string]string{},
 		runs:             map[string]*fakeRun{},
 		byKey:            map[string]string{},
 		admissionStarted: make(chan struct{}),
 	}
+}
+
+func (f *fakeRuntime) addSession(id, parent, endReason string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sessions[id] = &fakeSession{id: id, parent: parent, endReason: endReason}
+}
+
+func (f *fakeRuntime) addRun(run *fakeRun) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if run.events == nil {
+		run.events = make(chan Event, 32)
+	}
+	if run.stop == nil {
+		run.stop = make(chan struct{})
+	}
+	f.runs[run.id] = run
 }
 
 func (f *fakeRuntime) handler() http.Handler {
@@ -68,33 +96,48 @@ func (f *fakeRuntime) createSession(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.created++
 	if body.ID == "" {
 		http.Error(w, "missing id", http.StatusBadRequest)
 		return
 	}
-	if f.created > 1 {
+	if _, exists := f.sessions[body.ID]; exists {
 		http.Error(w, `{"error":{"message":"exists","code":"session_exists"}}`, http.StatusConflict)
 		return
 	}
+	f.created++
+	f.sessions[body.ID] = &fakeSession{id: body.ID}
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]any{"session": map[string]string{"id": body.ID}})
 }
 
 func (f *fakeRuntime) getSession(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/api/sessions/")
-	if r.Method != http.MethodGet || id == "" {
+	if r.Method != http.MethodGet || id == "" || strings.Contains(id, "/") {
 		http.NotFound(w, r)
 		return
 	}
 	f.mu.Lock()
-	exists := f.created > 0
+	session := f.sessions[id]
 	f.mu.Unlock()
-	if !exists {
+	if session == nil {
 		http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"object": "hermes.session",
+		"session": map[string]any{
+			"id":                session.id,
+			"parent_session_id": nullable(session.parent),
+			"end_reason":        nullable(session.endReason),
+		},
+	})
+}
+
+func nullable(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
 
 func (f *fakeRuntime) admit(w http.ResponseWriter, r *http.Request) {
@@ -133,7 +176,11 @@ func (f *fakeRuntime) admit(w http.ResponseWriter, r *http.Request) {
 	}
 	f.next++
 	id := fmt.Sprintf("run_%d", f.next)
-	run := &fakeRun{id: id, sessionID: body.SessionID, status: "running", events: make(chan Event, 32), stop: make(chan struct{})}
+	sessionID := body.SessionID
+	if resolved := f.live[sessionID]; resolved != "" {
+		sessionID = resolved
+	}
+	run := &fakeRun{id: id, sessionID: sessionID, status: "running", events: make(chan Event, 32), stop: make(chan struct{})}
 	f.runs[id] = run
 	f.byKey[key] = id
 	f.mu.Unlock()
@@ -374,7 +421,7 @@ func TestReconcileRunRefusesAnotherSessionAndStopsItsOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.ReconcileRun(context.Background(), "other-session", turn.RunID(), time.Second); !errors.Is(err, ErrForeignRun) {
+	if _, err := client.ReconcileRun(context.Background(), RunOwnership{ParentSessionID: "other-session"}, turn.RunID(), time.Second); !errors.Is(err, ErrForeignRun) {
 		t.Fatalf("foreign reconcile = %v, want ErrForeignRun", err)
 	}
 	fake.mu.Lock()
@@ -382,7 +429,7 @@ func TestReconcileRunRefusesAnotherSessionAndStopsItsOwn(t *testing.T) {
 		t.Fatalf("foreign run was stopped: %v", fake.stopCalls)
 	}
 	fake.mu.Unlock()
-	status, err := client.ReconcileRun(context.Background(), "voice-session", turn.RunID(), time.Second)
+	status, err := client.ReconcileRun(context.Background(), RunOwnership{ParentSessionID: "voice-session"}, turn.RunID(), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,12 +441,137 @@ func TestReconcileRunRefusesAnotherSessionAndStopsItsOwn(t *testing.T) {
 func TestReconcileRunTreatsANotFoundRunAsGone(t *testing.T) {
 	fake := newFakeRuntime()
 	client := testClient(t, fake)
-	status, err := client.ReconcileRun(context.Background(), "voice-session", "run_missing", time.Second)
+	status, err := client.ReconcileRun(context.Background(), RunOwnership{ParentSessionID: "voice-session"}, "run_missing", time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !status.Gone() {
 		t.Fatalf("status = %#v", status)
+	}
+}
+
+// rotationFixture configures a configured parent that Hermes has compressed
+// into a live child, exactly as GET /api/sessions and run status report it.
+func rotationFixture() (*fakeRuntime, *fakeSession, *fakeSession) {
+	fake := newFakeRuntime()
+	parent := &fakeSession{id: "voice-session", endReason: "compression"}
+	child := &fakeSession{id: "voice-session-c1", parent: "voice-session"}
+	fake.addSession(parent.id, parent.parent, parent.endReason)
+	fake.addSession(child.id, child.parent, child.endReason)
+	fake.live[parent.id] = child.id
+	return fake, parent, child
+}
+
+func TestStartTurnRecordsTheAdmittedCompressionChild(t *testing.T) {
+	fake, parent, child := rotationFixture()
+	client := testClient(t, fake)
+	turn, err := client.StartTurn(context.Background(), "synthetic", "turn-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer turn.Close()
+	if got := turn.SessionID(); got != child.id {
+		t.Fatalf("admitted session = %q, want %q", got, child.id)
+	}
+	if got := turn.ParentSessionID(); got != parent.id {
+		t.Fatalf("parent session = %q, want %q", got, parent.id)
+	}
+}
+
+func TestReconcileRunAcceptsACompressionChildByParent(t *testing.T) {
+	fake, parent, _ := rotationFixture()
+	client := testClient(t, fake)
+	turn, err := client.StartTurn(context.Background(), "synthetic", "turn-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A marker from an older process names only the configured parent. The
+	// run status names the live child; the lineage edge proves ownership.
+	status, err := client.ReconcileRun(context.Background(), RunOwnership{ParentSessionID: parent.id}, turn.RunID(), time.Second)
+	if err != nil {
+		t.Fatalf("reconcile rotated child: %v", err)
+	}
+	if status.Status != "cancelled" {
+		t.Fatalf("status = %q", status.Status)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.stopCalls) != 1 || fake.stopCalls[0] != turn.RunID() {
+		t.Fatalf("stop calls = %v, want the rotated run", fake.stopCalls)
+	}
+}
+
+func TestReconcileRunAcceptsTheRecordedAdmittedChild(t *testing.T) {
+	fake := newFakeRuntime()
+	fake.addSession("voice-session", "", "")
+	fake.addSession("voice-session-c1", "voice-session", "")
+	fake.live["voice-session"] = "voice-session-c1"
+	client := testClient(t, fake)
+	turn, err := client.StartTurn(context.Background(), "synthetic", "turn-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This fixture deliberately has no compression end stamp, so the lineage
+	// walk cannot prove the edge. The persisted admitted identity is enough.
+	status, err := client.ReconcileRun(context.Background(), RunOwnership{
+		ParentSessionID:   "voice-session",
+		AdmittedSessionID: turn.SessionID(),
+	}, turn.RunID(), time.Second)
+	if err != nil {
+		t.Fatalf("reconcile admitted child: %v", err)
+	}
+	if status.Status != "cancelled" {
+		t.Fatalf("status = %q", status.Status)
+	}
+}
+
+func TestReconcileRunFollowsMultipleCompressionHops(t *testing.T) {
+	fake := newFakeRuntime()
+	fake.addSession("voice-session", "", "compression")
+	fake.addSession("voice-session-c1", "voice-session", "compression")
+	fake.addSession("voice-session-c2", "voice-session-c1", "")
+	fake.live["voice-session"] = "voice-session-c2"
+	client := testClient(t, fake)
+	turn, err := client.StartTurn(context.Background(), "synthetic", "turn-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := client.ReconcileRun(context.Background(), RunOwnership{ParentSessionID: "voice-session"}, turn.RunID(), time.Second)
+	if err != nil {
+		t.Fatalf("reconcile twice-rotated child: %v", err)
+	}
+	if status.Status != "cancelled" {
+		t.Fatalf("status = %q", status.Status)
+	}
+}
+
+func TestReconcileRunRejectsAForkAndAnUnrelatedSession(t *testing.T) {
+	fake := newFakeRuntime()
+	// A fork shares parent_session_id with the configured session but its
+	// parent did not end by compression, so it is not a rotation.
+	fake.addSession("voice-session", "", "")
+	fake.addSession("voice-session-fork", "voice-session", "")
+	fake.live["voice-session"] = "voice-session-fork"
+	client := testClient(t, fake)
+	forked, err := client.StartTurn(context.Background(), "synthetic", "turn-fork")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer forked.Close()
+	if _, err := client.ReconcileRun(context.Background(), RunOwnership{ParentSessionID: "voice-session"}, forked.RunID(), time.Second); !errors.Is(err, ErrForeignRun) {
+		t.Fatalf("fork reconcile = %v, want ErrForeignRun", err)
+	}
+	fake.addRun(&fakeRun{id: "run_unrelated", sessionID: "unrelated-session", status: "running"})
+	if _, err := client.ReconcileRun(context.Background(), RunOwnership{ParentSessionID: "voice-session"}, "run_unrelated", time.Second); !errors.Is(err, ErrForeignRun) {
+		t.Fatalf("unrelated reconcile = %v, want ErrForeignRun", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.stopCalls) != 0 {
+		t.Fatalf("foreign or forked runs were stopped: %v", fake.stopCalls)
+	}
+	if fake.runs["run_unrelated"].status != "running" {
+		t.Fatalf("unrelated run settled as %q", fake.runs["run_unrelated"].status)
 	}
 }
 

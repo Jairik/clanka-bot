@@ -12,21 +12,37 @@
 # passed, a running `core` service is stopped for the snapshot and started
 # again afterwards (including on failure).
 #
+# Backup and restore hold the same deploy flock as scripts/deploy.sh, so a
+# concurrent deploy cannot restart core/assistant mid-snapshot or mid-restore.
+#
 # Environment:
 #   COMPOSE_FILE       Compose file (default $ROOT/docker-compose.yml)
 #   AGE_RECIPIENT      encryption recipient (same as --age-recipient)
 #   AGE_IDENTITY_FILE  identity used to verify/restore an encrypted archive
+#   BACKUP_LOCK_FILE   deploy lock path (default the checkout's deploy.lock)
 #
-# Restores require `core` to be stopped in the target project. Extracted files
-# are chowned to 10000:10000 and /data/.env is forced to mode 0600. Legacy
-# volumes are never touched by a backup, and a restore only writes to the
-# volume named with --volume.
+# Restores require `core` to be stopped in the target project and no container
+# anywhere on the host (even in another Compose project) to have the target
+# volume mounted. The restore is atomic: the archive is extracted beside /data,
+# existing entries are parked, the staged tree is swapped in, and any failure
+# rolls the parked originals back. A successful restore replaces the whole
+# volume, so stale files that are not in the archive are removed.
+#
+# Restored ownership follows the volume generation: Hermes volumes are
+# 10000:10000 with /data/.env mode 0600; legacy assistant volumes use
+# ASSISTANT_UID:ASSISTANT_GID (default 1000:1000) from the environment or
+# $ROOT/.env, preserving /data/assistant.db mode 0600.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 COMPOSE_FILE="${COMPOSE_FILE:-$ROOT/docker-compose.yml}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+
+[[ -f "$SCRIPT_DIR/lib/dotenv.sh" ]] ||
+	{ printf 'backup: error: missing %s\n' "$SCRIPT_DIR/lib/dotenv.sh" >&2; exit 1; }
+# shellcheck source=scripts/lib/dotenv.sh
+. "$SCRIPT_DIR/lib/dotenv.sh"
 
 PROJECT=""
 OUT=""
@@ -66,9 +82,13 @@ Restore:
 
   -h, --help            show this help
 
-Restores refuse to run while core is running. The extracted tree is owned by
-10000:10000 and /data/.env, when present, is mode 0600. Existing files are
-overwritten by tar; use a disposable project or a stopped service.
+Restores refuse to run while core is running or while any container on the
+host (including another Compose project) has the target volume mounted. The
+swap is atomic: a failed restore leaves the original files in place, and a
+successful restore removes files that are not in the archive. Hermes volumes
+are owned by 10000:10000 with /data/.env mode 0600; legacy assistant volumes
+use ASSISTANT_UID:ASSISTANT_GID (default 1000:1000) and keep /data/assistant.db
+mode 0600.
 EOF
 }
 
@@ -136,6 +156,22 @@ done
 [[ -f "$COMPOSE_FILE" ]] || die "Compose file not found: $COMPOSE_FILE"
 command -v python3 >/dev/null 2>&1 || die "python3 is required to resolve the project"
 command -v tar >/dev/null 2>&1 || die "tar is required to verify archives"
+command -v flock >/dev/null 2>&1 || die "flock is required to serialise backup and deploy"
+
+# Hold the deploy lock for the whole run: a deploy, rollback or a second
+# backup must not restart core/assistant (or restore a volume) mid-operation.
+LOCK_FILE="${BACKUP_LOCK_FILE:-}"
+if [[ -z "$LOCK_FILE" ]]; then
+	LOCK_FILE="$(git -C "$ROOT" rev-parse --git-path deploy.lock 2>/dev/null || true)"
+fi
+if [[ -z "$LOCK_FILE" ]]; then
+	LOCK_FILE="${TMPDIR:-/tmp}/clanka-deploy.lock"
+fi
+if [[ "$LOCK_FILE" != /* ]]; then
+	LOCK_FILE="$ROOT/$LOCK_FILE"
+fi
+exec 8>"$LOCK_FILE" || die "cannot open lock file: $LOCK_FILE"
+flock 8 || die "cannot lock $LOCK_FILE (another deploy or backup is running)"
 
 resolve_project() {
 	[[ -n "$PROJECT_NAME" ]] && return 0
@@ -163,8 +199,13 @@ core_image() {
 		return 0
 	fi
 	resolve_project
-	local cid img
-	cid="$(compose ps -a -q core 2>/dev/null | head -n 1 || true)"
+	local cid_out img cid
+	# A failed ps is a failed inspection, not "no container": fail closed so a
+	# broken Docker socket never turns into a snapshot of an assumed-stopped
+	# volume or a silent restart decision.
+	cid_out="$(compose ps -a -q core 2>/dev/null)" ||
+		die "cannot inspect the core container (is the Docker daemon running?)"
+	cid="$(head -n 1 <<<"$cid_out")"
 	if [[ -n "$cid" ]]; then
 		img="$(docker inspect -f '{{.Image}}' "$cid" 2>/dev/null || true)"
 		if [[ -n "$img" ]] && docker image inspect "$img" >/dev/null 2>&1; then
@@ -181,8 +222,19 @@ print(image)
 }
 
 service_active() {
-	local svc=$1
-	[[ -n "$(compose ps --status running --status restarting -q "$svc" 2>/dev/null || true)" ]]
+	local svc=$1 out
+	# Fail closed: a failed `compose ps` is an error, never an empty result.
+	out="$(compose ps --status running --status restarting -q "$svc" 2>/dev/null)" ||
+		die "cannot inspect $svc containers (is the Docker daemon running?)"
+	[[ -n "$out" ]]
+}
+
+# Every container on the host that has this exact Docker volume mounted,
+# regardless of which Compose project owns it. A writer in another project can
+# corrupt a snapshot or a restore just as well as a local one.
+volume_writers() {
+	local volume=$1
+	docker ps --filter "volume=$volume" --filter status=running --filter status=restarting -q
 }
 
 core_running() {
@@ -249,10 +301,20 @@ verify_archive() {
 }
 
 backup_volume() {
-	local key=$1 out=$2 volume tmp cmd
+	local key=$1 out=$2 volume tmp cmd writers
 	volume="$(volume_name "$key")"
 	docker volume inspect "$volume" >/dev/null 2>&1 || die "volume not found: $volume"
 	[[ -e "$out" ]] && die "refusing to overwrite existing archive: $out"
+
+	# A snapshot of a volume another container is writing is not a snapshot.
+	# --no-stop is the operator's assertion that the writer is already gone.
+	if [[ "$NO_STOP" -ne 1 ]]; then
+		writers="$(volume_writers "$volume")" ||
+			die "cannot inspect containers using $volume"
+		[[ -z "$writers" ]] ||
+			die "volume $volume is still mounted by a running container; stop it before backing up"
+	fi
+
 	mkdir -p "$(dirname "$out")"
 	tmp="$(mktemp "$out.tmp.XXXXXX")"
 	CURRENT_TMP="$tmp"
@@ -332,8 +394,117 @@ backup_main() {
 	log "backup complete"
 }
 
+# The ownership a restore applies to a volume. Hermes volumes belong to the
+# core's 10000:10000 user; the legacy assistant volumes match the Compose
+# `user:` setting so assistant.db stays readable by the legacy service.
+restore_owner() {
+	local volume=$1 uid gid
+	case "$volume" in
+	hermes-home | hermes-workspace | *_hermes-home | *_hermes-workspace)
+		printf '10000:10000\n'
+		;;
+	assistant-data | assistant-voices | assistant-samples | *_assistant-*)
+		uid="${ASSISTANT_UID:-}"
+		gid="${ASSISTANT_GID:-}"
+		if [[ -z "$uid" ]]; then
+			uid="$(dotenv_value "$ROOT/.env" ASSISTANT_UID)"
+		fi
+		if [[ -z "$gid" ]]; then
+			gid="$(dotenv_value "$ROOT/.env" ASSISTANT_GID)"
+		fi
+		uid="${uid:-1000}"
+		gid="${gid:-1000}"
+		[[ "$uid" =~ ^[0-9]+$ ]] || die "ASSISTANT_UID must be numeric (got '$uid')"
+		[[ "$gid" =~ ^[0-9]+$ ]] || die "ASSISTANT_GID must be numeric (got '$gid')"
+		printf '%s:%s\n' "$uid" "$gid"
+		;;
+	*)
+		printf '10000:10000\n'
+		;;
+	esac
+}
+
+# The in-container restore script. It extracts beside /data, parks every
+# existing entry, swaps the staged tree in, and rolls the parked originals back
+# if either phase fails. Only a fully successful swap deletes the parked tree,
+# so a restore can neither lose the old files nor leave stale files behind.
+restore_script() {
+	local owner=$1 script
+	script="$(cat <<'EOSH'
+set -eu
+stage="/data/.clanka-restore.$$"
+prev="/data/.clanka-prev.$$"
+rm -rf "$stage" "$prev"
+mkdir -p "$stage"
+trap 'rm -rf "$stage"' EXIT
+tar -xzf - -C "$stage"
+chown -R @OWNER@ "$stage"
+if [ -f "$stage/.env" ]; then chmod 0600 "$stage/.env"; fi
+if [ -f "$stage/assistant.db" ]; then chmod 0600 "$stage/assistant.db"; fi
+
+moved=0
+rollback() {
+	if [ "$moved" -eq 1 ]; then
+		for entry in /data/* /data/.[!.]* /data/..?*; do
+			[ -e "$entry" ] || [ -L "$entry" ] || continue
+			base="${entry##*/}"
+			case "$base" in
+			.clanka-restore.* | .clanka-prev.*) continue ;;
+			esac
+			rm -rf -- "$entry"
+		done
+	fi
+	for entry in "$prev"/* "$prev"/.[!.]* "$prev"/..?*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		mv -- "$entry" "/data/${entry##*/}"
+	done
+	rmdir "$prev" 2>/dev/null || true
+}
+
+mkdir -p "$prev"
+swap_failed=0
+for entry in /data/* /data/.[!.]* /data/..?*; do
+	[ -e "$entry" ] || [ -L "$entry" ] || continue
+	base="${entry##*/}"
+	case "$base" in
+	.clanka-restore.* | .clanka-prev.*) continue ;;
+	esac
+	if ! mv -- "$entry" "$prev/$base"; then
+		swap_failed=1
+		break
+	fi
+done
+if [ "$swap_failed" -ne 0 ]; then
+	rollback
+	exit 1
+fi
+
+moved=1
+swap_failed=0
+for entry in "$stage"/* "$stage"/.[!.]* "$stage"/..?*; do
+	[ -e "$entry" ] || [ -L "$entry" ] || continue
+	if ! mv -- "$entry" "/data/${entry##*/}"; then
+		swap_failed=1
+		break
+	fi
+done
+if [ "$swap_failed" -ne 0 ]; then
+	rollback
+	exit 1
+fi
+
+rm -rf "$prev"
+rmdir "$stage"
+trap - EXIT
+chown @OWNER@ /data
+EOSH
+)"
+	script="${script//@OWNER@/$owner}"
+	printf '%s\n' "$script"
+}
+
 restore_main() {
-	local volume image cmd encrypted=0
+	local volume image cmd owner writers encrypted=0
 	[[ -f "$RESTORE_ARCHIVE" ]] || die "archive not found: $RESTORE_ARCHIVE"
 	[[ -n "$RESTORE_VOLUME" ]] || die "--restore needs --volume"
 	if [[ "$RESTORE_ARCHIVE" == *.age ]]; then
@@ -359,6 +530,14 @@ restore_main() {
 		die "core is running in project $PROJECT_NAME; stop it before restoring"
 	fi
 
+	# Refuse when ANY container on the host has the volume mounted, even one
+	# from another Compose project: a live writer during the swap can corrupt
+	# both the old tree and the restored one.
+	writers="$(volume_writers "$volume")" ||
+		die "cannot inspect containers using $volume"
+	[[ -z "$writers" ]] ||
+		die "volume $volume is mounted by a running container; stop it before restoring"
+
 	# A wiped volume is recreated with the Compose labels so the next
 	# `docker compose up` treats it as the project's own volume.
 	if ! docker volume inspect "$volume" >/dev/null 2>&1; then
@@ -373,27 +552,9 @@ restore_main() {
 			die "could not create volume $volume"
 	fi
 
-	# Extract into a sibling staging directory first and swap only after tar,
-	# chown and mode enforcement succeed so a failed extract never overwrites
-	# existing files in /data.
-	cmd='set -eu
-stage="/data/.clanka-restore.$$"
-rm -rf "$stage"
-mkdir -p "$stage"
-trap "rm -rf \"$stage\"" EXIT
-tar -xzf - -C "$stage"
-chown -R 10000:10000 "$stage"
-if [ -f "$stage/.env" ]; then chmod 0600 "$stage/.env"; fi
-for entry in "$stage"/* "$stage"/.[!.]* "$stage"/..?*; do
-	[ -e "$entry" ] || [ -L "$entry" ] || continue
-	base="$(basename "$entry")"
-	rm -rf "/data/$base"
-	mv "$entry" "/data/$base"
-done
-rmdir "$stage"
-chown 10000:10000 /data
-trap - EXIT'
-	log "restoring $RESTORE_ARCHIVE into $volume"
+	owner="$(restore_owner "$volume")"
+	cmd="$(restore_script "$owner")"
+	log "restoring $RESTORE_ARCHIVE into $volume (owner $owner)"
 	if [[ "$encrypted" -eq 1 ]]; then
 		age --decrypt --identity "$AGE_IDENTITY_FILE" "$RESTORE_ARCHIVE" |
 			docker run --rm -i --network none --user 0:0 -v "$volume:/data" --entrypoint sh "$image" -c "$cmd" ||
@@ -402,7 +563,7 @@ trap - EXIT'
 		docker run --rm -i --network none --user 0:0 -v "$volume:/data" --entrypoint sh "$image" -c "$cmd" \
 			<"$RESTORE_ARCHIVE" || die "restore failed"
 	fi
-	log "restore complete; files are owned by 10000:10000 and /data/.env is mode 0600"
+	log "restore complete; files are owned by $owner"
 }
 
 if [[ -n "$RESTORE_ARCHIVE" ]]; then

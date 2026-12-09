@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Jairik/clanka-bot/voice/internal/audio"
@@ -110,6 +111,12 @@ type Loop struct {
 	// frames is the capture fan-out. Buffered so a model finalising does not
 	// block Pulse.
 	frames chan micFrame
+
+	// replyMu guards pendingReply, the completion of a reply detached on
+	// barge-in. The next turn waits for it only after its own microphone phase
+	// has captured the replacement utterance, and Run waits for it at shutdown.
+	replyMu      sync.Mutex
+	pendingReply chan error
 }
 
 type micFrame struct {
@@ -145,6 +152,9 @@ func (l *Loop) Run(ctx context.Context) error {
 
 	l.frames = make(chan micFrame, 8)
 	go l.capture(ctx, l.frames)
+	// A barge-in detaches the stopped reply so capture can restart at once;
+	// shutdown still waits for its targeted stop and terminal confirmation.
+	defer l.waitPendingReply()
 
 	for {
 		if ctx.Err() != nil {
@@ -245,21 +255,13 @@ func (l *Loop) readWake(ctx context.Context, wake WakeStream) (string, bool, err
 // model's name so the caller starts a fresh turn without another wake.
 func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, error) {
 	wakeAt := time.Now()
-	// Music stays ducked for the whole turn. The restore is deferred so a
-	// normal completion, a failure and a barge-in all put the music back.
-	if l.deps.Ducker != nil {
-		restore, err := l.deps.Ducker.Duck(ctx)
-		if err != nil {
-			l.deps.Logger.Warn("voice: music duck", "error", err.Error())
-		}
-		if restore != nil {
-			defer restore()
-		}
-	}
 
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// Take the capture hold before the duck. /busy must report "listening" as
+	// soon as the wake fires; a pactl call can block for up to its timeout and
+	// must not leave the status idle in the gap.
 	// Background speaker calls are excluded only while the microphone is
 	// capturing. The hold is released before the reply so an inline Hermes
 	// speaker tool call can take the same floor between reply units.
@@ -270,6 +272,18 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 			endCapture()
 		}
 	}()
+
+	// Music stays ducked for the whole turn. The restore is deferred so a
+	// normal completion, a failure and a barge-in all put the music back.
+	if l.deps.Ducker != nil {
+		restore, err := l.deps.Ducker.Duck(sessCtx)
+		if err != nil {
+			l.deps.Logger.Warn("voice: music duck", "error", err.Error())
+		}
+		if restore != nil {
+			defer restore()
+		}
+	}
 
 	// A wake takes the floor: cut any unprompted speaker-MCP line or a stale
 	// cue before the earcon so the user hears the acknowledgement immediately.
@@ -387,6 +401,14 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 	endCapture()
 	captureHeld = false
 
+	// A barge-in during the previous reply detached its Hermes stop. The
+	// replacement utterance is already captured above, so serialise the two
+	// turns here: the previous run must finish its stop confirmation before a
+	// new run takes ownership of the one marker slot.
+	if !l.awaitPendingReply(ctx) {
+		return false, "", ctx.Err()
+	}
+
 	// Wake detection stays live while the reply plays so the user can cut in.
 	watch, detections := l.watch(sessCtx)
 	defer func() {
@@ -432,11 +454,63 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 			}
 			l.deps.Logger.Info("voice: barge-in", "model", detection.Name)
 			cancel()
-			if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-				l.deps.Logger.Warn("voice: barge-in reply", "error", err.Error())
+			// Cut playback at once. The reply's targeted stop and terminal
+			// confirmation run in the detached goroutine; waiting here would
+			// leave the microphone unconsumed and drop the replacement
+			// utterance.
+			if interrupter, ok := l.deps.Player.(interface{ Interrupt() }); ok {
+				interrupter.Interrupt()
 			}
+			l.detachReply(done)
 			return true, detection.Name, nil
 		}
+	}
+}
+
+// detachReply records a reply whose completion must be joined before the next
+// admission rather than on the barge-in path.
+func (l *Loop) detachReply(done chan error) {
+	l.replyMu.Lock()
+	l.pendingReply = done
+	l.replyMu.Unlock()
+}
+
+func (l *Loop) takePendingReply() chan error {
+	l.replyMu.Lock()
+	defer l.replyMu.Unlock()
+	done := l.pendingReply
+	l.pendingReply = nil
+	return done
+}
+
+// awaitPendingReply waits for a detached reply, putting it back when the loop
+// is shutting down so Run still joins it.
+func (l *Loop) awaitPendingReply(ctx context.Context) bool {
+	done := l.takePendingReply()
+	if done == nil {
+		return true
+	}
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			l.deps.Logger.Warn("voice: previous reply", "error", err.Error())
+		}
+		return true
+	case <-ctx.Done():
+		l.detachReply(done)
+		return false
+	}
+}
+
+// waitPendingReply joins a reply detached by barge-in. It is the shutdown
+// barrier for that reply's targeted stop and terminal confirmation.
+func (l *Loop) waitPendingReply() {
+	done := l.takePendingReply()
+	if done == nil {
+		return
+	}
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		l.deps.Logger.Warn("voice: previous reply", "error", err.Error())
 	}
 }
 

@@ -8,13 +8,16 @@
 #                                wait for health. Only services whose image or
 #                                config changed are recreated.
 #   scripts/deploy.sh <commit>   check that commit out and reuse the images
-#                                already built for it (no rebuild)
+#                                already built for it (no rebuild); the SHA
+#                                tags are used directly, no content-key tags
 #
 # Health checks are bounded by DEPLOY_HEALTH_TIMEOUT seconds (default 180).
 # A slow assistant cold start (model rescan, first boot, a loaded Pi) can take
 # longer than Docker's own start_period + retries, so a transient `unhealthy`
 # that began within DEPLOY_COLD_START_GRACE seconds of the container's start is
 # tolerated and re-checked rather than treated as a failed deploy (default 150).
+# Every service the active Compose profiles expect is checked, and a container
+# that exits or dies right after `up` fails the deploy instead of being skipped.
 # On failure the script prints `docker compose ps` and the logs of the
 # unhealthy services, then exits non-zero.
 set -euo pipefail
@@ -39,6 +42,7 @@ die() {
 usage() {
 	cat <<'EOF'
 Usage: scripts/deploy.sh [SHA]
+       scripts/deploy.sh --check-audio-owner
 
 Without a SHA: pull the current branch with --ff-only, pull the images CI
 published for this checkout (matched by content key, scripts/image-keys.py),
@@ -50,9 +54,16 @@ services whose image or config changed; the rest keep running.
 A branch with commits that are not on its upstream is refused: only pushed
 commits are deployed.
 
-With a SHA: check that commit out, verify its images already exist locally and
-start the stack with --no-build. This is the rollback path. The prune also runs
-after the health wait.
+With a SHA: check that commit out, verify its clanka/<service>:<sha> images
+already exist locally and start the stack with --no-build. This is the
+rollback path; it never computes or restores content-key tags. If a rollback
+precondition fails before the container transition, the original checkout is
+restored. Running staged voice/lights containers are stopped before a rollback
+to the legacy assistant generation, and the prune runs after the health wait.
+
+--check-audio-owner: run only the single-audio-owner/BlueZ preflight (used by
+Makefile `up`/`spotify-up`) and exit 0 when the running stack has exactly one
+audio owner.
 
 Environment:
   DEPLOY_HEALTH_TIMEOUT  seconds to wait for health checks (default 180)
@@ -70,6 +81,23 @@ Environment:
   DEPLOY_SMOKE           run smoke turn after health wait (default 1)
 EOF
 }
+
+# A rollback checks out a detached commit before it can read that commit's
+# Compose file. When a precondition then fails (missing image, audio-owner
+# conflict), put the original branch or commit back instead of leaving the
+# checkout detached. Cleared just before the container transition, after which
+# a failed deploy intentionally stays on the attempted commit.
+ROLLBACK_ORIGINAL_REF=""
+ROLLBACK_PENDING=0
+
+restore_rollback_head() {
+	local status=$?
+	if ((status != 0 && ROLLBACK_PENDING == 1)) && [[ -n "$ROLLBACK_ORIGINAL_REF" ]]; then
+		git checkout --quiet "$ROLLBACK_ORIGINAL_REF" 2>/dev/null ||
+			warn "could not restore $ROLLBACK_ORIGINAL_REF after the aborted rollback"
+	fi
+}
+trap restore_rollback_head EXIT
 
 # Return to the tracked branch after a detached rollback so a later plain
 # deploy can pull again. Read-only on branches other than the checkout.
@@ -157,16 +185,18 @@ check_pulse() {
 	return 0
 }
 
-# Wait for every service Compose actually started, not a hard-coded list.
-# `docker compose ps --services` lists only running containers, so a service
-# behind an inactive profile (the Spotify receiver) is excluded automatically,
-# whereas `config --services` would still name it and hang the health wait.
+# Wait for every service the active Compose profiles expect, not just the
+# containers that happen to be running. `config --services` honours
+# COMPOSE_PROFILES (so an inactive Spotify receiver is excluded), while
+# `ps -a -q` still sees a container that exited or died immediately after
+# `up`: `ps --services` omitted exactly those, which used to let a crash
+# before the first poll advance the deployed SHA.
 wait_for_health() {
-	local services count start deadline svc cid status
+	local services count start deadline svc cid cids status raw started_at age
 	local -a service_list failing pending
-	services="$(docker compose ps --services 2>/dev/null)" ||
-		die "could not list the running services"
-	[[ -n "$services" ]] || die "docker compose ps reported no running services"
+	services="$(docker compose config --services 2>/dev/null)" ||
+		die "could not list the expected services"
+	[[ -n "$services" ]] || die "docker compose config reported no services"
 	mapfile -t service_list <<<"$services"
 	count=${#service_list[@]}
 
@@ -177,7 +207,9 @@ wait_for_health() {
 		failing=()
 		pending=()
 		for svc in "${service_list[@]}"; do
-			cid="$(docker compose ps -q "$svc" 2>/dev/null | head -n 1 || true)"
+			cids="$(docker compose ps -a -q "$svc" 2>/dev/null)" ||
+				die "could not inspect the $svc container"
+			cid="$(head -n 1 <<<"$cids")"
 			if [[ -z "$cid" ]]; then
 				pending+=("$svc (no container)")
 				continue
@@ -379,22 +411,32 @@ prepare_images() {
 	fi
 
 	for svc in "${!KEY_OF[@]}"; do
-		printf '%s\n' "${active[@]}" | grep -qxF -- "$svc" || continue
+		grep -qxF -- "$svc" <<<"$(printf '%s\n' "${active[@]}")" || continue
 		docker tag "$(run_ref "$svc" "$sha")" "clanka/$svc:$sha" ||
 			die "could not tag clanka/$svc:$sha"
 	done
 }
 
-# A rollback runs the key tags of the old commit. Recreate any that a prune
-# removed from the SHA ledger, which always outlives them.
-restore_key_tags() {
-	local sha=$1 svc target
-	for svc in "${!KEY_OF[@]}"; do
-		target="$(run_ref "$svc" "$sha")"
-		docker image inspect "$target" >/dev/null 2>&1 && continue
-		if docker image inspect "clanka/$svc:$sha" >/dev/null 2>&1; then
-			docker tag "clanka/$svc:$sha" "$target" || true
-		fi
+# A rollback to the legacy assistant generation must not start it beside a
+# staged voice bridge or lights service: both own Pulse/BlueZ, and `up
+# --remove-orphans` would otherwise fight over the devices. Stop the staged
+# containers first when the target Compose file defines the legacy assistant
+# and does not itself select voice.
+stop_staged_audio_owners() {
+	local active svc ids
+	active="$(docker compose config --services 2>/dev/null)" ||
+		die "cannot resolve the rollback services"
+	grep -qx assistant <<<"$active" || return 0
+	if grep -qx voice <<<"$active"; then
+		return 0
+	fi
+	for svc in voice lights; do
+		ids="$(docker ps -q --filter "label=com.docker.compose.service=$svc" 2>/dev/null)" ||
+			die "cannot inspect running $svc containers"
+		[[ -n "$ids" ]] || continue
+		log "stopping staged $svc before the rollback"
+		# shellcheck disable=SC2086  # one container id per line
+		docker stop $ids >/dev/null || die "could not stop staged $svc"
 	done
 }
 
@@ -425,12 +467,15 @@ run_smoke() {
 }
 
 main() {
-	local requested="" arg sha image missing branch upstream full_sha state_file tmp
+	local requested="" arg sha image missing branch upstream full_sha state_file tmp check_audio_owner=0
 	for arg in "$@"; do
 		case "$arg" in
 		-h | --help)
 			usage
 			exit 0
+			;;
+		--check-audio-owner)
+			check_audio_owner=1
 			;;
 		-*)
 			usage >&2
@@ -459,13 +504,24 @@ main() {
 	check_pulse
 
 	cd "$ROOT"
-	# Manual deploys, rollbacks and the watcher share the same stack.
-	exec 8>"$(git rev-parse --git-path deploy.lock)"
-	flock 8
-	state_file="$(git rev-parse --git-path deployed-sha)"
 	command -v docker >/dev/null 2>&1 || die "docker is required"
 	docker compose version >/dev/null 2>&1 ||
 		die "the docker compose v2 plugin is required"
+
+	# `make up`/`spotify-up` run this before `docker compose up`: refuse to
+	# start the legacy assistant beside a running voice bridge or lights
+	# service rather than letting both grab Pulse/BlueZ.
+	if ((check_audio_owner == 1)); then
+		ensure_one_audio_owner
+		log "audio owner preflight passed"
+		exit 0
+	fi
+
+	state_file="$(git rev-parse --git-path deployed-sha)"
+
+	# Manual deploys, rollbacks and the watcher share the same stack.
+	exec 8>"$(git rev-parse --git-path deploy.lock)"
+	flock 8
 
 	require_clean_worktree
 
@@ -482,13 +538,22 @@ main() {
 	if [[ -n "$requested" ]]; then
 		sha="$(resolve_sha "$requested")"
 		log "rolling back to $sha"
+		ROLLBACK_ORIGINAL_REF="$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)"
 		git checkout --quiet --detach "$requested" ||
 			die "could not check out $requested"
+		ROLLBACK_PENDING=1
 		full_sha="$(git rev-parse HEAD)"
 		sha="$(git rev-parse --short HEAD)"
 		export GIT_SHA="$sha"
-		export_image_tags
-		restore_key_tags "$sha"
+
+		# A rollback runs the historical SHA images directly. A content-key
+		# tag computed from the CURRENT .env would either pull a newer key
+		# image or retag a historical SHA image onto a current key, so every
+		# CLANKA_TAG_* variable is cleared and Compose resolves each service to
+		# clanka/<service>:$sha.
+		while IFS= read -r var; do
+			[[ "$var" == CLANKA_TAG_* ]] && unset "$var"
+		done < <(compgen -e)
 		log "reusing the images deployed for $sha"
 
 		# Fail before touching containers when a rollback image is absent.
@@ -501,12 +566,19 @@ main() {
 				missing=1
 			fi
 		done <<<"$(docker compose config --images)"
-		((missing == 0)) || exit 1
+		((missing == 0)) || die "rollback images are missing for $sha"
+
+		# The newer generation's staged audio owners must release Pulse/BlueZ
+		# before the legacy assistant starts.
+		stop_staged_audio_owners
 
 		if receiver_key_present; then
 			enable_receiver
 		fi
 		ensure_one_audio_owner
+		# Past this point the container transition is attempted; a failure
+		# leaves the checkout on the attempted commit (the watcher behavior).
+		ROLLBACK_PENDING=0
 		if ! docker compose up -d --no-build --remove-orphans; then
 			printf -- '--- docker compose ps ---\n' >&2
 			docker compose ps >&2 || true

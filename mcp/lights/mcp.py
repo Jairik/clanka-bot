@@ -123,6 +123,10 @@ class LightsMcp:
         if not isinstance(raw, dict):
             return rpc_error(None, -32700, "parse error"), True
         request_id = raw.get("id")
+        # JSON-RPC 2.0 requires the version marker on every request. A missing
+        # or different value is an invalid request, not a tool failure.
+        if raw.get("jsonrpc") != "2.0":
+            return rpc_error(request_id, -32600, "Invalid Request"), True
         method = raw.get("method")
         if not isinstance(method, str) or not method:
             return rpc_error(request_id, -32600, "invalid request"), True

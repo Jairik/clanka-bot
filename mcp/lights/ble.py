@@ -117,10 +117,19 @@ class BleSessions:
             await self.expire()
 
     async def _drop(self, address: str) -> None:
-        session = self._sessions.pop(address, None)
-        if session is None or not connected(session.client):
+        session = self._sessions.get(address)
+        if session is None:
             return
-        try:
-            await session.client.disconnect()
-        except Exception:  # noqa: BLE001 - a dead link is already gone
-            pass
+        if connected(session.client):
+            try:
+                await session.client.disconnect()
+            except asyncio.CancelledError:
+                # Leave the registry entry in place. Shutdown's close_all still
+                # sees the live client and disconnects it; popping first would
+                # leak an open link that no later drop can find.
+                raise
+            except Exception:  # noqa: BLE001 - a dead link is already gone
+                pass
+        # Remove only after the disconnect attempt: a cancelled idle expiry
+        # must not drop a live client from the registry.
+        self._sessions.pop(address, None)

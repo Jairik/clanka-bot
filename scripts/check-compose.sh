@@ -568,7 +568,7 @@ check_dbus_mounts() {
 # any service: this checker is source-level and offline, so implicit inheritance
 # could smuggle devices, host binds, volume driver_opts or credentials past it.
 check_no_compose_inheritance() {
-	if grep -vE '^[[:space:]]*#' "$COMPOSE_FILE" | grep -qE '^[[:space:]]*<<[[:space:]]*:'; then
+	if grep -qE '^[[:space:]]*<<[[:space:]]*:' < <(grep -vE '^[[:space:]]*#' "$COMPOSE_FILE"); then
 		fail "compose: YAML merge keys (<<:) are not allowed; keep security settings explicit"
 	fi
 	local svc block
@@ -829,7 +829,7 @@ check_core_volume_definitions() {
 			fail "$name: core named volume must not set inline options (driver, driver_opts, external or name)"
 		fi
 		block="$(volume_definition "$name")"
-		if grep -vE '^[[:space:]]*(#.*)?$' <<<"$block" | grep -qE '^    [A-Za-z0-9_."'\''-]+:'; then
+		if grep -qE '^    [A-Za-z0-9_."'\''-]+:' < <(grep -vE '^[[:space:]]*(#.*)?$' <<<"$block"); then
 			fail "$name: core named volume must not set driver, driver_opts, external or name"
 		fi
 	done

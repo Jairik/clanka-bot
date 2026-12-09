@@ -280,7 +280,10 @@ func TestRestartOrphanCleanupStopsOnlyTheVoiceOwnedRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	status, err := restartClient.ReconcileRun(context.Background(), record.SessionID, record.RunID, 10*time.Second)
+	status, err := restartClient.ReconcileRun(context.Background(), hermes.RunOwnership{
+		ParentSessionID:   record.Parent(),
+		AdmittedSessionID: record.Admitted(),
+	}, record.RunID, 10*time.Second)
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -300,7 +303,7 @@ func TestRestartOrphanCleanupStopsOnlyTheVoiceOwnedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer foreign.Close()
-	if _, err := restartClient.ReconcileRun(context.Background(), "another-session", foreign.RunID(), 2*time.Second); !errors.Is(err, hermes.ErrForeignRun) {
+	if _, err := restartClient.ReconcileRun(context.Background(), hermes.RunOwnership{ParentSessionID: "another-session"}, foreign.RunID(), 2*time.Second); !errors.Is(err, hermes.ErrForeignRun) {
 		t.Fatalf("foreign reconcile = %v, want ErrForeignRun", err)
 	}
 	foreignStatus, err := client.Status(context.Background(), foreign.RunID())
@@ -373,10 +376,10 @@ func TestCoreCrashRecoveryUnblocksNextVoiceTurn(t *testing.T) {
 	compose("start", "core")
 	waitStatus(turn.RunID(), "unknown")
 	restarted := newClient(t, session)
-	if _, err := restarted.ReconcileRun(ctx, "another-session", turn.RunID(), 5*time.Second); !errors.Is(err, hermes.ErrForeignRun) {
+	if _, err := restarted.ReconcileRun(ctx, hermes.RunOwnership{ParentSessionID: "another-session"}, turn.RunID(), 5*time.Second); !errors.Is(err, hermes.ErrForeignRun) {
 		t.Fatalf("reconcile for another session: %v", err)
 	}
-	status, err := restarted.ReconcileRun(ctx, session, turn.RunID(), 5*time.Second)
+	status, err := restarted.ReconcileRun(ctx, hermes.RunOwnership{ParentSessionID: session}, turn.RunID(), 5*time.Second)
 	if err != nil || status.Status != "cancelled" {
 		t.Fatalf("reconcile after core crash: status %q, error %v", status.Status, err)
 	}

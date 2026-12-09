@@ -26,6 +26,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# The shared Compose-compatible .env parser, so a port set only in $ROOT/.env
+# is read exactly as `docker compose` reads it.
+[[ -f "$SCRIPT_DIR/lib/dotenv.sh" ]] ||
+	{ printf 'deploy-watch: error: missing %s\n' "$SCRIPT_DIR/lib/dotenv.sh" >&2; exit 1; }
+# shellcheck source=scripts/lib/dotenv.sh
+. "$SCRIPT_DIR/lib/dotenv.sh"
+
 LOCK_FILE="${DEPLOY_WATCH_LOCK:-/tmp/clanka-deploy-watch.lock}"
 API="${DEPLOY_WATCH_API:-https://api.github.com}"
 REPO="${DEPLOY_WATCH_REPO:-Jairik/clanka-bot}"
@@ -40,15 +47,19 @@ SETTLE_MINUTES="${DEPLOY_WATCH_MIN_AGE:-0}"
 # value disables the wait. When it is unset, probe a running voice container's
 # container-loopback /busy listener via `docker exec` first (voice stays on
 # internal-only networks with no host ports) and fall back to the legacy
-# Assistant only if no running voice container answers.
+# Assistant only if no running voice container answers. The ports come from the
+# process environment, or $ROOT/.env when unset there, like Compose.
 BUSY_URL="${DEPLOY_WATCH_BUSY_URL-}"
 BUSY_URL_EXPLICIT=0
 if [[ -n "${DEPLOY_WATCH_BUSY_URL+x}" ]]; then
 	BUSY_URL_EXPLICIT=1
 fi
-VOICE_BUSY_PORT="${CLANKA_VOICE_BUSY_PORT:-8789}"
+VOICE_BUSY_PORT="${CLANKA_VOICE_BUSY_PORT:-$(dotenv_value "$ROOT/.env" CLANKA_VOICE_BUSY_PORT)}"
+VOICE_BUSY_PORT="${VOICE_BUSY_PORT:-8789}"
+ASSISTANT_HTTP_PORT="${ASSISTANT_HTTP_PORT:-$(dotenv_value "$ROOT/.env" ASSISTANT_HTTP_PORT)}"
+ASSISTANT_HTTP_PORT="${ASSISTANT_HTTP_PORT:-8080}"
 VOICE_BUSY_URL="http://127.0.0.1:${VOICE_BUSY_PORT}/busy"
-LEGACY_BUSY_URL="http://127.0.0.1:${ASSISTANT_HTTP_PORT:-8080}/busy"
+LEGACY_BUSY_URL="http://127.0.0.1:${ASSISTANT_HTTP_PORT}/busy"
 # Minutes past the settle window a busy Assistant may hold a deploy back, so
 # music left on all day cannot stall deploys forever.
 MAX_DEFER_MINUTES="${DEPLOY_WATCH_MAX_DEFER:-120}"
@@ -88,7 +99,8 @@ Environment:
                          voice container's loopback 127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}/busy
                          via docker exec and falls back to the legacy assistant at
                          127.0.0.1:${ASSISTANT_HTTP_PORT:-8080}/busy only when
-                         no running voice container answers; an explicit empty
+                         no running voice container answers; the ports come
+                         from the environment or $ROOT/.env; an explicit empty
                          value disables the wait)
   DEPLOY_WATCH_MAX_DEFER minutes past the settle window that a busy Assistant
                          may hold a deploy back (default: 120)

@@ -12,6 +12,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -32,6 +33,10 @@ class FakeClient:
         self.writes: list[tuple[str, bytes]] = []
         self.fail_next_writes = 0
         self.fail_connect = False
+        self.write_gate: Optional[asyncio.Event] = None
+        self.write_started = asyncio.Event()
+        self.disconnect_gate: Optional[asyncio.Event] = None
+        self.disconnect_started = asyncio.Event()
 
     async def connect(self):
         if self.fail_connect:
@@ -40,10 +45,20 @@ class FakeClient:
         self.connects += 1
 
     async def disconnect(self):
+        if self.disconnect_gate is not None:
+            gate = self.disconnect_gate
+            self.disconnect_gate = None
+            self.disconnect_started.set()
+            await gate.wait()
         self.connected = False
         self.disconnects += 1
 
     async def write_gatt_char(self, characteristic, data, response=False):
+        if self.write_gate is not None:
+            gate = self.write_gate
+            self.write_gate = None
+            self.write_started.set()
+            await gate.wait()
         if self.fail_next_writes:
             self.fail_next_writes -= 1
             self.connected = False
@@ -58,13 +73,21 @@ class FakeClient:
 
 
 class ClientFactory:
-    def __init__(self):
+    def __init__(
+        self,
+        write_gate: Optional[asyncio.Event] = None,
+        disconnect_gate: Optional[asyncio.Event] = None,
+    ):
         self.clients: list[FakeClient] = []
         self.fail_writes = 0
+        self.write_gate = write_gate
+        self.disconnect_gate = disconnect_gate
 
     def __call__(self, address, timeout=10):
         client = FakeClient(address, timeout)
         client.fail_next_writes = self.fail_writes
+        client.write_gate = self.write_gate
+        client.disconnect_gate = self.disconnect_gate
         self.clients.append(client)
         return client
 
@@ -190,6 +213,27 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(factory.clients[0].disconnects, 1)
         self.assertEqual(sessions.sessions, {})
 
+    async def test_cancelled_idle_expiry_keeps_the_client_for_shutdown(self):
+        gate = asyncio.Event()
+        factory = ClientFactory(disconnect_gate=gate)
+        now = [100.0]
+        sessions = BleSessions(client_factory=factory, idle_s=60, clock=lambda: now[0])
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
+        client = factory.clients[0]
+        now[0] += 61
+        expiry = asyncio.create_task(sessions.expire())
+        await asyncio.wait_for(client.disconnect_started.wait(), 1)
+        expiry.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await expiry
+        # The cancellation must not have removed the still-connected client
+        # from the registry before shutdown could disconnect it.
+        self.assertIn("AA:BB:CC:DD:EE:FF", sessions.sessions)
+        self.assertEqual(client.disconnects, 0)
+        await sessions.close_all()
+        self.assertEqual(client.disconnects, 1)
+        self.assertEqual(sessions.sessions, {})
+
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_and_partial_failure(self):
@@ -222,6 +266,36 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(LightsError):
             await service.apply("", "power", "on")
         self.assertIn("No lights configured", service.describe())
+
+    async def test_concurrent_color_and_brightness_keep_the_new_color(self):
+        gate = asyncio.Event()
+        factory = ClientFactory(write_gate=gate)
+        service = LightService(
+            parse_devices(
+                json.dumps([{"address": "AA:BB:CC:DD:EE:FF", "name": "Desk", "protocol": "happy"}])
+            ),
+            BleSessions(client_factory=factory),
+        )
+        colour = asyncio.create_task(service.apply("Desk", "color", "#ff0000"))
+        for _ in range(100):
+            if factory.clients:
+                break
+            await asyncio.sleep(0.01)
+        self.assertTrue(factory.clients)
+        client = factory.clients[0]
+        await asyncio.wait_for(client.write_started.wait(), 1)
+        # The colour write is inside BLE. Brightness starts now; it must wait
+        # for the colour cache update instead of encoding against no colour.
+        brightness = asyncio.create_task(service.apply("Desk", "brightness", "50"))
+        await asyncio.sleep(0.05)
+        self.assertEqual(client.writes, [])
+        gate.set()
+        self.assertEqual(await colour, "Light command sent.")
+        self.assertEqual(await brightness, "Light command sent.")
+        self.assertEqual(
+            [data.hex() for _, data in client.writes],
+            ["56ff000000f0aa", "5680000000f0aa"],
+        )
 
 
 class McpSurfaceTests(unittest.IsolatedAsyncioTestCase):
@@ -324,6 +398,19 @@ class McpSurfaceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(status, 202)
         self.assertEqual(body, b"")
+
+    async def test_rejects_a_non_2_0_jsonrpc_version(self):
+        for payload in (
+            {"jsonrpc": "1.0", "id": 1, "method": "ping"},
+            {"jsonrpc": 2.0, "id": 2, "method": "ping"},
+            {"id": 3, "method": "ping"},
+        ):
+            with self.subTest(payload=payload):
+                status, body = await self.request("POST", "/mcp", payload, self.token)
+                self.assertEqual(status, 200)
+                error = json.loads(body)["error"]
+                self.assertEqual(error["code"], -32600)
+                self.assertEqual(error["message"], "Invalid Request")
 
 
 if __name__ == "__main__":

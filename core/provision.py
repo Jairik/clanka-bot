@@ -60,17 +60,32 @@ def clean(env: dict[str, str], name: str) -> str:
     return env.get(name, "").strip()
 
 
+def literal_dollars(value: str) -> str:
+    """Escape literal ``${`` sequences for the pinned python-dotenv parser.
+
+    python-dotenv expands ``${NAME}`` in single- and double-quoted values
+    alike, so quoting alone cannot preserve a credential that contains one.
+    The pinned parser accepts an empty variable name and a ``:-`` default, so
+    ``${:-$}`` resolves to a literal ``$`` before the brace and
+    ``${:-$}{FOO}`` round-trips to ``${FOO}``. A bare ``$BAR`` is not a
+    variable reference in that grammar and is left untouched.
+    """
+    return value.replace("${", "${:-$}{")
+
+
 def set_env(path: Path, name: str, value: str) -> None:
     """Upsert one KEY=value line, preserving comments and other settings.
 
     Mirrors python-dotenv's set_key quoting for the characters a token can
-    carry. Values here are single-line by construction.
+    carry, plus the literal-``$`` escape above so Hermes's dotenv loader reads
+    the credential back byte-identically. Values here are single-line.
     """
     if "\n" in value or "\r" in value:
         raise ValueError(f"{name} must be a single line")
-    rendered = value
-    if any(ch in value for ch in ' \t#"\'') or value == "":
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    encoded = literal_dollars(value)
+    rendered = encoded
+    if any(ch in encoded for ch in ' \t#"\'') or encoded == "":
+        escaped = encoded.replace("\\", "\\\\").replace('"', '\\"')
         rendered = f'"{escaped}"'
     line = f"{name}={rendered}"
     existing = path.read_text(encoding="utf-8").splitlines() if path.exists() else []

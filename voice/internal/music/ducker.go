@@ -49,8 +49,13 @@ type Ducker struct {
 	percent int
 	logger  *slog.Logger
 
-	mu    sync.Mutex // guards depth
+	mu    sync.Mutex // guards depth and restorePending
 	depth int
+	// restorePending records a final release whose restore failed. The next
+	// Pulse event retries it, so a transient pactl failure cannot leave music
+	// stuck at the ducked level. A new holder clears it: its duck supersedes
+	// the pending restore.
+	restorePending bool
 
 	// opMu serializes the pactl work. Each run applies the level the depth
 	// implies when it gets the lock, so a restore and a new duck can never
@@ -79,6 +84,7 @@ func (d *Ducker) Duck(ctx context.Context) (func(), error) {
 	}
 	d.mu.Lock()
 	d.depth++
+	d.restorePending = false
 	d.mu.Unlock()
 
 	err := d.apply(ctx, false)
@@ -101,9 +107,33 @@ func (d *Ducker) Reapply(ctx context.Context) error {
 	defer d.opMu.Unlock()
 	d.mu.Lock()
 	ducked := d.depth > 0
+	pending := d.restorePending
 	want := d.percent
 	d.mu.Unlock()
 	if !ducked {
+		if !pending {
+			return nil
+		}
+		// Re-check under the operation lock: a new holder may have arrived
+		// while this event waited, in which case its duck supersedes the
+		// pending restore.
+		d.mu.Lock()
+		retry := d.depth == 0 && d.restorePending
+		d.mu.Unlock()
+		if !retry {
+			return nil
+		}
+		d.logger.Info("music restore", "reason", "retrying a failed final restore", "percent", normalPercent)
+		ctx, cancel := context.WithTimeout(ctx, pactlTimeout)
+		defer cancel()
+		if err := d.streams.SetPercent(ctx, normalPercent); err != nil {
+			d.applied = -1
+			return err
+		}
+		d.applied = normalPercent
+		d.mu.Lock()
+		d.restorePending = false
+		d.mu.Unlock()
 		return nil
 	}
 	d.logger.Info("music reapply", "reason", "stream appeared mid-duck", "percent", want)
@@ -162,6 +192,9 @@ func (d *Ducker) Reset(ctx context.Context) error {
 		return err
 	}
 	d.applied = normalPercent
+	d.mu.Lock()
+	d.restorePending = false
+	d.mu.Unlock()
 	return nil
 }
 
@@ -191,6 +224,9 @@ func (d *Ducker) apply(ctx context.Context, force bool) error {
 	want := normalPercent
 	if d.depth > 0 {
 		want = d.percent
+		// A live holder supersedes a restore that an earlier final release
+		// could not complete.
+		d.restorePending = false
 	}
 	d.mu.Unlock()
 	if want == d.applied && !force {
@@ -200,8 +236,20 @@ func (d *Ducker) apply(ctx context.Context, force bool) error {
 	defer cancel()
 	if err := d.streams.SetPercent(ctx, want); err != nil {
 		d.applied = -1 // a partial failure leaves the real level unknown
+		if want == normalPercent {
+			// The last hold is gone but the stream is still ducked. Keep the
+			// pending flag so a Pulse event can retry the restore.
+			d.mu.Lock()
+			d.restorePending = true
+			d.mu.Unlock()
+		}
 		return err
 	}
 	d.applied = want
+	if want == normalPercent {
+		d.mu.Lock()
+		d.restorePending = false
+		d.mu.Unlock()
+	}
 	return nil
 }

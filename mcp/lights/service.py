@@ -103,7 +103,19 @@ class LightService:
         self.devices = list(devices)
         self.sessions = sessions or BleSessions()
         self._colors: dict[str, str] = {}
+        # One lock per controller covers the cached-colour read, packet build,
+        # BLE write and cache update. Without it a concurrent brightness write
+        # can encode against a stale colour and overwrite a just-completed
+        # colour change.
+        self._locks: dict[str, asyncio.Lock] = {}
         self._last = "No command sent yet."
+
+    def _lock(self, address: str) -> asyncio.Lock:
+        lock = self._locks.get(address)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[address] = lock
+        return lock
 
     @classmethod
     def from_env(cls, raw: str) -> "LightService":
@@ -122,19 +134,20 @@ class LightService:
         try:
             async with asyncio.timeout(WRITE_BUDGET):
                 for item in chosen:
-                    colour = self._colors.get(item.address, "") if operation == "brightness" else ""
-                    try:
-                        payload = protocol.encode(item.protocol, operation, value, colour)
-                    except ValueError as exc:
-                        raise LightsError(str(exc)) from exc
-                    try:
-                        await self.sessions.write(item.address, protocol.characteristic(item.protocol), payload)
-                    except Exception as exc:  # noqa: BLE001 - report the controller reason
-                        failures.append(f"{item.name}: {reason(exc)}")
-                        continue
-                    if operation == "color":
-                        self._colors[item.address] = protocol.canonical_color(value)
-                    done += 1
+                    async with self._lock(item.address):
+                        colour = self._colors.get(item.address, "") if operation == "brightness" else ""
+                        try:
+                            payload = protocol.encode(item.protocol, operation, value, colour)
+                        except ValueError as exc:
+                            raise LightsError(str(exc)) from exc
+                        try:
+                            await self.sessions.write(item.address, protocol.characteristic(item.protocol), payload)
+                        except Exception as exc:  # noqa: BLE001 - report the controller reason
+                            failures.append(f"{item.name}: {reason(exc)}")
+                            continue
+                        if operation == "color":
+                            self._colors[item.address] = protocol.canonical_color(value)
+                        done += 1
         except TimeoutError as exc:
             raise LightsError(f"no answer within {WRITE_BUDGET:g}s") from exc
         if failures:

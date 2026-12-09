@@ -9,17 +9,21 @@ import (
 )
 
 type fakeStreams struct {
-	mu      sync.Mutex
-	levels  []int
-	fail    bool
-	setting []int
+	mu       sync.Mutex
+	levels   []int
+	fail     bool
+	failNext int
+	setting  []int
 }
 
 func (s *fakeStreams) SetPercent(_ context.Context, percent int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.setting = append(s.setting, percent)
-	if s.fail {
+	if s.fail || s.failNext > 0 {
+		if s.failNext > 0 {
+			s.failNext--
+		}
 		return errors.New("synthetic pactl failure")
 	}
 	s.levels = append(s.levels, percent)
@@ -259,5 +263,45 @@ func TestReapplyDoesNothingWithoutAHolder(t *testing.T) {
 	defer streams.mu.Unlock()
 	if len(streams.setting) != 0 {
 		t.Fatalf("reapply touched %v without a duck", streams.setting)
+	}
+}
+
+func TestPulseEventRetriesAFailedFinalRestore(t *testing.T) {
+	streams := &fakeStreams{}
+	d := NewDucker(streams, 25, nil)
+	events := &fakeEvents{ch: make(chan struct{}, 4)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Watch(ctx, events) }()
+
+	restore, err := d.Duck(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streams.mu.Lock()
+	streams.failNext = 1
+	streams.mu.Unlock()
+	// The final release fails, so music stays at the ducked level.
+	restore()
+	streams.mu.Lock()
+	level := streams.levels[len(streams.levels)-1]
+	streams.mu.Unlock()
+	if level != 25 {
+		t.Fatalf("level after a failed restore = %d, want the ducked 25", level)
+	}
+
+	// A later Pulse event must retry the restore rather than short-circuit on
+	// depth == 0.
+	events.ch <- struct{}{}
+	waitLevel(t, streams, 100)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not stop")
 	}
 }

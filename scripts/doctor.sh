@@ -7,9 +7,17 @@
 # Values are never printed: a check names a missing key or host only.
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 FAILURES=0
 WARNINGS=0
+
+# The same Compose-compatible .env parser the deploy scripts use: quotes,
+# inline comments and ${VAR} interpolation behave like `docker compose`.
+[[ -f "$SCRIPT_DIR/lib/dotenv.sh" ]] ||
+	{ printf 'doctor: error: missing %s\n' "$SCRIPT_DIR/lib/dotenv.sh" >&2; exit 1; }
+# shellcheck source=scripts/lib/dotenv.sh
+. "$SCRIPT_DIR/lib/dotenv.sh"
 
 # Record and print a successful check.
 check_ok() {
@@ -73,7 +81,7 @@ check_dotenv() {
 	fi
 
 	local owner
-	owner="$(grep -E '^[[:space:]]*ASSISTANT_DASHBOARD_OWNER=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+	owner="$(dotenv_value "$env_file" ASSISTANT_DASHBOARD_OWNER)"
 	if [[ -z "$owner" ]]; then
 		check_warn 2 ".env configuration" "ASSISTANT_DASHBOARD_OWNER is empty (Dashboard is off; assistant still runs)" "set ASSISTANT_DASHBOARD_OWNER=<login> in .env"
 		return
@@ -87,13 +95,13 @@ check_pulse() {
 	local env_file="${ENV_FILE:-$ROOT/.env}"
 	local target_uid="${ASSISTANT_UID:-}"
 	if [[ -z "$target_uid" && -f "$env_file" ]]; then
-		target_uid="$(grep -E '^[[:space:]]*ASSISTANT_UID=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+		target_uid="$(dotenv_value "$env_file" ASSISTANT_UID)"
 	fi
 	target_uid="${target_uid:-1000}"
 
 	local target_gid="${ASSISTANT_GID:-}"
 	if [[ -z "$target_gid" && -f "$env_file" ]]; then
-		target_gid="$(grep -E '^[[:space:]]*ASSISTANT_GID=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+		target_gid="$(dotenv_value "$env_file" ASSISTANT_GID)"
 	fi
 	target_gid="${target_gid:-1000}"
 
@@ -246,7 +254,7 @@ check_soloist() {
 
 	if [[ ! -s "$key_file" && -f "$env_file" ]]; then
 		local env_key_file
-		env_key_file="$(grep -E '^[[:space:]]*SOLOIST_API_KEY_FILE=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+		env_key_file="$(dotenv_value "$env_file" SOLOIST_API_KEY_FILE)"
 		if [[ -n "$env_key_file" && -s "$env_key_file" ]]; then
 			key_file="$env_key_file"
 		fi
@@ -346,8 +354,7 @@ check_core_env() {
 	for key in CLANKA_CORE_API_KEY OPENCODE_GO_API_KEY \
 		CLANKA_CORE_WEBAPP_USERNAME CLANKA_CORE_WEBAPP_PASSWORD \
 		CLANKA_CORE_WEBAPP_SECRET; do
-		value="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$env_file" 2>/dev/null |
-			tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+		value="$(dotenv_value "$env_file" "$key")"
 		[[ -n "$value" ]] || missing+=("$key")
 	done
 

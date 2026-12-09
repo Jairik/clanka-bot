@@ -224,6 +224,8 @@ jobs:
         run: cp .env.example .env
       - name: Validate compose file
         run: docker compose config --quiet
+      - name: Validate voice staging overlay
+        run: docker compose -f docker-compose.yml -f docker-compose.voice.yml config --quiet
       - name: Check compose conventions
         run: bash scripts/check-compose.sh
 

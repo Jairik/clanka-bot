@@ -17,6 +17,7 @@ up: ## Start the stack in the background (Spotify receiver is opt-in).
 		exit 1; \
 	fi
 	bash scripts/soloist-setup.sh --optional
+	bash scripts/deploy.sh --check-audio-owner
 	docker compose up -d
 
 spotify-up: ## Start the stack plus the Spotify receiver (requires a Soloist key).
@@ -27,6 +28,7 @@ spotify-up: ## Start the stack plus the Spotify receiver (requires a Soloist key
 		exit 1; \
 	fi
 	bash scripts/soloist-setup.sh
+	bash scripts/deploy.sh --check-audio-owner
 	COMPOSE_PROFILES=spotify docker compose up -d
 
 down: ## Stop the stack.

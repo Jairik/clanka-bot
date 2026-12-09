@@ -36,6 +36,9 @@ const (
 	stopTimeout = 5 * time.Second
 	// confirmTimeout is the independent bound on GET /v1/runs/{id} polling.
 	confirmTimeout = 5 * time.Second
+	// admittedSessionTimeout bounds the one status read that learns which live
+	// session the admission resolved to. A slow read must not delay the turn.
+	admittedSessionTimeout = 2 * time.Second
 )
 
 var sessionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -250,6 +253,15 @@ type RunStatus struct {
 	Interrupted         bool   `json:"interrupted"`
 }
 
+// RunOwnership is the transcript evidence a persisted run is checked against.
+// ParentSessionID is the configured session id. AdmittedSessionID is the live
+// session the run was admitted into when Hermes rotated the transcript through
+// compression; it is optional for markers written before rotation tracking.
+type RunOwnership struct {
+	ParentSessionID   string
+	AdmittedSessionID string
+}
+
 // Terminal reports whether no more work remains for the run.
 func (s RunStatus) Terminal() bool {
 	switch s.Status {
@@ -337,16 +349,13 @@ func (c *Client) WaitTerminal(ctx context.Context, runID string, timeout time.Du
 	}
 }
 
-// ReconcileRun settles a persisted run from an earlier process. It refuses to
-// affect a run from a different session. It stops a live run or resolves an
-// unknown execution left by a core crash. The caller clears its marker only
-// after an independent terminal or gone result.
-func (c *Client) ReconcileRun(ctx context.Context, sessionID, runID string, timeout time.Duration) (RunStatus, error) {
-	if timeout <= 0 {
-		timeout = c.confirmTimeout
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+// GetRun reads one run and verifies its session belongs to the expected
+// transcript. A session matches the configured parent, the admitted session a
+// previous process recorded, or a live compression descendant of the parent.
+// The descendant check follows parent_session_id through GET
+// /api/sessions/{id} and requires every hop to be a compression edge, so a
+// fork or an unrelated session is still refused as ErrForeignRun.
+func (c *Client) GetRun(ctx context.Context, owner RunOwnership, runID string) (RunStatus, error) {
 	status, err := c.Status(ctx, runID)
 	if err != nil {
 		return RunStatus{}, err
@@ -357,8 +366,122 @@ func (c *Client) ReconcileRun(ctx context.Context, sessionID, runID string, time
 	if status.SessionID == "" {
 		return status, errors.New("hermes: run status lacks session identity")
 	}
-	if status.SessionID != sessionID {
+	owned, err := c.ownsSession(ctx, owner, status.SessionID)
+	if err != nil {
+		return status, err
+	}
+	if !owned {
 		return status, ErrForeignRun
+	}
+	return status, nil
+}
+
+const (
+	// compressionEndReason marks the parent row of a compression rotation. The
+	// pinned API exposes it on GET /api/sessions/{id}; a fork or reset child
+	// has a different (or empty) reason and is never treated as a rotation.
+	compressionEndReason = "compression"
+	// maxCompressionHops bounds the lineage walk. Each automatic compression
+	// adds one hop; eight is well past any chain a voice session reaches.
+	maxCompressionHops = 8
+)
+
+// ownsSession reports whether got is the configured parent, the admitted
+// session, or a verified compression continuation of the parent.
+func (c *Client) ownsSession(ctx context.Context, owner RunOwnership, got string) (bool, error) {
+	parent := strings.TrimSpace(owner.ParentSessionID)
+	admitted := strings.TrimSpace(owner.AdmittedSessionID)
+	if parent == "" {
+		return false, errors.New("hermes: expected session id is required")
+	}
+	if got == parent {
+		return true, nil
+	}
+	if admitted != "" && got == admitted {
+		return true, nil
+	}
+	return c.isCompressionDescendant(ctx, got, parent)
+}
+
+// isCompressionDescendant walks the parent_session_id chain exposed by
+// GET /api/sessions/{id}. Every hop must be a compression continuation of the
+// next session: the next row's end_reason is compression. A 404 means the
+// chain cannot prove ownership, which is a foreign result rather than a
+// transient failure.
+func (c *Client) isCompressionDescendant(ctx context.Context, child, parent string) (bool, error) {
+	current := child
+	for hop := 0; hop < maxCompressionHops; hop++ {
+		info, err := c.sessionInfo(ctx, current)
+		if err != nil {
+			if isNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		next := strings.TrimSpace(info.ParentSessionID)
+		if next == "" {
+			return false, nil
+		}
+		edge, err := c.sessionInfo(ctx, next)
+		if err != nil {
+			if isNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if edge.EndReason != compressionEndReason {
+			return false, nil
+		}
+		if next == parent {
+			return true, nil
+		}
+		current = next
+	}
+	return false, nil
+}
+
+// sessionInfo is the ownership-relevant part of GET /api/sessions/{id}.
+type sessionInfo struct {
+	ID              string `json:"id"`
+	ParentSessionID string `json:"parent_session_id"`
+	EndReason       string `json:"end_reason"`
+}
+
+func (c *Client) sessionInfo(ctx context.Context, sessionID string) (sessionInfo, error) {
+	var out struct {
+		Session sessionInfo `json:"session"`
+	}
+	path := "/api/sessions/" + url.PathEscape(sessionID)
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return sessionInfo{}, err
+	}
+	if out.Session.ID == "" {
+		out.Session.ID = sessionID
+	}
+	return out.Session, nil
+}
+
+func isNotFound(err error) bool {
+	var apiErr *HTTPError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
+}
+
+// ReconcileRun settles a persisted run from an earlier process. It refuses to
+// affect a run from a different transcript. It stops a live run or resolves an
+// unknown execution left by a core crash. The caller clears its marker only
+// after an independent terminal or gone result.
+func (c *Client) ReconcileRun(ctx context.Context, owner RunOwnership, runID string, timeout time.Duration) (RunStatus, error) {
+	if timeout <= 0 {
+		timeout = c.confirmTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	status, err := c.GetRun(ctx, owner, runID)
+	if err != nil {
+		return status, err
+	}
+	if status.Gone() {
+		return status, nil
 	}
 	if status.Terminal() {
 		return status, nil
@@ -372,15 +495,12 @@ func (c *Client) ReconcileRun(ctx context.Context, sessionID, runID string, time
 			return c.WaitTerminal(ctx, runID, timeout)
 		}
 		// The core may have restarted between the status read and the stop.
-		status, err = c.Status(ctx, runID)
+		status, err = c.GetRun(ctx, owner, runID)
 		if err != nil || status.TerminalOrGone() {
 			return status, err
 		}
 	}
 	if status.Status == "unknown" {
-		if status.SessionID != sessionID {
-			return status, ErrForeignRun
-		}
 		if status.AdmissionID == "" || status.ExecutionGeneration == nil {
 			return status, errors.New("hermes: unknown execution lacks admission identity")
 		}
@@ -413,11 +533,12 @@ func (e Event) String(key string) string {
 
 // Turn is one admitted run owned by this process.
 type Turn struct {
-	client    *Client
-	runID     string
-	sessionID string
-	ctx       context.Context
-	cancel    context.CancelFunc
+	client          *Client
+	runID           string
+	sessionID       string
+	parentSessionID string
+	ctx             context.Context
+	cancel          context.CancelFunc
 
 	streamMu sync.Mutex
 	stream   *EventStream
@@ -455,21 +576,43 @@ func (c *Client) StartTurn(ctx context.Context, text, idempotencyKey string) (*T
 	if err != nil {
 		return nil, err
 	}
+	// The admission resolves a configured parent to its live compression child
+	// on the runtime side. Read the admitted session back once so the caller
+	// persists the identity the run actually belongs to; an older runtime or a
+	// transient read failure falls back to the configured id, and the
+	// reconciler's lineage check still accepts a rotated child.
+	admitted := c.sessionID
+	sessionCtx, cancelSession := context.WithTimeout(context.WithoutCancel(ctx), admittedSessionTimeout)
+	status, statusErr := c.Status(sessionCtx, runID)
+	cancelSession()
+	if statusErr == nil {
+		if id := strings.TrimSpace(status.SessionID); id != "" {
+			admitted = id
+		}
+	} else {
+		c.logger.Debug("hermes: admitted session unresolved", "run_id", runID, "error", statusErr.Error())
+	}
 	turnCtx, cancel := context.WithCancel(ctx)
 	return &Turn{
-		client:    c,
-		runID:     runID,
-		sessionID: c.sessionID,
-		ctx:       turnCtx,
-		cancel:    cancel,
+		client:          c,
+		runID:           runID,
+		sessionID:       admitted,
+		parentSessionID: c.sessionID,
+		ctx:             turnCtx,
+		cancel:          cancel,
 	}, nil
 }
 
 // RunID is the targeted run identity used by stop and status.
 func (t *Turn) RunID() string { return t.runID }
 
-// SessionID is the session this run was admitted into.
+// SessionID is the live session this run was admitted into. After a
+// compression rotation it is the child, not the configured parent.
 func (t *Turn) SessionID() string { return t.sessionID }
+
+// ParentSessionID is the configured transcript identity this run descends
+// from.
+func (t *Turn) ParentSessionID() string { return t.parentSessionID }
 
 // Events opens the run's SSE event stream. The server replays events buffered
 // before this call, so an event sent between admission and this request is not

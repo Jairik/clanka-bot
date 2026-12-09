@@ -379,6 +379,41 @@ EOF
 	assert_out_not_contains "secret never leaks" "$SECRET"
 }
 
+test_env_file_values_expand_earlier_keys() {
+	new_scenario
+	cat >"$SCENARIO/.env" <<EOF
+CLANKA_CORE_API_KEY=$SECRET
+SMOKE_BASE_PORT=18645
+CLANKA_CORE_API_PORT=\${SMOKE_BASE_PORT}
+CLANKA_CORE_WEBAPP_PORT=\$SMOKE_BASE_PORT
+CLANKA_CORE_WEBAPP_USERNAME=owner
+CLANKA_CORE_WEBAPP_PASSWORD=synthetic-password
+CLANKA_CORE_WEBAPP_SECRET=synthetic-session-secret
+EOF
+	run_smoke "$SCENARIO/.env"
+	assert_status 0 "interpolated env values pass"
+	assert_calls_contains "braced reference expands an earlier .env key" "127.0.0.1:18645/health"
+	assert_calls_contains "bare reference expands an earlier .env key" "127.0.0.1:18645/api/status"
+	assert_out_not_contains "secret never leaks" "$SECRET"
+}
+
+test_env_file_values_expand_process_environment() {
+	new_scenario
+	cat >"$SCENARIO/.env" <<'EOF'
+CLANKA_CORE_API_KEY=placeholder
+CLANKA_CORE_API_PORT=${SMOKE_PROCESS_PORT}
+CLANKA_CORE_WEBAPP_PORT=${SMOKE_PROCESS_PORT}
+EOF
+	# The key is supplied by the process environment, which wins over .env;
+	# the ports only exist as references in the file.
+	run_smoke "$SCENARIO/.env" \
+		CLANKA_CORE_API_KEY="$SECRET" \
+		SMOKE_PROCESS_PORT=18646
+	assert_status 0 "process-environment interpolation passes"
+	assert_calls_contains "the process environment expands in .env" "127.0.0.1:18646/health"
+	assert_out_not_contains "secret never leaks" "$SECRET"
+}
+
 run_test() {
 	local name=$1
 	printf '== %s\n' "$name"
@@ -404,6 +439,8 @@ run_test test_url_overrides
 run_test test_timeout_is_passed
 run_test test_network_failure_fails
 run_test test_quoted_env_values_are_read
+run_test test_env_file_values_expand_earlier_keys
+run_test test_env_file_values_expand_process_environment
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

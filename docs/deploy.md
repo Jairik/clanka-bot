@@ -61,12 +61,18 @@ sudo bash scripts/install-deploy-watch.sh  # opt in to the auto-deploy timer (au
    unset, Compose falls back to the SHA tag and every service restarts, as
    before.
 6. Waits up to `DEPLOY_HEALTH_TIMEOUT` seconds (default 180) for every service
-   in `docker-compose.yml` to be healthy. A transient `unhealthy` that the
+   the active Compose profiles expect (`docker compose config --services`, so
+   an inactive Spotify profile is excluded) to be healthy. Each service is
+   inspected with `docker compose ps -a -q`, so a container that exited or
+   died right after `up` fails the deploy immediately instead of being
+   silently omitted by `ps --services`. A transient `unhealthy` that the
    container entered within `DEPLOY_COLD_START_GRACE` seconds (default 150) of its
    own start is re-checked rather than failed, so a slow assistant cold start
    (model rescan, first boot, a loaded Pi) is not reported as a broken deploy;
    a crash-loop (`exited`/`dead`) is always a failure. On failure it exits
    non-zero, prints `docker compose ps` and the logs of the failing service(s).
+   The deployed SHA is published only after the health wait and the smoke turn
+   both pass.
 7. After the health wait, runs `scripts/prune-images.sh` best effort to
    reclaim old image sets (SHA tags, then key tags nothing kept still uses). A
    prune failure warns and never fails an
@@ -83,7 +89,10 @@ Soloist API key is present (`SOLOIST_API_KEY_FILE` set, or
 `COMPOSE_PROFILES=spotify`, runs `soloist-setup.sh`, and includes the receiver
 in the health wait. For a local Spotify setup without `deploy.sh`, use
 `make spotify-up`. `make up` runs the setup with `--optional`, so it skips the
-receiver cleanly when there is no key.
+receiver cleanly when there is no key. Both `make up` and `make spotify-up`
+run `scripts/deploy.sh --check-audio-owner` before `docker compose up -d`, so
+they refuse to start the legacy `assistant` beside a running `voice` or
+`lights` service that already owns Pulse/BlueZ.
 
 ### Images from CI
 
@@ -125,16 +134,24 @@ Without access the Pi falls back to building locally. `DEPLOY_REGISTRY=`
 scripts/deploy.sh <sha>      # or: make rollback SHA=<sha>
 ```
 
-1. Same dirty-tree refusal, then checks the commit out (detached).
-2. Checks that every image named in that commit's Compose file already exists
-   locally; if one is missing it stops before touching containers and says
-   which one.
-3. Runs `docker compose up -d --no-build --remove-orphans`, so the existing
+1. Same dirty-tree refusal, then remembers the original branch/commit and
+   checks the requested commit out (detached).
+2. Verifies that every `clanka/<service>:<sha>` image named by that commit's
+   Compose file already exists locally. It never computes or restores
+   content-key tags: every `CLANKA_TAG_*` variable is cleared, so Compose
+   resolves each service straight to the historical SHA tag. If an image is
+   missing, or another precondition fails before the container transition, the
+   original branch/commit is checked out again.
+3. When the rollback target is the legacy assistant generation and the newer
+   stack still has the staged `voice` bridge or `lights` service running,
+   those containers are stopped before the single-audio-owner check, so the
+   legacy `assistant` starts with no competing Pulse/BlueZ owner.
+4. Runs `docker compose up -d --no-build --remove-orphans`, so the existing
    SHA-tagged images are reused and containers that only exist in a newer
    commit's service set are removed. The host then runs exactly the rolled-back
-   stack, and the health wait enumerates that commit's services only. After the
-   health wait the same best-effort prune runs, keeping the rolled-back-to SHA
-   and the newest sets.
+   stack, and the health wait enumerates that commit's expected services only.
+   After the health wait the same best-effort prune runs, keeping the
+   rolled-back-to SHA and the newest sets.
 
 The next plain `make deploy` switches back to the tracked branch and pulls;
 that branch must not have unpushed commits, or the deploy refuses to build
@@ -655,7 +672,9 @@ tailnet ACL changes and legacy deletion remain gated for T-06b.
   missing legacy `ASSISTANT_DASHBOARD_OWNER` never skips the check.
 - It reads `CLANKA_CORE_API_PORT` (default 8642), `CLANKA_CORE_WEBAPP_PORT`
   (default 9120) and the Webapp auth triad from the environment or
-  `SMOKE_ENV_FILE` (`$ROOT/.env`).
+  `SMOKE_ENV_FILE` (`$ROOT/.env`). The env file is parsed like Docker Compose:
+  single/double quotes, inline `#` comments, `export`, and `${VAR}`/`$VAR`
+  interpolation against earlier keys and the process environment.
 - `GET /health` must return 200. `GET /v1/models` without a bearer must return
   401; with the bearer it must return 200 and a non-empty `data` list. The
   bearer is passed through a mode-0600 header file and is never printed.
@@ -682,9 +701,11 @@ container's loopback `/busy` listener via `docker exec`, `/mcp` stays private on
 When `DEPLOY_WATCH_BUSY_URL` is unset, `scripts/deploy-watch.sh` probes a
 running `voice` container's loopback `/busy` endpoint via `docker exec` first
 and falls back to the legacy assistant (`ASSISTANT_HTTP_PORT`, default 8080)
-only when no running `voice` container answers. An explicitly empty
-`DEPLOY_WATCH_BUSY_URL` disables the wait, and an explicit URL still overrides
-both. Past `DEPLOY_WATCH_MAX_DEFER` minutes the deploy proceeds with a warning.
+only when no running `voice` container answers. Both ports are read from the
+process environment, or from `$ROOT/.env` when unset there, so the watcher
+uses the same ports Compose does. An explicitly empty `DEPLOY_WATCH_BUSY_URL`
+disables the wait, and an explicit URL still overrides both. Past
+`DEPLOY_WATCH_MAX_DEFER` minutes the deploy proceeds with a warning.
 
 #### Backup and restore
 
@@ -695,12 +716,25 @@ AGE_RECIPIENT=age1... make backup             # encrypted .tar.gz.age
 scripts/backup.sh --restore <archive> --volume hermes-home
 ```
 
-The script resolves the Compose project (or takes `--project`), stops `core`
-around the snapshot unless `--no-stop` is passed, mounts the source volume
-read-only, verifies the archive lists cleanly, and restarts `core`. A restore
-refuses to run while `core` is running, extracts as `10000:10000` and forces
-`/data/.env` to mode 0600. Legacy volumes are optional read-only inputs and are
-never modified or deleted.
+The script resolves the Compose project (or takes `--project`), holds the same
+deploy flock as `scripts/deploy.sh`, stops `core` around the snapshot unless
+`--no-stop` is passed, mounts the source volume read-only, verifies the archive
+lists cleanly, and restarts `core`. A backup refuses when any container on the
+host, including one from another Compose project, still has the target volume
+mounted. A restore also refuses while `core` runs and while any host container
+still mounts the volume.
+
+The restore swap is atomic. The archive is extracted beside `/data`, every
+existing entry is parked in a sibling directory, and the staged tree is moved
+in; if extraction, ownership or either move phase fails, the parked originals
+are moved back before the container exits non-zero. A successful restore
+replaces the whole volume, so stale files that were not in the archive are
+removed. Ownership follows the volume generation: Hermes volumes are
+`10000:10000` with `/data/.env` mode 0600, while legacy `assistant-data`,
+`assistant-voices` and `assistant-samples` volumes use
+`ASSISTANT_UID:ASSISTANT_GID` (default `1000:1000`, read from the environment
+or `$ROOT/.env`) and keep `/data/assistant.db` mode 0600. Legacy volumes are
+optional read-only backup inputs and are never mutated by a backup.
 
 #### Disposable rehearsal
 
@@ -1048,9 +1082,11 @@ without the other.
       `/data/.env` is forced to mode 0600. The archive contains the durable
       `.env`, so treat it like the secrets it holds. The legacy database and
       wake recordings stay in their own volumes for rollback and are not
-      imported. To restore one of them, stop `assistant`, extract the matching
-      legacy archive into that volume, start it, and check the migration log in
-      `docker compose logs assistant` for a clean startup.
+      imported. To restore one of them, stop `assistant` and run
+      `scripts/backup.sh --restore <archive> --volume assistant-data` (legacy
+      volumes use `ASSISTANT_UID:ASSISTANT_GID`, default `1000:1000`), then
+      start it and check the migration log in `docker compose logs assistant`
+      for a clean startup.
 - [ ] The `web-search` (SearXNG) service is internal-only: Compose publishes no
       host port for it, runs no valkey and keeps no data volume. It reads
       `searxng/config/settings.yml` (JSON output, limiter off, three engines,
@@ -1115,8 +1151,12 @@ without the other.
 
 Every service is tagged `clanka/<service>:<short SHA>`. A deploy builds the
 current SHA; a rollback checks out an older commit and reuses the images built
-for it, so the matching model weights come back too. Nothing pulls over the
-internet at deploy time except base images that Docker has not cached yet.
+for it, so the matching model weights come back too. The rollback path runs the
+historical `clanka/<service>:<sha>` images directly: it clears every
+`CLANKA_TAG_*` variable and never creates or retags a content-key image, so a
+rollback cannot silently run (or overwrite) another commit's key tag. Nothing
+pulls over the internet at deploy time except base images that Docker has not
+cached yet.
 
 ## Image retention and disk space
 

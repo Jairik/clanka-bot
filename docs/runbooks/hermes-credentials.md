@@ -63,9 +63,15 @@ checks in [hermes-access.md](hermes-access.md#owner-proof).
 ## Restore
 
 Restore into a stopped core. Never start a second gateway against the same
-`hermes-home`. `scripts/backup.sh` refuses while `core` runs, recreates a wiped
-volume with the Compose labels, extracts as `10000:10000` and forces
-`/data/.env` to mode 0600.
+`hermes-home`. `scripts/backup.sh` holds the deploy flock, refuses while
+`core` runs or while any container on the host (even in another Compose
+project) still mounts the target volume, recreates a wiped volume with the
+Compose labels, and swaps the extracted tree in atomically: a failed restore
+puts the original files back, and a successful one removes stale files that
+were not in the archive. Hermes volumes are extracted as `10000:10000` with
+`/data/.env` mode 0600; legacy `assistant-data`/`assistant-voices`/
+`assistant-samples` volumes use `ASSISTANT_UID:ASSISTANT_GID` (default
+`1000:1000`) and keep `/data/assistant.db` mode 0600.
 
 ```sh
 docker compose stop core

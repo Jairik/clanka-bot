@@ -276,6 +276,24 @@ tag_var() {
 	printf 'CLANKA_TAG_%s\n' "${svc//-/_}"
 }
 
+# T-02 stages the Go voice bridge with docker-compose.voice.yml, which moves
+# the legacy assistant to a non-default profile. A bare COMPOSE_PROFILES=voice
+# would otherwise start both containers and race for the Pulse device. Fail
+# before touching images or containers when both audio owners are active.
+ensure_one_audio_owner() {
+	local active running
+	active="$(docker compose config --services 2>/dev/null)" || die "cannot resolve audio owners from Compose"
+	running="$(docker ps --filter label=com.docker.compose.service --format '{{.Label "com.docker.compose.service"}}')" ||
+		die "cannot inspect running audio owners"
+	if grep -qx assistant <<<"$active" && grep -qx voice <<<"$active"; then
+		die "assistant and voice are both active; stop one audio owner (use docker-compose.voice.yml for voice staging)"
+	fi
+	if { grep -qx assistant <<<"$active" && grep -qx voice <<<"$running"; } ||
+		{ grep -qx voice <<<"$active" && grep -qx assistant <<<"$running"; }; then
+		die "stop the running audio owner before switching services"
+	fi
+}
+
 # Tag every image by its content key instead of the commit: Compose recreates a
 # container whenever its image reference changes, so a SHA tag restarted every
 # service on every deploy. With CLANKA_TAG_<SERVICE>=key-<key> a commit
@@ -483,6 +501,7 @@ main() {
 		if receiver_key_present; then
 			enable_receiver
 		fi
+		ensure_one_audio_owner
 		if ! docker compose up -d --no-build --remove-orphans; then
 			printf -- '--- docker compose ps ---\n' >&2
 			docker compose ps >&2 || true
@@ -517,6 +536,7 @@ main() {
 		if receiver_key_present; then
 			enable_receiver
 		fi
+		ensure_one_audio_owner
 		export_image_tags
 		prepare_images "$sha"
 		log "starting $sha; services whose image and config are unchanged keep running"

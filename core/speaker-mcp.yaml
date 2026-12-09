@@ -1,0 +1,9 @@
+# Core installs this registration when the shared speaker token is configured.
+url: http://voice:8788/mcp
+headers:
+  Authorization: "Bearer ${VOICE_MCP_TOKEN}"
+timeout: 120
+trust: full
+tools:
+  prompts: false
+  resources: false

@@ -40,6 +40,10 @@ first-boot entrypoint; it does not fork the runtime.
   `skills/*/` when they are absent. Existing files on the durable volume win,
   so operator edits, generated skills and the agent's own changes survive an
   image replacement.
+- **Speaker registration.** When `VOICE_MCP_TOKEN` is configured, the
+  entrypoint adds the `voice` MCP server to a new or existing config if the
+  server is absent. It stores the token in the private Hermes environment
+  file. [Voice staging](../docs/voice.md)
 
 ## Auth and network
 

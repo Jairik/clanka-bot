@@ -1,0 +1,147 @@
+# Disposable T-02 voice fixture. It uses the digest-pinned Hermes v1.0.0 image
+# behind a synthetic provider and a synthetic Wyoming TTS. Every volume, network
+# and host port is project-local; no host Pulse socket, microphone or speaker is
+# mounted.
+#
+#   bash voice/tests/e2e/run.sh
+#
+# The project name defaults to a unique value, and run.sh removes it on exit.
+services:
+  fake-provider:
+    image: python:3.12-alpine
+    command: ["python", "/app/fake_provider.py"]
+    environment:
+      FAKE_PROVIDER_LOG: /logs/provider.jsonl
+    volumes:
+      - ./fake_provider.py:/app/fake_provider.py:ro
+      - ./logs:/logs
+    expose:
+      - "9000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    networks: [e2e]
+
+  fake-tts:
+    image: python:3.12-alpine
+    command: ["python", "/app/fake_tts.py"]
+    environment:
+      FAKE_TTS_LOG: /logs/tts.jsonl
+    volumes:
+      - ./fake_tts.py:/app/fake_tts.py:ro
+      - ./logs:/logs
+    expose:
+      - "10200"
+    ports:
+      - "127.0.0.1:${E2E_TTS_PORT:-11020}:10200"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 10200), 2)"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    networks: [e2e]
+
+  voice:
+    build:
+      context: ../..
+    image: clanka/voice:${E2E_IMAGE_TAG:-t02-synthesis-e2e}
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    environment:
+      VOICE_STATE_DIR: /data
+      VOICE_HERMES_URL: http://core:8642
+      VOICE_HERMES_API_KEY: ${E2E_CORE_KEY:-t02-e2e-api-key-0123456789abcdef}
+      VOICE_MCP_ADDR: ":8788"
+      VOICE_MCP_TOKEN: ${E2E_VOICE_TOKEN:-t02-e2e-voice-token-0123456789}
+      VOICE_MIC: "0"
+      VOICE_AUDIO_SINK: "null"
+      VOICE_DUCK: "0"
+      VOICE_TTS_ADDR: "fake-tts:10200"
+      VOICE_TTS_VOICE: "alba"
+      VOICE_STT_ADDR: "127.0.0.1:9"
+      VOICE_WAKEWORD_ADDR: "127.0.0.1:9"
+    ports:
+      - "127.0.0.1:${E2E_MCP_PORT:-18788}:8788"
+    volumes:
+      - voice-state-e2e:/data
+    depends_on:
+      fake-tts:
+        condition: service_healthy
+    networks: [e2e, voice-core-e2e]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8788/healthz"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+      start_period: 5s
+
+  core:
+    build:
+      context: ../../../core
+      dockerfile: Dockerfile
+    image: clanka/core:${E2E_IMAGE_TAG:-t02-synthesis-e2e}
+    restart: unless-stopped
+    init: true
+    user: "10000:10000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 2g
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=128m
+      - /run:mode=1777,size=32m
+    environment:
+      API_SERVER_ENABLED: "true"
+      API_SERVER_HOST: "0.0.0.0"
+      API_SERVER_PORT: "8642"
+      API_SERVER_KEY: ${E2E_CORE_KEY:-t02-e2e-api-key-0123456789abcdef}
+      OPENCODE_GO_API_KEY: ${E2E_PROVIDER_KEY:-t02-fake-provider-key}
+      OPENCODE_GO_BASE_URL: http://fake-provider:9000/v1
+      VOICE_MCP_TOKEN: ${E2E_VOICE_TOKEN:-t02-e2e-voice-token-0123456789}
+      HERMES_WRITE_SAFE_ROOT: /workspace
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${E2E_API_PORT:-18642}:8642"
+    volumes:
+      - ./core-config.yaml:/opt/clanka/config.yaml:ro
+      - hermes-home-e2e:/opt/data
+      - hermes-workspace-e2e:/workspace
+    depends_on:
+      fake-provider:
+        condition: service_healthy
+      voice:
+        condition: service_healthy
+    networks: [e2e, voice-core-e2e]
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "/opt/hermes/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8642/health', timeout=2)"]
+      interval: 3s
+      timeout: 2s
+      retries: 30
+      start_period: 10s
+
+networks:
+  e2e:
+  # The production private shape: only core and voice share this network and it
+  # has no egress.
+  voice-core-e2e:
+    internal: true
+
+volumes:
+  hermes-home-e2e:
+  hermes-workspace-e2e:
+  voice-state-e2e:

@@ -87,10 +87,13 @@ web-image: ## Ship a UI-only change: rebuild dashboard-web, no Go rebuild or ass
 web-dev: ## Dashboard dev server; proxies to a local assistant (see assistant/web/README.md).
 	cd assistant/web && pnpm install && pnpm dev
 
-test: ## Run the assistant, deployment, auto-deploy, wakeword-CLI, STT, prototype-run and mic-check suites, plus the real compose check.
+test: ## Run assistant, voice, deployment, audio service and Compose checks.
 	cd assistant && go test ./...
+	go -C voice test -race ./...
+	go -C voice vet ./...
 	bash scripts/tests/doctor_test.sh
 	bash scripts/tests/deploy_test.sh
+	bash scripts/tests/voice_staging_test.sh
 	bash scripts/tests/smoke_test.sh
 	bash scripts/tests/prune_images_test.sh
 	bash scripts/tests/deploy_watch_test.sh

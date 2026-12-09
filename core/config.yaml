@@ -62,6 +62,10 @@ terminal:
   cwd: "/workspace"
   timeout: 180
 
+display:
+  # A browser prompt during voice playback gets its own queued admission.
+  busy_input_mode: queue
+
 webapp:
   # The stock Webapp, served by this gateway on the loopback publication. A
   # non-loopback host requires the basic-auth provider from the environment;

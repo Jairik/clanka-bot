@@ -51,6 +51,23 @@ jobs:
           cache-dependency-path: assistant/go.sum
       - run: go vet ./...
 
+  voice-test:
+    # The T-02 bridge is its own module and has no third-party dependencies.
+    name: Voice bridge tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: voice
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: voice/go.mod
+      - name: Test with race detector
+        run: go test -race -count=1 ./...
+      - run: go vet ./...
+
   web:
     name: Dashboard web app
     runs-on: ubuntu-latest

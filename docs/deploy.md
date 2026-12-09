@@ -459,6 +459,10 @@ out. These are endpoint/status checks, not Docker's container health field.
 
 ### Audio and the Echo Dot
 
+During the Hermes migration, use the [voice staging procedure](voice.md) to
+move the microphone and speaker from the legacy assistant to the voice bridge
+and back within the deployed Compose project.
+
 - [ ] Install the host audio stack (PipeWire with its PulseAudio-compatible
       socket, plus Bluetooth support). Package names differ between Pi OS
       releases; confirm `pactl info` talks to a running server before pairing.

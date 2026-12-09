@@ -19,6 +19,7 @@ USER root
 RUN mkdir -p /workspace && chown 10000:10000 /workspace
 
 COPY config.yaml /opt/clanka/config.yaml
+COPY speaker-mcp.yaml /opt/clanka/speaker-mcp.yaml
 COPY SOUL.md /opt/clanka/SOUL.md
 COPY skills/ /opt/clanka/skills/
 COPY entrypoint.sh /opt/clanka/entrypoint.sh

@@ -392,6 +392,17 @@ test_deploys_current_branch() {
 	if [[ "$(git -C "$repo" rev-parse --abbrev-ref HEAD)" == "main" ]]; then pass; else fail "deploy leaves the tracked branch checked out"; fi
 }
 
+test_deploy_refuses_a_running_voice_owner() {
+	local repo
+	repo=$(new_repo)
+	new_scenario
+	printf '%s\n' voice >"$SCENARIO/running"
+	run_deploy "$repo"
+	assert_nonzero "legacy deploy refuses a running voice owner"
+	assert_out_contains "deploy explains how to switch owners" "stop the running audio owner"
+	assert_calls_not_contains "owner conflict prevents Compose up" "docker compose up"
+}
+
 test_deploys_behind_upstream() {
 	local repo other remote sha
 	repo=$(new_repo)
@@ -1023,6 +1034,7 @@ run_test() {
 run_test test_help
 run_test test_refuses_dirty_worktree
 run_test test_deploys_current_branch
+run_test test_deploy_refuses_a_running_voice_owner
 run_test test_deploys_behind_upstream
 run_test test_waits_for_every_service
 run_test test_provisions_the_receiver_before_compose_up

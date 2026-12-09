@@ -314,6 +314,84 @@ curl -s -H 'Tailscale-User-Login: you@example.com' http://127.0.0.1:8082/health 
 The second command is only a local smoke test; from another device use the
 HTTPS `*.ts.net` URL, which carries the real identity.
 
+### Hermes Webapp over Tailscale (T-03 staging)
+
+The stock Webapp listens on `127.0.0.1:9120`. Serve it at `/` on
+HTTPS port 8443 during staging so the legacy Dashboard can keep port 443.
+The independently authenticated API stays on `127.0.0.1:8642`.
+
+1. In the Pi's private `.env`, set the exact HTTPS origin and stable Webapp
+   credentials. The browser uses these credentials for sign-in.
+
+   ```dotenv
+   # Set the Webapp origin and its own sign-in credentials.
+   CLANKA_CORE_WEBAPP_PUBLIC_URL=https://<pi-name>.<tailnet>.ts.net:8443
+   CLANKA_CORE_WEBAPP_USERNAME=owner
+   CLANKA_CORE_WEBAPP_PASSWORD=<webapp password>
+   CLANKA_CORE_WEBAPP_SECRET=<stable random secret>
+   ```
+
+   The entrypoint saves a nonempty URL as `webapp.public_url` in the Hermes
+   home. This gives the reverse proxy's WebSocket origin an explicit match.
+   An empty value preserves the durable setting. To clear an old value,
+   remove it from the durable config and restart core with the variable empty.
+
+2. Start core and check the Webapp and API authentication from the Pi. Keep
+   the API bearer in the voice bridge's private environment.
+
+   ```sh
+   # Expect true and ["basic"] from the Webapp, and 401 from the API.
+   curl -fsS http://127.0.0.1:9120/api/status | jq '.auth_required, .auth_providers'
+   curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8642/v1/models
+   ```
+
+3. Scope `tcp:8443` in the tailnet policy to the owner and the Pi. Check
+   existing grants for broader matches. Keep the 443 Dashboard policy in
+   place. [Tailscale grants](https://tailscale.com/docs/features/access-control/grants)
+
+   ```jsonc
+   // Merge the Pi alias and this owner grant into the existing policy.
+   {
+     "hosts": {"pi": "100.x.y.z"},
+     "grants": [
+       {"src": ["you@example.com"], "dst": ["pi"], "ip": ["tcp:8443"]}
+     ]
+   }
+   ```
+
+4. Add the Webapp-only route on the Pi. Open its HTTPS URL from the owner's
+   device and sign in. If the name fails to resolve, check that the client
+   accepts tailnet DNS or can resolve the Serve name through its configured
+   resolver. [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve)
+
+   ```sh
+   # Publish the Webapp root on the dedicated HTTPS port.
+   tailscale serve --bg --https=8443 http://127.0.0.1:9120
+   tailscale serve status
+   ```
+
+5. Open the voice chat from the **Chats** sidebar after its first turn. If the
+   page was already open, reload once. The generated title comes from the
+   first turn. A cold hash link can fall back to Welcome. The sidebar opens
+   the API-owned session, and browser input during an active reply queues in
+   the same chat.
+
+6. Open **Agents → Hermes → Skills** or **Actions** for tools, and **Routines**
+   for cron jobs. Open the right sidebar and choose **Files**. If the panel
+   asks for a project, choose **Open folder** and select `/workspace`. Hermes
+   keeps the durable home outside the Webapp file root.
+
+7. Remove the staged Webapp route and verify that the legacy 443 listener
+   still appears. Keep Serve scoped to the tailnet and the Webapp target.
+
+   ```sh
+   # Remove this route by its original port and target.
+   tailscale serve --bg --https=8443 http://127.0.0.1:9120 off
+   tailscale serve status
+   ```
+
+[Local and Pi verification](evidence/t03-hermes-webapp.md)
+
 ### Shipping a Dashboard UI-only change
 
 The UI and the API ship separately (ADR

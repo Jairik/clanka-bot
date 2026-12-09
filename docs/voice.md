@@ -8,7 +8,9 @@ sidebar. [Pinned session proof](evidence/t01-hermes-core.md)
 
 The core sets `display.busy_input_mode: queue` for the shared chat. A Webapp
 prompt submitted during a voice reply waits as its own turn, so a targeted
-voice stop can release the browser turn to run.
+voice stop can release the browser turn to run. The owner signs in and opens
+that chat through the staged 8443 route in the
+[Webapp runbook](deploy.md#hermes-webapp-over-tailscale-t03-staging).
 
 The same speaker arbitrates reply audio and the authenticated `speak`,
 `play_sound`, and `set_volume` MCP tools. To speak a reminder, create a one-shot

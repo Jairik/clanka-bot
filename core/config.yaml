@@ -73,6 +73,10 @@ webapp:
   enabled: true
   host: "0.0.0.0"
   port: 9120
+  # Browser-facing URL for the staged Tailscale Serve route, for example
+  # https://pi.tailnet-name.ts.net:8443. The entrypoint sets this from
+  # a nonempty CLANKA_CORE_WEBAPP_PUBLIC_URL on boot.
+  public_url: ""
 
 gateway:
   api_server:

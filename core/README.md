@@ -59,6 +59,15 @@ first-boot entrypoint; it does not fork the runtime.
   `..._SECRET`. A non-loopback `webapp.host` refuses to serve without a sign-in
   provider; the gateway and API stay up, so an unconfigured Webapp fails closed.
   Username/password is for a trusted LAN or VPN (Tailscale), not public exposure.
+- The staged route uses `CLANKA_CORE_WEBAPP_PUBLIC_URL`, the exact browser URL
+  (for example `https://pi.tailnet-name.ts.net:8443`). The entrypoint writes it
+  to `webapp.public_url` for reverse-proxy and WebSocket origin handling.
+  Access relies on the tailnet grant, stock sign-in, and WebSocket tickets.
+  An empty variable leaves the durable origin in place.
+  [Owner runbook](../docs/deploy.md#hermes-webapp-over-tailscale-t03-staging)
+- The Webapp file browser is rooted at the tool workspace with
+  `HERMES_DASHBOARD_FILES_ROOT=/workspace`. The durable home (sessions, memory,
+  `.env`) sits outside the browser file boundary.
 - The core has its own `core-egress` bridge for approved upstream traffic and a
   separate internal `core-search` network with `web-search`. It shares no
   network with the assistant, TTS or Pulse.
@@ -92,10 +101,14 @@ The pinned image's schema is `_config_version: 57`. Verified keys:
 - `fallback_providers` (empty list)
 - `web.search_backend`, `web.keyless_fallback`, `web.keyless_rescue`
 - `terminal.backend`, `terminal.cwd`
-- `webapp.enabled|host|port`
+- `webapp.enabled|host|port|public_url`
 - `gateway.api_server.enabled|host|port`
 - environment: `API_SERVER_KEY`, `OPENCODE_GO_API_KEY`, `SEARXNG_URL`,
-  `HERMES_WRITE_SAFE_ROOT`, `HERMES_DASHBOARD_BASIC_AUTH_*`
+  `HERMES_WRITE_SAFE_ROOT`, `HERMES_DASHBOARD_BASIC_AUTH_*`,
+  `HERMES_DASHBOARD_FILES_ROOT`
+
+The Clanka entrypoint reads `CLANKA_CORE_WEBAPP_PUBLIC_URL` to provision
+Hermes's `webapp.public_url` setting.
 
 The pinned image's docs, not the v0.23.3 spike, are the source for these;
 `docs/evidence/t01-hermes-core.md` records the live checks.

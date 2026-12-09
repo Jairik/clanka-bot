@@ -41,26 +41,35 @@ for name in ("API_SERVER_KEY", "OPENCODE_GO_API_KEY", "VOICE_MCP_TOKEN"):
     if value:
         set_key(path, name, value)
 
-# Update the existing home with the voice defaults while preserving operator settings.
-if os.environ.get("VOICE_MCP_TOKEN"):
+# Apply the Compose settings in one atomic update to the existing home.
+speaker_token = os.environ.get("VOICE_MCP_TOKEN")
+public_url = os.environ.get("CLANKA_CORE_WEBAPP_PUBLIC_URL", "").strip()
+if speaker_token or public_url:
     config_path = Path(sys.argv[2])
     yaml = YAML()
-    config = yaml.load(config_path)
-    if config is None:
-        config = {}
-    if config.get("mcp_servers") is None:
-        config["mcp_servers"] = {}
-    servers = config["mcp_servers"]
-    if config.get("display") is None:
-        config["display"] = {}
-    display = config["display"]
+    config = yaml.load(config_path) or {}
     changed = False
-    if "voice" not in servers:
-        servers["voice"] = yaml.load(Path("/opt/clanka/speaker-mcp.yaml"))
-        changed = True
-    if "busy_input_mode" not in display:
-        display["busy_input_mode"] = "queue"
-        changed = True
+    if speaker_token:
+        if config.get("mcp_servers") is None:
+            config["mcp_servers"] = {}
+        servers = config["mcp_servers"]
+        if config.get("display") is None:
+            config["display"] = {}
+        display = config["display"]
+        if "voice" not in servers:
+            servers["voice"] = yaml.load(Path("/opt/clanka/speaker-mcp.yaml"))
+            changed = True
+        if "busy_input_mode" not in display:
+            display["busy_input_mode"] = "queue"
+            changed = True
+    if public_url:
+        # The Webapp validates the origin and keeps its listener off if invalid.
+        if config.get("webapp") is None:
+            config["webapp"] = yaml.load(Path("/opt/clanka/config.yaml"))["webapp"]
+        webapp = config["webapp"]
+        if isinstance(webapp, dict) and webapp.get("public_url") != public_url:
+            webapp["public_url"] = public_url
+            changed = True
     if changed:
         with NamedTemporaryFile("w", dir=config_path.parent, delete=False) as draft:
             try:
@@ -70,7 +79,7 @@ if os.environ.get("VOICE_MCP_TOKEN"):
             finally:
                 Path(draft.name).unlink(missing_ok=True)
 PY
-unset API_SERVER_KEY OPENCODE_GO_API_KEY VOICE_MCP_TOKEN 2>/dev/null || true
+unset API_SERVER_KEY OPENCODE_GO_API_KEY VOICE_MCP_TOKEN CLANKA_CORE_WEBAPP_PUBLIC_URL 2>/dev/null || true
 
 # Keep existing personality and skills after the first boot.
 if [ ! -f "$hermes_home/SOUL.md" ]; then

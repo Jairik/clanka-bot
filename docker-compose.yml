@@ -515,6 +515,14 @@ services:
       HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${CLANKA_CORE_WEBAPP_USERNAME:-}
       HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${CLANKA_CORE_WEBAPP_PASSWORD:-}
       HERMES_DASHBOARD_BASIC_AUTH_SECRET: ${CLANKA_CORE_WEBAPP_SECRET:-}
+      # Browser-facing URL of the staged Tailscale Serve route, such as
+      # https://pi.tailnet-name.ts.net:8443. The entrypoint writes it to
+      # webapp.public_url for the proxy origin. Empty preserves the stored URL.
+      CLANKA_CORE_WEBAPP_PUBLIC_URL: ${CLANKA_CORE_WEBAPP_PUBLIC_URL:-}
+      # The Webapp file browser reads only this root. Point it at the tool
+      # workspace so its default path is readable; the durable home (sessions,
+      # memory, .env) stays outside the browser.
+      HERMES_DASHBOARD_FILES_ROOT: "/workspace"
       TZ: ${TZ:-UTC}
     volumes:
       # Durable home: state.db, sessions, memory, skills, cron, .env/config.

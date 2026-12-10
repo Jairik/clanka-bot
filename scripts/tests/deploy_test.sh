@@ -60,6 +60,10 @@ compose)
 	config)
 		case "${1:-}" in
 		--services)
+			if [[ -f "$dir/config-services-fails" ]]; then
+				echo "compose config error" >&2
+				exit 1
+			fi
 			# config --services honours active COMPOSE_PROFILES: a service
 			# listed in inactive-services is defined but not active.
 			if [[ -f "$dir/inactive-services" ]]; then
@@ -115,6 +119,12 @@ compose)
 		;;
 
 	up)
+		if [[ " $* " == *" --no-deps "* ]]; then
+			{
+				printf 'up-args=%s\n' "$*"
+				env | grep -E '^(GIT_SHA|COMPOSE_PROFILES|CLANKA_TAG_[A-Z0-9_]+)=' | sort || true
+			} >>"$dir/recovery-up-env"
+		fi
 		if [[ -f "$dir/remove-orphans-deletes-staged" ]]; then
 			if [[ " $* " == *" --remove-orphans "* ]] ||
 				{ [[ "${COMPOSE_REMOVE_ORPHANS:-}" == "1" ]] && [[ " $* " != *" --remove-orphans=false "* ]]; }; then
@@ -140,6 +150,14 @@ compose)
 	;;
 inspect)
 	for last; do :; done
+	if [[ " $* " == *"{{.Config.Image}}"* ]]; then
+		if [[ -f "$dir/container-images/$last" ]]; then
+			cat "$dir/container-images/$last"
+			exit 0
+		fi
+		echo "healthy"
+		exit 0
+	fi
 	# Per-cid call counter so a fixture can flip a service's status after the
 	# first poll (e.g. an assistant that becomes healthy once it has warmed up).
 	cfile="$dir/inspect-count/$last"
@@ -879,12 +897,12 @@ EOF
 	assert_calls_contains "provisional rollback up explicitly disables orphan removal" \
 		"docker compose up -d --no-build --remove-orphans=false"
 	assert_calls_contains "abort restores original dependency services with --no-deps" \
-		"docker compose up -d --no-build --remove-orphans=false --no-deps wakeword stt tts core web-search"
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search"
 	assert_calls_order "newly started assistant stops before dependency restore" \
 		"stopped assistant" \
-		"docker compose up -d --no-build --remove-orphans=false --no-deps wakeword stt tts core web-search"
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search"
 	assert_calls_order "dependency services restore before voice restarts" \
-		"docker compose up -d --no-build --remove-orphans=false --no-deps wakeword stt tts core web-search" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search" \
 		"started voice"
 	assert_calls_contains "voice restarts after dependencies recover" "started voice"
 	assert_calls_contains "lights restarts after dependencies recover" "started lights"
@@ -940,7 +958,7 @@ test_rollback_fails_closed_before_stopping_when_assistant_preflight_fails() {
 	: >"$SCENARIO/ps-fails"
 	run_deploy "$repo" "$first"
 	assert_nonzero "an indeterminate assistant preflight aborts the rollback"
-	assert_out_contains "the preflight failure is named" "cannot inspect running assistant containers before rollback"
+	assert_out_contains "the preflight failure is named" "cannot inspect running"
 	assert_calls_not_contains "no staged owner is stopped when preflight fails" "stopped voice"
 	assert_calls_not_contains "rollback never reaches compose up when preflight fails" "docker compose up"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "preflight failure must restore the original commit"; fi
@@ -974,8 +992,158 @@ EOF
 	assert_nonzero "failed rollback smoke exits non-zero"
 	assert_calls_contains "newly started assistant stops even when no staged owner was stopped" "stopped assistant"
 	assert_calls_contains "recreated dependencies restore even when no staged owner was stopped" \
-		"docker compose up -d --no-build --remove-orphans=false --no-deps wakeword stt tts core web-search"
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted rollback must restore the original commit"; fi
+}
+
+test_rollback_abort_reuses_captured_dev_tags_with_pull_never() {
+	local repo first before short
+	repo=$(new_repo)
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant wakeword stt tts core web-search
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\nclanka/web-search:%s\n' \
+		"$short" "$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	# Staged services are running :dev images (from voice-staging.sh); no
+	# :<orig_sha> images exist locally.
+	printf 'wakeword\nstt\ntts\ncore\nvoice\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-images"
+	printf 'clanka/wakeword:dev\n' >"$SCENARIO/container-images/cid-wakeword"
+	printf 'clanka/stt:dev\n' >"$SCENARIO/container-images/cid-stt"
+	printf 'clanka/tts:dev\n' >"$SCENARIO/container-images/cid-tts"
+	printf 'clanka/core:dev\n' >"$SCENARIO/container-images/cid-core"
+	printf 'clanka/voice:dev\n' >"$SCENARIO/container-images/cid-voice"
+	: >"$SCENARIO/up-starts-assistant"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed smoke aborts rollback"
+	grep -qF 'CLANKA_TAG_WAKEWORD=dev' "$SCENARIO/recovery-up-env" && pass || fail "recovery must reuse captured wakeword :dev tag"
+	grep -qF 'CLANKA_TAG_CORE=dev' "$SCENARIO/recovery-up-env" && pass || fail "recovery must reuse captured core :dev tag"
+	assert_calls_contains "recovery uses --pull never" "docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search"
+	assert_calls_contains "voice restarts after :dev dependencies recover" "started voice"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted rollback must restore original commit"; fi
+}
+
+test_rollback_fails_closed_when_original_service_inventory_fails() {
+	local repo first before short
+	repo=$(new_repo)
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant
+	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/images"
+	printf 'voice\n' >"$SCENARIO/running"
+	: >"$SCENARIO/config-services-fails"
+	run_deploy "$repo" "$first"
+	assert_nonzero "a failed original service inventory aborts rollback"
+	assert_out_contains "inventory error is reported" "cannot resolve current services before rollback"
+	assert_calls_not_contains "no audio owner is stopped when inventory fails" "stopped voice"
+	assert_calls_not_contains "rollback never reaches compose up when inventory fails" "docker compose up"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "failed inventory must leave HEAD unchanged"; fi
+}
+
+test_rollback_between_two_voice_revisions_reconciles_voice_image_on_abort() {
+	local repo first before short
+	repo=$(new_repo)
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	# Both revisions select voice (no assistant), so stop_staged_audio_owners
+	# does not stop voice; provisional up replaces voice with the target image.
+	set_services voice wakeword stt tts core web-search
+	printf 'clanka/voice:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\nclanka/web-search:%s\n' \
+		"$short" "$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nwakeword\nstt\ntts\ncore\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-images"
+	printf 'clanka/voice:dev\n' >"$SCENARIO/container-images/cid-voice"
+	printf 'clanka/wakeword:dev\n' >"$SCENARIO/container-images/cid-wakeword"
+	printf 'clanka/stt:dev\n' >"$SCENARIO/container-images/cid-stt"
+	printf 'clanka/tts:dev\n' >"$SCENARIO/container-images/cid-tts"
+	printf 'clanka/core:dev\n' >"$SCENARIO/container-images/cid-core"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed voice-to-voice rollback aborts"
+	assert_calls_contains "dependencies restore before reconciling voice" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search"
+	assert_calls_contains "rejected voice image is reconciled back to original tag" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps voice"
+	assert_calls_order "dependencies restore before voice reconciles" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps voice"
+	grep -qF 'CLANKA_TAG_VOICE=dev' "$SCENARIO/recovery-up-env" && pass || fail "voice reconciliation must use captured :dev tag"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted voice-to-voice rollback must restore original commit"; fi
+}
+
+test_rollback_refuses_silent_smoke_skip_without_explicit_opt_out() {
+	local repo first before short
+	repo=$(new_repo)
+	# Model the baseline commit's smoke.sh silent skip when Dashboard owner is unset.
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "smoke: warning: ASSISTANT_DASHBOARD_OWNER is empty (Dashboard is off); skipping smoke turn" >&2
+exit 0
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "silent skip smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant wakeword stt tts
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\n' \
+		"$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\n' >"$SCENARIO/running"
+	: >"$SCENARIO/up-starts-assistant"
+	run_deploy "$repo" "$first"
+	assert_nonzero "a silent smoke skip must abort rollback"
+	assert_out_contains "silent skip refusal is explained" "skipped without probing"
+	if grep -qxF "docker compose up -d --no-build --remove-orphans" "$SCENARIO/calls"; then
+		fail "a skipped smoke must not prune staged orphans"
+	else
+		pass
+	fi
+	[[ ! -e "$repo/.git/deployed-sha" ]] && pass || fail "a skipped smoke must not advance deployed-sha"
+	assert_calls_contains "aborted rollback recovers staged voice" "started voice"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "skipped smoke must restore original commit"; fi
+
+	# Explicit DEPLOY_SMOKE=0 still opts out cleanly.
+	new_scenario
+	set_services assistant
+	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/images"
+	DEPLOY_SMOKE=0 run_deploy "$repo" "$first"
+	assert_status 0 "DEPLOY_SMOKE=0 explicitly opts out of rollback smoke"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$first" ]]; then pass; else fail "explicit opt-out rollback stays on target commit"; fi
 }
 
 test_rollback_dependency_list_matches_real_voice_compose_services() {
@@ -1522,6 +1690,10 @@ run_test test_rollback_restores_staged_dependencies_before_restarting_voice
 run_test test_rollback_does_not_restart_voice_if_dependency_recovery_fails
 run_test test_rollback_fails_closed_before_stopping_when_assistant_preflight_fails
 run_test test_rollback_restores_dependencies_even_when_no_staged_owner_was_stopped
+run_test test_rollback_abort_reuses_captured_dev_tags_with_pull_never
+run_test test_rollback_fails_closed_when_original_service_inventory_fails
+run_test test_rollback_between_two_voice_revisions_reconciles_voice_image_on_abort
+run_test test_rollback_refuses_silent_smoke_skip_without_explicit_opt_out
 run_test test_rollback_dependency_list_matches_real_voice_compose_services
 run_test test_reports_timeout_with_diagnostics
 run_test test_reports_unhealthy_service

@@ -88,19 +88,28 @@ EOF
 # A rollback checks out a detached commit before it can read that commit's
 # Compose file. While ROLLBACK_PENDING is 1 (through `up`, health and smoke),
 # the stopped staged audio containers stay preserved (`--remove-orphans=false`,
-# overriding any COMPOSE_REMOVE_ORPHANS=1). On abort, the original Git ref is
-# restored, any newly started legacy assistant is stopped first so two owners
-# never fight over Pulse/BlueZ, any shared dependency services recreated onto
-# legacy networks are restored to the original Compose config and verified
-# ready, and the preserved audio owners are started again. Only after health
-# and smoke pass are orphans pruned and ROLLBACK_PENDING cleared.
+# overriding any COMPOSE_REMOVE_ORPHANS=1). Before checkout, rollback captures
+# the original services, Compose profiles, running audio owners, and their
+# actual local image tags. On abort, the original Git ref and Compose inputs
+# are restored, any newly started legacy assistant is stopped first so two
+# owners never fight over Pulse/BlueZ, shared dependency services are restored
+# with `--pull never` and verified ready, and the original audio owners are
+# restarted (or reconciled back to their original images). Only after health
+# and a real (non-skipped) smoke pass are orphans pruned and ROLLBACK_PENDING
+# cleared.
 ROLLBACK_ORIGINAL_REF=""
 ROLLBACK_ORIGINAL_SHA=""
+ROLLBACK_ORIGINAL_PROFILES_SET=0
+ROLLBACK_ORIGINAL_PROFILES=""
+ROLLBACK_ORIGINAL_GIT_SHA_SET=0
+ROLLBACK_ORIGINAL_GIT_SHA=""
 ROLLBACK_PENDING=0
 ROLLBACK_UP_ATTEMPTED=0
 ROLLBACK_ASSISTANT_PREEXISTING=0
 ROLLBACK_ORIGINAL_DEPS=()
+ROLLBACK_ORIGINAL_RUNNING_OWNERS=()
 ROLLBACK_STOPPED_CONTAINERS=()
+declare -A ROLLBACK_ORIGINAL_TAG=()
 
 # Fail closed when the probe fails: assume the assistant is (or may be) running
 # and leave the stopped owners stopped rather than start a competing audio
@@ -113,8 +122,8 @@ assistant_container_present() {
 	[[ -n "$out" ]]
 }
 
-# Wait for recovered staged dependency services to report healthy/running
-# without calling exit/die (safe inside the EXIT trap).
+# Wait for recovered staged dependency or audio-owner services to report
+# healthy/running without calling exit/die (safe inside the EXIT trap).
 wait_for_recovered_services() {
 	local deadline=$((SECONDS + HEALTH_TIMEOUT)) svc cids cid raw status started_at age
 	local -a failing pending
@@ -157,30 +166,39 @@ wait_for_recovered_services() {
 			return 0
 		fi
 		if ((${#failing[@]} > 0)); then
-			warn "recovered dependency check failed: ${failing[*]}"
+			warn "recovered service check failed: ${failing[*]}"
 			return 1
 		fi
 		if ((SECONDS >= deadline)); then
-			warn "recovered dependencies did not become ready within ${HEALTH_TIMEOUT}s: ${pending[*]}"
+			warn "recovered services did not become ready within ${HEALTH_TIMEOUT}s: ${pending[*]}"
 			return 1
 		fi
 		sleep "$POLL_INTERVAL"
 	done
 }
 
-# Reapply the original generation's shared dependency services (model services,
-# core, searxng) onto their original networks (e.g. voice-models) and verify
-# readiness before bringing the preserved staged audio owners back.
-restore_staged_dependencies() {
+# Restore the original Compose profiles, GIT_SHA, and actual local image tags
+# captured before rollback so recovery reuses what was running with --pull never.
+apply_original_rollback_env() {
 	local var svc key
-	((ROLLBACK_UP_ATTEMPTED == 1 && ${#ROLLBACK_ORIGINAL_DEPS[@]} > 0)) || return 0
-	[[ -n "$ROLLBACK_ORIGINAL_SHA" ]] && export GIT_SHA="$ROLLBACK_ORIGINAL_SHA"
+	if ((ROLLBACK_ORIGINAL_PROFILES_SET == 1)); then
+		export COMPOSE_PROFILES="$ROLLBACK_ORIGINAL_PROFILES"
+	else
+		unset COMPOSE_PROFILES
+	fi
+	if ((ROLLBACK_ORIGINAL_GIT_SHA_SET == 1)); then
+		export GIT_SHA="$ROLLBACK_ORIGINAL_GIT_SHA"
+	elif [[ -n "$ROLLBACK_ORIGINAL_SHA" ]]; then
+		export GIT_SHA="$ROLLBACK_ORIGINAL_SHA"
+	else
+		unset GIT_SHA
+	fi
 	while IFS= read -r var; do
 		[[ "$var" == CLANKA_TAG_* ]] && unset "$var"
 	done < <(compgen -e)
 	if [[ -f "$ROOT/scripts/image-keys.py" ]]; then
 		export_image_tags
-		for svc in "${ROLLBACK_ORIGINAL_DEPS[@]}"; do
+		for svc in "$@"; do
 			key="${KEY_OF[$svc]:-}"
 			if [[ -n "$key" ]] && ! docker image inspect "clanka/$svc:key-$key" >/dev/null 2>&1; then
 				var="$(tag_var "$svc")"
@@ -188,7 +206,27 @@ restore_staged_dependencies() {
 			fi
 		done
 	fi
-	if ! docker compose up -d --no-build --remove-orphans=false --no-deps "${ROLLBACK_ORIGINAL_DEPS[@]}" >/dev/null 2>&1; then
+	for svc in "$@"; do
+		var="$(tag_var "$svc")"
+		if [[ -n "${ROLLBACK_ORIGINAL_TAG[$svc]:-}" ]]; then
+			export "$var=${ROLLBACK_ORIGINAL_TAG[$svc]}"
+		elif [[ -z "${!var:-}" ]]; then
+			if [[ -n "$ROLLBACK_ORIGINAL_SHA" ]] && docker image inspect "clanka/$svc:$ROLLBACK_ORIGINAL_SHA" >/dev/null 2>&1; then
+				export "$var=$ROLLBACK_ORIGINAL_SHA"
+			elif docker image inspect "clanka/$svc:dev" >/dev/null 2>&1; then
+				export "$var=dev"
+			fi
+		fi
+	done
+}
+
+# Reapply the original generation's shared dependency services (model services,
+# core, web-search) onto their original networks (e.g. voice-models) using their
+# actual local images and verify readiness before bringing audio owners back.
+restore_staged_dependencies() {
+	((ROLLBACK_UP_ATTEMPTED == 1 && ${#ROLLBACK_ORIGINAL_DEPS[@]} > 0)) || return 0
+	apply_original_rollback_env "${ROLLBACK_ORIGINAL_DEPS[@]}" "${ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]}"
+	if ! docker compose up -d --no-build --pull never --remove-orphans=false --no-deps "${ROLLBACK_ORIGINAL_DEPS[@]}" >/dev/null 2>&1; then
 		warn "could not restore original dependency services (${ROLLBACK_ORIGINAL_DEPS[*]}) after the aborted rollback"
 		return 1
 	fi
@@ -223,7 +261,9 @@ restart_rollback_stopped_containers() {
 			deps_ok=0
 		fi
 	fi
-	((${#ROLLBACK_STOPPED_CONTAINERS[@]} > 0)) || return 0
+	if ((${#ROLLBACK_STOPPED_CONTAINERS[@]} == 0 && ${#ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]} == 0)); then
+		return 0
+	fi
 	if ((ROLLBACK_ASSISTANT_PREEXISTING == 1)); then
 		if assistant_container_present; then
 			warn "the legacy assistant is running; not restarting the audio owners the aborted rollback stopped (two owners must not fight for Pulse/BlueZ)"
@@ -236,14 +276,31 @@ restart_rollback_stopped_containers() {
 		warn "staged dependencies did not recover; not restarting stopped audio owners onto disconnected services"
 		return 0
 	fi
-	for id in "${ROLLBACK_STOPPED_CONTAINERS[@]}"; do
-		if docker start "$id" >/dev/null 2>&1; then
-			warn "restarted $id after the aborted rollback"
-		else
-			warn "could not restart $id after the aborted rollback"
+	if ((${#ROLLBACK_STOPPED_CONTAINERS[@]} > 0)); then
+		for id in "${ROLLBACK_STOPPED_CONTAINERS[@]}"; do
+			if docker start "$id" >/dev/null 2>&1; then
+				warn "restarted $id after the aborted rollback"
+			else
+				warn "could not restart $id after the aborted rollback"
+			fi
+		done
+		ROLLBACK_STOPPED_CONTAINERS=()
+		return 0
+	fi
+	# Same-generation voice rollback (where the target also selected voice and
+	# provisional `up` may have replaced voice/lights with the rejected target
+	# image): reconcile the previously running audio owners back to their
+	# original images and verify readiness.
+	if ((ROLLBACK_UP_ATTEMPTED == 1 && ${#ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]} > 0)); then
+		apply_original_rollback_env "${ROLLBACK_ORIGINAL_DEPS[@]}" "${ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]}"
+		if ! docker compose up -d --no-build --pull never --remove-orphans=false --no-deps "${ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]}" >/dev/null 2>&1; then
+			warn "could not reconcile original audio owners (${ROLLBACK_ORIGINAL_RUNNING_OWNERS[*]}) after the aborted rollback"
+			return 0
 		fi
-	done
-	ROLLBACK_STOPPED_CONTAINERS=()
+		if wait_for_recovered_services "${ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]}"; then
+			warn "reconciled original audio owners (${ROLLBACK_ORIGINAL_RUNNING_OWNERS[*]}) after the aborted rollback"
+		fi
+	fi
 }
 
 restore_rollback_head() {
@@ -614,19 +671,30 @@ prune_old_images() {
 }
 
 # Post-deploy smoke turn: prove the stack answers through the shared pipeline.
-# DEPLOY_SMOKE=0 disables it; a missing script warns and skips.
+# DEPLOY_SMOKE=0 is the only explicit opt-out. A silent skip (such as an older
+# legacy smoke.sh when ASSISTANT_DASHBOARD_OWNER is unset) or a missing script
+# during a rollback fails closed so staged containers are never pruned without
+# verification.
 run_smoke() {
 	if [[ "${DEPLOY_SMOKE:-1}" == "0" ]]; then
 		return 0
 	fi
-	local smoke_script="$ROOT/scripts/smoke.sh"
+	local smoke_script="$ROOT/scripts/smoke.sh" smoke_out=""
 	if [[ ! -f "$smoke_script" ]]; then
+		if ((ROLLBACK_PENDING == 1)); then
+			die "scripts/smoke.sh is missing at the rollback target; refusing to commit rollback without DEPLOY_SMOKE=0"
+		fi
 		warn "scripts/smoke.sh is missing; skipping smoke turn"
 		return 0
 	fi
 	log "running post-deploy smoke turn"
-	if ! bash "$smoke_script"; then
+	if ! smoke_out="$(bash "$smoke_script" 2>&1)"; then
+		[[ -n "$smoke_out" ]] && printf '%s\n' "$smoke_out" >&2
 		die "post-deploy smoke turn failed"
+	fi
+	[[ -n "$smoke_out" ]] && printf '%s\n' "$smoke_out"
+	if grep -qE 'skipping smoke|ASSISTANT_DASHBOARD_OWNER is empty' <<<"$smoke_out"; then
+		die "post-deploy smoke turn skipped without probing the target; configure the target smoke credentials or set DEPLOY_SMOKE=0 explicitly"
 	fi
 }
 
@@ -704,12 +772,56 @@ main() {
 		log "rolling back to $sha"
 		ROLLBACK_ORIGINAL_REF="$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)"
 		ROLLBACK_ORIGINAL_SHA="$(git rev-parse --short HEAD)"
+		if [[ -v COMPOSE_PROFILES ]]; then
+			ROLLBACK_ORIGINAL_PROFILES_SET=1
+			ROLLBACK_ORIGINAL_PROFILES="$COMPOSE_PROFILES"
+		else
+			ROLLBACK_ORIGINAL_PROFILES_SET=0
+			ROLLBACK_ORIGINAL_PROFILES=""
+		fi
+		if [[ -v GIT_SHA ]]; then
+			ROLLBACK_ORIGINAL_GIT_SHA_SET=1
+			ROLLBACK_ORIGINAL_GIT_SHA="$GIT_SHA"
+		else
+			ROLLBACK_ORIGINAL_GIT_SHA_SET=0
+			ROLLBACK_ORIGINAL_GIT_SHA=""
+		fi
+		# Require a valid pre-rollback service inventory before checking out
+		# or stopping any audio owner so an unreadable Compose config cannot
+		# bypass dependency recovery on abort.
+		local orig_services dep_svc running_cids running_cid running_img tag_env
+		orig_services="$(docker compose config --services 2>/dev/null)" ||
+			die "cannot resolve current services before rollback"
+		[[ -n "$orig_services" ]] ||
+			die "docker compose config reported no services before rollback"
 		ROLLBACK_ORIGINAL_DEPS=()
-		local orig_services dep_svc
-		orig_services="$(docker compose config --services 2>/dev/null || true)"
+		ROLLBACK_ORIGINAL_RUNNING_OWNERS=()
+		ROLLBACK_ORIGINAL_TAG=()
 		for dep_svc in wakeword stt tts core web-search; do
 			if grep -qx "$dep_svc" <<<"$orig_services"; then
 				ROLLBACK_ORIGINAL_DEPS+=("$dep_svc")
+			fi
+		done
+		for dep_svc in "${ROLLBACK_ORIGINAL_DEPS[@]}" voice lights; do
+			running_cids="$(docker ps -q --filter "label=com.docker.compose.service=$dep_svc" 2>/dev/null)" ||
+				die "cannot inspect running $dep_svc container before rollback"
+			running_cid="${running_cids%%$'\n'*}"
+			if [[ -n "$running_cid" ]]; then
+				if [[ "$dep_svc" == "voice" || "$dep_svc" == "lights" ]]; then
+					ROLLBACK_ORIGINAL_RUNNING_OWNERS+=("$dep_svc")
+				fi
+				running_img="$(docker inspect -f '{{.Config.Image}}' "$running_cid" 2>/dev/null || true)"
+				if [[ "$running_img" == *:* && "$running_img" != *" "* ]]; then
+					docker image inspect "$running_img" >/dev/null 2>&1 ||
+						die "running image $running_img for $dep_svc is not available locally for rollback recovery"
+					ROLLBACK_ORIGINAL_TAG[$dep_svc]="${running_img##*:}"
+				fi
+			fi
+			if [[ -z "${ROLLBACK_ORIGINAL_TAG[$dep_svc]:-}" ]]; then
+				tag_env="$(tag_var "$dep_svc")"
+				if [[ -n "${!tag_env:-}" ]]; then
+					ROLLBACK_ORIGINAL_TAG[$dep_svc]="${!tag_env}"
+				fi
 			fi
 		done
 		git checkout --quiet --detach "$requested" ||

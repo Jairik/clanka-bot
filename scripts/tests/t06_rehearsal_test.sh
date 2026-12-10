@@ -68,11 +68,18 @@ cleanup() {
 	if [[ -n "${RO_READER:-}" ]]; then
 		docker rm -fv "$RO_READER" >/dev/null 2>&1 || true
 	fi
+	if [[ -n "${XGEN_REPO:-}" && -d "${XGEN_REPO:-}" && -n "${XGEN_PROJECT:-}" ]]; then
+		docker compose --project-name "$XGEN_PROJECT" -f "$XGEN_REPO/docker-compose.yml" \
+			--profile '*' down --remove-orphans -v >/dev/null 2>&1 || true
+	fi
 	compose --profile '*' down --remove-orphans >/dev/null 2>&1 || true
 	docker volume rm "${PROJECT}_hermes-home" "${PROJECT}_hermes-workspace" \
 		"${PROJECT}_assistant-data" "${PROJECT}_assistant-voices" \
 		"${PROJECT}_assistant-samples" "${PROJECT}_voice-state" >/dev/null 2>&1 || true
-	docker image rm "clanka/core:$REV_A" "clanka/core:$REV_B" >/dev/null 2>&1 || true
+	docker image rm "clanka/core:$REV_A" "clanka/core:$REV_B" \
+		${XGEN_LEGACY_SHA:+"clanka/assistant:$XGEN_LEGACY_SHA" "clanka/wakeword:$XGEN_LEGACY_SHA"} \
+		${XGEN_DEV_TAG:+"clanka/wakeword:$XGEN_DEV_TAG" "clanka/voice:$XGEN_DEV_TAG"} \
+		>/dev/null 2>&1 || true
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -420,5 +427,157 @@ payload = json.loads(sys.argv[1])
 assert payload == {"busy": False, "reasons": []}, payload
 PY
 pass "voice container serves container-loopback /busy via docker exec with zero host ports on internal networks"
+
+# 7. Real cross-generation rollback abort rehearsal: run the real deploy.sh
+# from a staged voice generation toward a legacy generation whose smoke
+# silently skips, under COMPOSE_REMOVE_ORPHANS=1, with only a local staged tag
+# (no :<staged-sha> images). Prove abort restores Git HEAD, stops the newly
+# started legacy assistant, reattaches wakeword onto voice-models using the
+# captured local tag with --pull never, and brings back the preserved voice
+# container connected to wakeword.
+compose --profile '*' down --remove-orphans >/dev/null 2>&1 || true
+XGEN_PROJECT="${PROJECT}-xgen"
+XGEN_REPO="$WORK/xgen-repo"
+XGEN_DEV_TAG="t06-xgen-${RANDOM}"
+mkdir -p "$XGEN_REPO/scripts"
+git -C "$XGEN_REPO" init -q -b main
+git -C "$XGEN_REPO" config user.email "t06-rehearsal@example.invalid"
+git -C "$XGEN_REPO" config user.name "T-06 Rehearsal"
+cp "$ROOT/scripts/deploy.sh" "$XGEN_REPO/scripts/deploy.sh"
+cp "$ROOT/scripts/prune-images.sh" "$XGEN_REPO/scripts/prune-images.sh"
+chmod +x "$XGEN_REPO/scripts/deploy.sh" "$XGEN_REPO/scripts/prune-images.sh"
+
+# Commit 1: legacy generation (wakeword on default only, assistant on default,
+# baseline smoke.sh silent skip when ASSISTANT_DASHBOARD_OWNER is unset).
+cat >"$XGEN_REPO/docker-compose.yml" <<'YAML'
+services:
+  assistant:
+    image: clanka/assistant:${GIT_SHA:-dev}
+    entrypoint: ["sh", "-c", "sleep 600"]
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 1s
+      timeout: 2s
+      retries: 3
+  wakeword:
+    image: clanka/wakeword:${GIT_SHA:-dev}
+    entrypoint: ["sh", "-c", "sleep 600"]
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 1s
+      timeout: 2s
+      retries: 3
+YAML
+cat >"$XGEN_REPO/scripts/smoke.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'smoke: warning: ASSISTANT_DASHBOARD_OWNER is empty (Dashboard is off); skipping smoke turn\n' >&2
+exit 0
+EOF
+chmod +x "$XGEN_REPO/scripts/smoke.sh"
+git -C "$XGEN_REPO" add -A
+git -C "$XGEN_REPO" commit -qm "legacy generation"
+XGEN_LEGACY_SHA="$(git -C "$XGEN_REPO" rev-parse --short HEAD)"
+docker tag "$VOICE_IMAGE" "clanka/assistant:$XGEN_LEGACY_SHA"
+docker tag "$VOICE_IMAGE" "clanka/wakeword:$XGEN_LEGACY_SHA"
+docker tag "$VOICE_IMAGE" "clanka/wakeword:$XGEN_DEV_TAG"
+docker tag "$VOICE_IMAGE" "clanka/voice:$XGEN_DEV_TAG"
+
+# Commit 2: staged Hermes generation (wakeword on default + voice-models,
+# real voice bridge on internal voice-models).
+cat >"$XGEN_REPO/docker-compose.yml" <<YAML
+networks:
+  voice-models:
+    internal: true
+services:
+  wakeword:
+    image: clanka/wakeword:\${CLANKA_TAG_WAKEWORD:-\${GIT_SHA:-dev}}
+    entrypoint: ["sh", "-c", "sleep 600"]
+    networks:
+      - default
+      - voice-models
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 1s
+      timeout: 2s
+      retries: 3
+  voice:
+    profiles: ["voice"]
+    image: clanka/voice:\${CLANKA_TAG_VOICE:-\${GIT_SHA:-dev}}
+    networks:
+      - voice-models
+    environment:
+      VOICE_MIC: "false"
+      VOICE_SINK: "null"
+      VOICE_DUCK: "false"
+      VOICE_BUSY_ADDR: "127.0.0.1:8789"
+      VOICE_MCP_TOKEN: "t06-voice-mcp-token-at-least-16-bytes"
+      VOICE_HERMES_API_KEY: "$API_KEY"
+YAML
+cat >"$XGEN_REPO/scripts/smoke.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "smoke: ok"
+EOF
+chmod +x "$XGEN_REPO/scripts/smoke.sh"
+git -C "$XGEN_REPO" add -A
+git -C "$XGEN_REPO" commit -qm "staged generation"
+XGEN_STAGED_SHA="$(git -C "$XGEN_REPO" rev-parse HEAD)"
+
+COMPOSE_PROJECT_NAME="$XGEN_PROJECT" CLANKA_TAG_WAKEWORD="$XGEN_DEV_TAG" CLANKA_TAG_VOICE="$XGEN_DEV_TAG" \
+	docker compose -f "$XGEN_REPO/docker-compose.yml" --profile voice up -d --no-build wakeword voice >/dev/null ||
+	fail "could not start disposable staged cross-generation stack"
+XGEN_VOICE_BEFORE="$(COMPOSE_PROJECT_NAME="$XGEN_PROJECT" docker compose -f "$XGEN_REPO/docker-compose.yml" --profile voice ps -q voice | head -n 1)"
+[[ -n "$XGEN_VOICE_BEFORE" ]] || fail "cross-generation staged voice container missing"
+
+if (
+	cd "$XGEN_REPO"
+	unset COMPOSE_PROFILES
+	COMPOSE_FILE="$XGEN_REPO/docker-compose.yml" \
+		COMPOSE_PROJECT_NAME="$XGEN_PROJECT" \
+		COMPOSE_REMOVE_ORPHANS=1 \
+		DEPLOY_HEALTH_TIMEOUT=30 \
+		DEPLOY_POLL_INTERVAL=0.5 \
+		bash scripts/deploy.sh "$XGEN_LEGACY_SHA"
+) >"$WORK/xgen-rollback.log" 2>&1; then
+	cat "$WORK/xgen-rollback.log" >&2
+	fail "cross-generation rollback unexpectedly succeeded despite silent smoke skip"
+fi
+grep -qF "skipped without probing" "$WORK/xgen-rollback.log" || {
+	cat "$WORK/xgen-rollback.log" >&2
+	fail "cross-generation rollback did not fail closed on silent smoke skip"
+}
+[[ "$(git -C "$XGEN_REPO" rev-parse HEAD)" == "$XGEN_STAGED_SHA" ]] ||
+	fail "aborted cross-generation rollback did not restore Git HEAD"
+[[ ! -e "$XGEN_REPO/.git/deployed-sha" ]] ||
+	fail "aborted cross-generation rollback wrote deployed-sha"
+XGEN_ASSISTANT_AFTER="$(docker ps -q --filter "label=com.docker.compose.project=$XGEN_PROJECT" --filter "label=com.docker.compose.service=assistant")"
+[[ -z "$XGEN_ASSISTANT_AFTER" ]] ||
+	fail "newly started legacy assistant was left running after aborted rollback"
+XGEN_VOICE_AFTER="$(COMPOSE_PROJECT_NAME="$XGEN_PROJECT" docker compose -f "$XGEN_REPO/docker-compose.yml" --profile voice ps -q voice | head -n 1)"
+[[ "$XGEN_VOICE_AFTER" == "$XGEN_VOICE_BEFORE" ]] ||
+	fail "preserved voice container did not survive COMPOSE_REMOVE_ORPHANS=1 and restart (before=$XGEN_VOICE_BEFORE after=$XGEN_VOICE_AFTER)"
+[[ "$(docker inspect -f '{{.State.Running}}' "$XGEN_VOICE_AFTER")" == "true" ]] ||
+	fail "recovered voice container is not running"
+XGEN_WAKE_AFTER="$(COMPOSE_PROJECT_NAME="$XGEN_PROJECT" docker compose -f "$XGEN_REPO/docker-compose.yml" ps -q wakeword | head -n 1)"
+[[ -n "$XGEN_WAKE_AFTER" ]] || fail "recovered wakeword container missing"
+[[ "$(docker inspect -f '{{.Config.Image}}' "$XGEN_WAKE_AFTER")" == "clanka/wakeword:$XGEN_DEV_TAG" ]] ||
+	fail "recovered wakeword did not reuse captured local tag (got $(docker inspect -f '{{.Config.Image}}' "$XGEN_WAKE_AFTER"))"
+python3 - "$XGEN_WAKE_AFTER" "${XGEN_PROJECT}_voice-models" <<'PY' || fail "recovered wakeword is not reattached to voice-models"
+import json, subprocess, sys
+data = json.loads(subprocess.check_output(["docker", "inspect", sys.argv[1]], text=True))[0]
+nets = (data.get("NetworkSettings") or {}).get("Networks") or {}
+assert sys.argv[2] in nets, f"expected {sys.argv[2]} in {list(nets)}"
+PY
+docker exec "$XGEN_VOICE_AFTER" getent hosts wakeword >/dev/null 2>&1 ||
+	fail "recovered voice container cannot resolve wakeword over voice-models"
+xgen_busy=""
+for _ in $(seq 1 30); do
+	if xgen_busy="$(docker exec "$XGEN_VOICE_AFTER" wget -q -T 3 -O - http://127.0.0.1:8789/busy 2>/dev/null)"; then
+		break
+	fi
+	sleep 1
+done
+[[ -n "$xgen_busy" ]] || fail "recovered voice /busy did not answer after aborted rollback"
+docker compose --project-name "$XGEN_PROJECT" -f "$XGEN_REPO/docker-compose.yml" --profile '*' down --remove-orphans -v >/dev/null 2>&1 || true
+pass "real cross-generation rollback abort refused silent smoke skip, survived COMPOSE_REMOVE_ORPHANS=1, stopped assistant, restored wakeword onto voice-models with captured local tag, and recovered voice"
 
 pass "all disposable T-06 rehearsal checks passed in project $PROJECT"

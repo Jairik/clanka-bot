@@ -21,7 +21,7 @@ volume definitions remain in place.
 | `shellcheck -S warning` on 8 scripts incl. `scripts/lib/dotenv.sh` & `t06_rehearsal_test.sh` | Passed (exit 0; pre-existing `SC2337` warnings resolved). |
 | `bash scripts/tests/check_compose_test.sh` | 167 passed, 0 failed (enforces zero host ports on `voice` and explicit container-loopback `VOICE_BUSY_ADDR`). |
 | `bash scripts/tests/smoke_test.sh` | 66 passed, 0 failed (shared Compose-compatible `scripts/lib/dotenv.sh` parser with `$$` escaping and process-env precedence). |
-| `bash scripts/tests/deploy_test.sh` | 241 passed, 0 failed (profile/receiver resolution and image validation before stopping staged audio owners, fail-closed assistant preflight before stopping, `--remove-orphans=false` through health and smoke even under `COMPOSE_REMOVE_ORPHANS=1`, stopping newly started assistant, restoring real original dependency services `wakeword`/`stt`/`tts`/`core`/`web-search` and verifying readiness before restarting preserved audio owners, exited-service health failure, SHA-only rollback). |
+| `bash scripts/tests/deploy_test.sh` | 266 passed, 0 failed (pre-rollback service/tag/owner/profile inventory failing closed on unreadable config, capturing actual local running tags and reusing with `--pull never`, reconciling voice/lights on same-generation rollback abort, refusing silent legacy smoke skips without `DEPLOY_SMOKE=0`, `--remove-orphans=false` through health and smoke even under `COMPOSE_REMOVE_ORPHANS=1`, stopping newly started assistant, restoring real original dependency services `wakeword`/`stt`/`tts`/`core`/`web-search`, exited-service health failure, SHA-only rollback). |
 | `bash scripts/tests/deploy_watch_test.sh` | 175 passed, 0 failed (probes running `voice` container's effective `VOICE_BUSY_ADDR` via `docker inspect` + `docker exec`, matches Compose unset-vs-empty port semantics, falls back to legacy `:8080/busy`, shared `.env` parser). |
 | `bash scripts/tests/doctor_test.sh` | All 115 tests passed (shared `.env` parser, unreadable Funnel warning, per-stanza `8443 -> 9120` Serve matching). |
 | `bash scripts/tests/backup_test.sh` | 147 passed, 0 failed (unique `mktemp` staging, refusal on leftover `.clanka-prev.*`, RW-only backup writer inspection allowing `:ro` readers even without `--no-stop`, paused-container guard on both backup and restore, restore refusing all mounts, deploy flock, generation-aware ownership). |
@@ -105,6 +105,7 @@ t06-rehearsal: the rollback left every legacy volume untouched
 t06-rehearsal: smoke passed after the rollback
 t06-rehearsal: corrupt restore failed before modifying existing hermes-home data
 t06-rehearsal: voice container serves container-loopback /busy via docker exec with zero host ports on internal networks
+t06-rehearsal: real cross-generation rollback abort refused silent smoke skip, survived COMPOSE_REMOVE_ORPHANS=1, stopped assistant, restored wakeword onto voice-models with captured local tag, and recovered voice
 t06-rehearsal: all disposable T-06 rehearsal checks passed
 ```
 
@@ -173,17 +174,18 @@ touched.
   reproduced locally (plus fixing the `t06_rehearsal_test.sh` `SC2337` pipe
   race and `docker rm -fv` anonymous-volume cleanup), independently verified
   `PASS+NOTES` (`final-review-fixes-verifier-1`), and committed at `7b391d6`.
-- **Final independent review round 3 (`codex/gpt-6.2-sol@high`)** at `3e067d7`
-  confirmed 3 of 4 round-2 blockers fixed (VAD setup/lifetime, paused mounts,
-  busy port) and raised 3 remaining rollback items in `scripts/deploy.sh` (plus
-  `docs/deploy.md:149`): restoring shared dependency services
-  (`wakeword`, `stt`, `tts`, `core`, `web-search`) and verifying readiness
-  before restarting preserved staged audio owners (and restoring them even when
-  no staged audio owner was stopped), passing `--remove-orphans=false`
-  explicitly on provisional rollback `up` (overriding `COMPOSE_REMOVE_ORPHANS=1`),
-  and failing closed on an indeterminate assistant preflight before stopping
-  any staged owner. All 3 fixes, the doc update, and regression tests were
-  implemented and verified.
+- **Final independent review round 4 (`codex/gpt-6.2-sol@high`)** at `95360b6`
+  confirmed `--remove-orphans=false`, preflight fail-closed, and the operator
+  guide fixed, and raised 4 remaining rollback items in `scripts/deploy.sh`
+  plus a disposable cross-generation abort rehearsal: capturing actual running
+  local tags/profiles before checkout and reusing them with `--pull never`,
+  failing closed when pre-rollback `config --services` fails, reconciling
+  `voice`/`lights` back to their captured original tags on same-generation
+  voice rollback abort, and refusing silent legacy smoke skips without
+  `DEPLOY_SMOKE=0`. All 4 fixes, unit tests (`deploy_test.sh` 266/266), and a
+  live Docker cross-generation rollback abort rehearsal (`t06_rehearsal_test.sh`
+  Step 7, strictly zero container/network/volume diff) were implemented and
+  verified.
 
 ## Remaining gates for T-06b
 

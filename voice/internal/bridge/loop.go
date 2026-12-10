@@ -347,12 +347,28 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 		if vadTimeout <= 0 {
 			vadTimeout = defaultVADOpenTimeout
 		}
-		vadCtx, vadCancel := context.WithTimeout(sessCtx, vadTimeout)
+		// Bound only the Open handshake: a Wyoming VAD stream binds its TCP
+		// lifetime to the context passed to Open, so using WithTimeout or
+		// cancelling on success would close the just-opened connection.
+		vadCtx, vadCancel := context.WithCancel(sessCtx)
+		openTimer := time.AfterFunc(vadTimeout, vadCancel)
 		vadSess, vadErr := l.deps.VAD.Open(vadCtx)
-		vadCancel()
+		if !openTimer.Stop() {
+			if vadSess != nil {
+				_ = vadSess.Close()
+			}
+			vadCancel()
+			vadSess = nil
+			if vadErr == nil {
+				vadErr = context.DeadlineExceeded
+			}
+		} else if vadErr != nil {
+			vadCancel()
+		}
 		if vadErr != nil {
 			l.deps.Logger.Warn("voice: vad unavailable, falling back to rms", "error", vadErr.Error())
 		} else {
+			defer vadCancel()
 			defer vadSess.Close()
 			detector = NewVADDetector(vadSess, l.cfg.Endpoint.VADThreshold)
 		}

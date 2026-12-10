@@ -1039,3 +1039,84 @@ func TestCaptureWindowPreservesOldestPostGuardFrames(t *testing.T) {
 		}
 	}
 }
+
+// ctxBoundVAD mirrors wyoming.VADStream's lifecycle: cancelling the Open
+// context closes the returned session immediately so Score fails.
+type ctxBoundVAD struct {
+	mu     sync.Mutex
+	scores int
+}
+
+func (v *ctxBoundVAD) Open(ctx context.Context) (VADSession, error) {
+	return &ctxBoundVADSession{ctx: ctx, parent: v}, nil
+}
+
+func (v *ctxBoundVAD) scoreCount() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.scores
+}
+
+type ctxBoundVADSession struct {
+	ctx    context.Context
+	parent *ctxBoundVAD
+}
+
+func (s *ctxBoundVADSession) Score(pcm []byte) (float64, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	s.parent.mu.Lock()
+	s.parent.scores++
+	s.parent.mu.Unlock()
+	if rmsLevel(pcm) > 0 {
+		return 0.9, nil
+	}
+	return 0, nil
+}
+
+func (s *ctxBoundVADSession) Close() error { return nil }
+
+func TestVADSessionStaysAlivePastOpenTimeout(t *testing.T) {
+	stt := &countingSTT{transcripts: []string{"still live"}}
+	vad := &ctxBoundVAD{}
+	responder := &fakeResponder{}
+	player := &fakePlayer{}
+	loop := newTestLoop(stt, responder, player, &fakeDucker{})
+	loop.cfg.Endpoint.VAD = true
+	loop.cfg.VADOpenTimeout = 30 * time.Millisecond
+	loop.deps.VAD = vad
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := loop.session(context.Background(), "clanker")
+		done <- err
+	}()
+
+	// Wait past VADOpenTimeout before sending speech and silence: the session
+	// opened by Open must remain live and score every frame rather than closing
+	// when the handshake bound expires.
+	time.Sleep(60 * time.Millisecond)
+	postGuard := time.Now().Add(echoGuard + 5*time.Millisecond)
+	for i := 0; i < 3; i++ {
+		loop.frames <- micFrame{pcm: speechFrames(1)[0], at: postGuard.Add(time.Duration(i*10) * time.Millisecond)}
+	}
+	for i := 0; i < 6; i++ {
+		loop.frames <- micFrame{pcm: make([]byte, 320), at: postGuard.Add(time.Duration((3+i)*10) * time.Millisecond)}
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("session: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("session did not finish")
+	}
+	if got := vad.scoreCount(); got < 8 {
+		t.Fatalf("vad.scoreCount() = %d, want >= 8 (VAD session must not close after Open returns or past VADOpenTimeout)", got)
+	}
+	if calls := responder.transcripts(); len(calls) != 1 || calls[0] != "still live:8" {
+		t.Fatalf("responder calls = %v, want [still live:8]", calls)
+	}
+}

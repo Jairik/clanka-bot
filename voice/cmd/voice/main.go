@@ -159,12 +159,16 @@ func run(cfg config.Config, logger *slog.Logger) error {
 		wyoming.WithTimeout(30*time.Second),
 		wyoming.WithRefusalDeadline(300*time.Millisecond),
 	)
+	// VAD runs only for per-frame speech detection and falls back to RMS when
+	// unavailable; keep its handshake/read timeout short so a slow or wedged
+	// VAD service never outlasts the capture window.
+	vadClient := wyoming.NewClient(cfg.STTAddr, wyoming.WithTimeout(500*time.Millisecond))
 	wake := wyomingadapter.NewWake(wakeClient, []string{cfg.WakeWord}, captureWire)
 	stt := wyomingadapter.NewSTT(sttClient, wyoming.TranscribeOptions{
 		Language: cfg.STTLanguage,
 		Name:     cfg.STTModel,
 	}, captureWire)
-	vad := wyomingadapter.NewVAD(sttClient, captureWire)
+	vad := wyomingadapter.NewVAD(vadClient, captureWire)
 
 	wakeCue, ok := earcon.Builtin("wake")
 	if !ok {

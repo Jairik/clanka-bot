@@ -21,10 +21,10 @@ volume definitions remain in place.
 | `shellcheck -S warning` on 8 scripts incl. `scripts/lib/dotenv.sh` & `t06_rehearsal_test.sh` | Passed (exit 0; pre-existing `SC2337` warnings resolved). |
 | `bash scripts/tests/check_compose_test.sh` | 167 passed, 0 failed (enforces zero host ports on `voice` and explicit container-loopback `VOICE_BUSY_ADDR`). |
 | `bash scripts/tests/smoke_test.sh` | 66 passed, 0 failed (shared Compose-compatible `scripts/lib/dotenv.sh` parser with `$$` escaping and process-env precedence). |
-| `bash scripts/tests/deploy_test.sh` | 198 passed, 0 failed (profile/receiver resolution and image validation before stopping staged audio owners, rollback HEAD + audio-owner recovery, exited-service health failure, SHA-only rollback). |
-| `bash scripts/tests/deploy_watch_test.sh` | 169 passed, 0 failed (probes running `voice` container `/busy` via `docker exec`, falls back to legacy `:8080/busy`, shared `.env` parser). |
+| `bash scripts/tests/deploy_test.sh` | 213 passed, 0 failed (profile/receiver resolution and image validation before stopping staged audio owners, preserving staged containers without `--remove-orphans` through health and smoke, stopping newly started assistant and restarting staged audio owners on abort, exited-service health failure, SHA-only rollback). |
+| `bash scripts/tests/deploy_watch_test.sh` | 175 passed, 0 failed (probes running `voice` container's effective `VOICE_BUSY_ADDR` via `docker inspect` + `docker exec`, matches Compose unset-vs-empty port semantics, falls back to legacy `:8080/busy`, shared `.env` parser). |
 | `bash scripts/tests/doctor_test.sh` | All 115 tests passed (shared `.env` parser, unreadable Funnel warning, per-stanza `8443 -> 9120` Serve matching). |
-| `bash scripts/tests/backup_test.sh` | 141 passed, 0 failed (unique `mktemp` staging, refusal on leftover `.clanka-prev.*`, RW-only backup writer inspection allowing `:ro` readers even without `--no-stop`, restore refusing all mounts, deploy flock, generation-aware ownership). |
+| `bash scripts/tests/backup_test.sh` | 147 passed, 0 failed (unique `mktemp` staging, refusal on leftover `.clanka-prev.*`, RW-only backup writer inspection allowing `:ro` readers even without `--no-stop`, paused-container guard on both backup and restore, restore refusing all mounts, deploy flock, generation-aware ownership). |
 | `bash scripts/tests/voice_staging_test.sh` | Voice staging handoff, rollback, and failure checks passed. |
 | `bash scripts/tests/prune_images_test.sh` | 123 passed, 0 failed. |
 | `bash scripts/tests/check_dockerignore_test.sh` | 48 passed, 0 failed, 0 skipped. |
@@ -171,8 +171,18 @@ touched.
   runbook.
 - All 7 defects + the doc note were fixed in two disjoint worktree passes,
   reproduced locally (plus fixing the `t06_rehearsal_test.sh` `SC2337` pipe
-  race and `docker rm -fv` anonymous-volume cleanup), and independently verified
-  `PASS+NOTES` (`final-review-fixes-verifier-1`).
+  race and `docker rm -fv` anonymous-volume cleanup), independently verified
+  `PASS+NOTES` (`final-review-fixes-verifier-1`), and committed at `7b391d6`.
+- **Final independent review round 2 (`codex/gpt-6.2-sol@high`)** at `7b391d6`
+  confirmed 6 of 8 items fixed and raised 4 targeted blockers: preserving
+  staged containers without `--remove-orphans` through rollback health/smoke
+  and stopping a newly started competing `assistant` on abort, bounding VAD
+  setup separately (`500 ms` client + `LoopConfig.VADOpenTimeout`) and
+  preserving the oldest post-guard frames inside a 2-second capture window,
+  including `status=paused` in `backup.sh` volume/service guards, and matching
+  Compose unset-vs-empty port precedence plus reading the running `voice`
+  container's effective `VOICE_BUSY_ADDR` in `deploy-watch.sh`. All 4 were
+  fixed with regression tests and reproduced locally.
 
 ## Remaining gates for T-06b
 

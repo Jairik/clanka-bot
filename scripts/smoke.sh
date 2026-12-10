@@ -35,12 +35,12 @@ ENV_FILE="${SMOKE_ENV_FILE:-$ROOT/.env}"
 . "$SCRIPT_DIR/lib/dotenv.sh"
 
 value() {
-	local key=$1 fallback=${2:-} current="${!1:-}"
-	if [[ -n "$current" ]]; then
-		printf '%s' "$current"
-		return 0
+	local key=$1 fallback=${2:-} current=""
+	if [[ -n "${!1+x}" ]]; then
+		current="${!1}"
+	else
+		current="$(dotenv_value "$ENV_FILE" "$key")"
 	fi
-	current="$(dotenv_value "$ENV_FILE" "$key")"
 	if [[ -n "$current" ]]; then
 		printf '%s' "$current"
 	else

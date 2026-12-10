@@ -206,13 +206,18 @@ ps)
 		exit 1
 	fi
 	vol=""
+	want_paused=0
 	for arg in "$@"; do
 		case "$arg" in
 		volume=*) vol="${arg#volume=}" ;;
+		status=paused) want_paused=1 ;;
 		esac
 	done
 	if [[ -n "$vol" && -f "$dir/mounts/$vol" ]]; then
 		cat "$dir/mounts/$vol"
+	fi
+	if [[ "$want_paused" -eq 1 && -n "$vol" && -f "$dir/paused-mounts/$vol" ]]; then
+		cat "$dir/paused-mounts/$vol"
 	fi
 	if [[ -n "$vol" && -f "$dir/foreign-writer-$vol" ]]; then
 		echo "foreign-container-$vol"
@@ -911,6 +916,39 @@ test_restore_refuses_restarting_core() {
 	assert_out_contains "running/restarting refusal is named" "core is running"
 }
 
+test_paused_writer_blocks_backup() {
+	local out
+	new_scenario
+	make_volume hermes-home
+	rm -f "$SCENARIO/core-running"
+	mkdir -p "$SCENARIO/paused-mounts" "$SCENARIO/mount-json"
+	printf 'cid-paused-writer\n' >>"$SCENARIO/paused-mounts/testproj_hermes-home"
+	printf '[{"Id":"cid-paused-writer","Mounts":[{"Type":"volume","Name":"testproj_hermes-home","RW":true}]}]\n' \
+		>"$SCENARIO/mount-json/cid-paused-writer"
+	out="$TMP/paused-writer.tar.gz"
+	run_backup --project testproj --out "$out"
+	assert_nonzero "backup refuses a paused read-write container"
+	assert_out_contains "paused writer refusal is named" "mounted read-write"
+	[[ ! -e "$out" ]] && pass || fail "no archive is written when a paused writer holds the volume"
+}
+
+test_paused_reader_blocks_restore() {
+	local out
+	new_scenario
+	make_volume hermes-home
+	out="$TMP/paused-reader.tar.gz"
+	run_backup --project testproj --out "$out"
+	rm -f "$SCENARIO/core-running"
+	mkdir -p "$SCENARIO/paused-mounts" "$SCENARIO/mount-json"
+	printf 'cid-paused-reader\n' >>"$SCENARIO/paused-mounts/testproj_hermes-home"
+	printf '[{"Id":"cid-paused-reader","Mounts":[{"Type":"volume","Name":"testproj_hermes-home","RW":false}]}]\n' \
+		>"$SCENARIO/mount-json/cid-paused-reader"
+	run_backup --project testproj --restore "$out" --volume hermes-home
+	assert_nonzero "restore refuses a paused read-only container"
+	assert_out_contains "paused reader refusal is named" "mounted by a running container"
+	[[ ! -e "$SCENARIO/restored" ]] && pass || fail "restore must not touch a volume mounted by a paused reader"
+}
+
 run_test() {
 	local name=$1
 	printf '== %s\n' "$name"
@@ -948,6 +986,8 @@ run_test test_uninspectable_writer_fails_closed
 run_test test_read_only_mount_blocks_restore
 run_test test_restore_refuses_a_parked_previous_tree
 run_test test_restore_refuses_restarting_core
+run_test test_paused_writer_blocks_backup
+run_test test_paused_reader_blocks_restore
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

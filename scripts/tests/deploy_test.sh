@@ -115,6 +115,12 @@ compose)
 		;;
 
 	up)
+		if [[ " $* " == *" --remove-orphans "* && -f "$dir/remove-orphans-deletes-staged" ]]; then
+			printf 'voice\nlights\n' >>"$dir/removed-containers"
+		fi
+		if [[ -f "$dir/up-starts-assistant" ]]; then
+			echo "assistant" >>"$dir/running"
+		fi
 		if [[ -f "$dir/up-fails" ]]; then
 			echo "stub compose up failed" >&2
 			exit 1
@@ -235,6 +241,10 @@ start)
 		case "$arg" in
 		cid-*)
 			svc="${arg#cid-}"
+			if [[ -f "$dir/removed-containers" ]] && grep -qxF "$svc" "$dir/removed-containers"; then
+				echo "Error response from daemon: No such container: $arg" >&2
+				exit 1
+			fi
 			echo "$svc" >>"$dir/running"
 			echo "started $svc" >>"$dir/calls"
 			;;
@@ -760,6 +770,68 @@ test_rollback_does_not_restart_audio_owners_beside_a_running_assistant() {
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "failed up must restore the original commit"; fi
 }
 
+test_rollback_preserves_staged_containers_and_stops_new_assistant_on_partial_up() {
+	local repo first before short
+	repo=$(new_repo)
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant
+	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\n' >"$SCENARIO/running"
+	# Model real Docker: --remove-orphans deletes stopped staged containers,
+	# and a partial `up` starts assistant before failing.
+	: >"$SCENARIO/remove-orphans-deletes-staged"
+	: >"$SCENARIO/up-starts-assistant"
+	: >"$SCENARIO/up-fails"
+	run_deploy "$repo" "$first"
+	assert_nonzero "a partially applied rollback exits non-zero"
+	assert_calls_not_contains "rollback does not prune orphans before health and smoke" "docker compose up -d --no-build --remove-orphans"
+	assert_calls_contains "the newly started assistant is stopped on abort" "stopped assistant"
+	assert_calls_contains "the preserved voice bridge restarts" "started voice"
+	assert_calls_contains "the preserved lights service restarts" "started lights"
+	assert_calls_order "newly started assistant stops before voice restarts" "stopped assistant" "started voice"
+	assert_out_not_contains "no restart failure warning" "could not restart"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "partial rollback failure must restore the original commit"; fi
+}
+
+test_rollback_recovers_staged_audio_when_smoke_fails() {
+	local repo first before short
+	repo=$(new_repo)
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant
+	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\n' >"$SCENARIO/running"
+	: >"$SCENARIO/remove-orphans-deletes-staged"
+	: >"$SCENARIO/up-starts-assistant"
+	run_deploy "$repo" "$first"
+	assert_nonzero "a rollback whose smoke fails exits non-zero"
+	assert_calls_not_contains "failed smoke does not prune orphans" "docker compose up -d --no-build --remove-orphans"
+	assert_calls_contains "the newly started assistant is stopped after smoke failure" "stopped assistant"
+	assert_calls_contains "the preserved voice bridge restarts after smoke failure" "started voice"
+	assert_calls_contains "the preserved lights service restarts after smoke failure" "started lights"
+	assert_calls_order "assistant stops before voice restarts" "stopped assistant" "started voice"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "failed smoke must restore the original commit"; fi
+}
+
 test_reports_timeout_with_diagnostics() {
 	local repo start
 	repo=$(new_repo)
@@ -1277,6 +1349,8 @@ run_test test_rollback_validates_the_spotify_image_before_stopping
 run_test test_rollback_receiver_setup_failure_stops_before_the_audio_handoff
 run_test test_rollback_restarts_stopped_audio_owners_when_up_fails
 run_test test_rollback_does_not_restart_audio_owners_beside_a_running_assistant
+run_test test_rollback_preserves_staged_containers_and_stops_new_assistant_on_partial_up
+run_test test_rollback_recovers_staged_audio_when_smoke_fails
 run_test test_reports_timeout_with_diagnostics
 run_test test_reports_unhealthy_service
 run_test test_cold_start_grace_then_healthy

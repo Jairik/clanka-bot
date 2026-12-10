@@ -54,10 +54,18 @@ BUSY_URL_EXPLICIT=0
 if [[ -n "${DEPLOY_WATCH_BUSY_URL+x}" ]]; then
 	BUSY_URL_EXPLICIT=1
 fi
-VOICE_BUSY_PORT="${CLANKA_VOICE_BUSY_PORT:-$(dotenv_value "$ROOT/.env" CLANKA_VOICE_BUSY_PORT)}"
-VOICE_BUSY_PORT="${VOICE_BUSY_PORT:-8789}"
-ASSISTANT_HTTP_PORT="${ASSISTANT_HTTP_PORT:-$(dotenv_value "$ROOT/.env" ASSISTANT_HTTP_PORT)}"
-ASSISTANT_HTTP_PORT="${ASSISTANT_HTTP_PORT:-8080}"
+if [[ -n "${CLANKA_VOICE_BUSY_PORT+x}" ]]; then
+	VOICE_BUSY_PORT="${CLANKA_VOICE_BUSY_PORT:-8789}"
+else
+	VOICE_BUSY_PORT="$(dotenv_value "$ROOT/.env" CLANKA_VOICE_BUSY_PORT)"
+	VOICE_BUSY_PORT="${VOICE_BUSY_PORT:-8789}"
+fi
+if [[ -n "${ASSISTANT_HTTP_PORT+x}" ]]; then
+	ASSISTANT_HTTP_PORT="${ASSISTANT_HTTP_PORT:-8080}"
+else
+	ASSISTANT_HTTP_PORT="$(dotenv_value "$ROOT/.env" ASSISTANT_HTTP_PORT)"
+	ASSISTANT_HTTP_PORT="${ASSISTANT_HTTP_PORT:-8080}"
+fi
 VOICE_BUSY_URL="http://127.0.0.1:${VOICE_BUSY_PORT}/busy"
 LEGACY_BUSY_URL="http://127.0.0.1:${ASSISTANT_HTTP_PORT}/busy"
 # Minutes past the settle window a busy Assistant may hold a deploy back, so
@@ -224,7 +232,20 @@ busy_state() {
 	if command -v docker >/dev/null 2>&1; then
 		voice_cid="$(docker compose ps --status running -q voice 2>/dev/null | head -n 1 || true)"
 		if [[ -n "$voice_cid" ]]; then
-			if body="$(docker exec "$voice_cid" wget -q -T 3 -O - "$VOICE_BUSY_URL" 2>/dev/null)"; then
+			local probe_url="$VOICE_BUSY_URL" container_env="" container_addr="" env_line=""
+			if container_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$voice_cid" 2>/dev/null)"; then
+				while IFS= read -r env_line; do
+					case "$env_line" in
+					VOICE_BUSY_ADDR=*)
+						container_addr="${env_line#VOICE_BUSY_ADDR=}"
+						;;
+					esac
+				done <<<"$container_env"
+			fi
+			if [[ -n "$container_addr" ]]; then
+				probe_url="http://${container_addr}/busy"
+			fi
+			if body="$(docker exec "$voice_cid" wget -q -T 3 -O - "$probe_url" 2>/dev/null)"; then
 				state="$(printf '%s' "$body" | python3 -c "$BUSY_PARSER" 2>/dev/null || true)"
 				case "$state" in
 				idle | busy\ *) printf '%s\n' "$state" ;;

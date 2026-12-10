@@ -113,7 +113,13 @@ exec)
 	fi
 	exit 1
 	;;
-inspect) echo healthy ;;
+inspect)
+	if [[ "$*" == *".Config.Env"* && -f "$dir/voice-env" ]]; then
+		cat "$dir/voice-env"
+		exit 0
+	fi
+	echo healthy
+	;;
 *) echo "stub docker $cmd $*" ;;
 esac
 STUB
@@ -165,7 +171,7 @@ new_scenario() {
 	# that cares sets WATCH_MIN_AGE before calling run_watch.
 	WATCH_MIN_AGE=""
 	WATCH_BUSY_URL="http://assistant.test/busy"
-	WATCH_VOICE_PORT=""
+	unset WATCH_VOICE_PORT
 	printf 'assistant\n' >"$SCENARIO/services"
 	printf 'assistant\n' >"$SCENARIO/containers"
 	printf 'clanka/assistant:test\n' >"$SCENARIO/images"
@@ -268,7 +274,11 @@ run_watch() {
 		export DEPLOY_WATCH_MIN_AGE="${WATCH_MIN_AGE-}"
 		export DEPLOY_HEALTH_TIMEOUT="${DEPLOY_HEALTH_TIMEOUT:-5}"
 		export DEPLOY_POLL_INTERVAL="0.1"
-		export CLANKA_VOICE_BUSY_PORT="${WATCH_VOICE_PORT-}"
+		if [[ -n "${WATCH_VOICE_PORT+x}" ]]; then
+			export CLANKA_VOICE_BUSY_PORT="$WATCH_VOICE_PORT"
+		else
+			unset CLANKA_VOICE_BUSY_PORT
+		fi
 		if [[ "$busy_url" == "__UNSET__" ]]; then
 			unset DEPLOY_WATCH_BUSY_URL
 		else
@@ -956,6 +966,48 @@ test_bad_settle_window_is_rejected() {
 	assert_calls_empty "non-numeric settle window never reaches docker"
 }
 
+test_explicit_empty_process_port_uses_compose_default() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	printf 'CLANKA_VOICE_BUSY_PORT=9876\n' >"$repo/.env"
+	WATCH_BUSY_URL="__UNSET__"
+	WATCH_VOICE_PORT=""
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["speaking"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "an explicitly empty process port uses Compose's default"
+	if grep -qF 'http://127.0.0.1:8789/busy' "$SCENARIO/exec-calls"; then
+		pass
+	else
+		fail "an explicitly empty CLANKA_VOICE_BUSY_PORT must fall back to 8789, not .env 9876"
+	fi
+	assert_out_contains "the deferral names the reason" "audio owner is busy (speaking); deferring $short"
+}
+
+test_running_voice_container_env_addr_wins() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	printf 'CLANKA_VOICE_BUSY_PORT=9876\n' >"$repo/.env"
+	WATCH_BUSY_URL="__UNSET__"
+	: >"$SCENARIO/voice-running"
+	printf 'VOICE_BUSY_ADDR=127.0.0.1:9444\n' >"$SCENARIO/voice-env"
+	printf '{"busy":true,"reasons":["listening"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "container VOICE_BUSY_ADDR is probed without error"
+	if grep -qF 'http://127.0.0.1:9444/busy' "$SCENARIO/exec-calls"; then
+		pass
+	else
+		fail "running container VOICE_BUSY_ADDR must be preferred over .env"
+	fi
+	assert_out_contains "the container-addr deferral names the reason" "audio owner is busy (listening); deferring $short"
+}
+
 run_test() {
 	local name=$1
 	printf '== %s\n' "$name"
@@ -997,6 +1049,8 @@ run_test test_both_busy_probes_unreachable_deploys
 run_test test_voice_busy_port_can_be_overridden
 run_test test_voice_busy_port_is_read_from_the_env_file
 run_test test_process_environment_port_wins_over_the_env_file
+run_test test_explicit_empty_process_port_uses_compose_default
+run_test test_running_voice_container_env_addr_wins
 run_test test_legacy_busy_port_is_read_from_the_env_file
 run_test test_explicit_empty_busy_url_disables_the_probe
 run_test test_busy_deferral_is_capped

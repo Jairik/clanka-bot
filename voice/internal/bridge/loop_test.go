@@ -949,3 +949,93 @@ func TestBargeInKeepsTheReplacementSpokenWhileServicesOpen(t *testing.T) {
 		t.Fatalf("responder calls = %v", calls)
 	}
 }
+
+type blockingVADService struct {
+	opened chan struct{}
+	once   sync.Once
+}
+
+func (s *blockingVADService) Open(ctx context.Context) (VADSession, error) {
+	s.once.Do(func() { close(s.opened) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestSlowVADSetupFallsBackToRMSAndPreservesShortRequest(t *testing.T) {
+	stt := &countingSTT{transcripts: []string{"turn on the lights"}}
+	vad := &blockingVADService{opened: make(chan struct{})}
+	responder := &fakeResponder{}
+	player := &fakePlayer{}
+	loop := newTestLoop(stt, responder, player, &fakeDucker{})
+	loop.cfg.Endpoint.VAD = true
+	loop.cfg.VADOpenTimeout = 80 * time.Millisecond
+	loop.deps.VAD = vad
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := loop.session(context.Background(), "clanker")
+		done <- err
+	}()
+
+	select {
+	case <-vad.opened:
+	case <-time.After(time.Second):
+		t.Fatal("VAD.Open was not called")
+	}
+
+	// Short speech right after the echo guard, followed by silence, all while
+	// VAD.Open is wedged. The bounded VAD setup timeout must fall back to RMS
+	// inside the capture window and preserve every opening speech frame.
+	postGuard := player.cueFinished().Add(echoGuard + 5*time.Millisecond)
+	for i := 0; i < 4; i++ {
+		loop.frames <- micFrame{pcm: speechFrames(1)[0], at: postGuard.Add(time.Duration(i*10) * time.Millisecond)}
+	}
+	for i := 0; i < 6; i++ {
+		loop.frames <- micFrame{pcm: make([]byte, 320), at: postGuard.Add(time.Duration((4+i)*10) * time.Millisecond)}
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("session: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("session wedged on slow VAD setup instead of falling back to RMS")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("slow VAD fallback took %v, want <500ms", elapsed)
+	}
+	if got := stt.stream(0).frameCount(); got != 9 {
+		t.Fatalf("STT saw %d frames, want 9 (all 4 opening speech frames + 5 silence frames)", got)
+	}
+	if calls := responder.transcripts(); len(calls) != 1 || calls[0] != "turn on the lights:9" {
+		t.Fatalf("responder calls = %v, want [turn on the lights:9]", calls)
+	}
+}
+
+func TestCaptureWindowPreservesOldestPostGuardFrames(t *testing.T) {
+	ch := make(chan micFrame, 16)
+	after := time.Now()
+	w := openCaptureWindow(ch, after, 3)
+
+	// Send 1 pre-guard frame, then 3 opening speech frames, then 3 trailing
+	// silence frames. The window must keep the 3 oldest post-guard frames.
+	ch <- micFrame{pcm: []byte{0}, at: after.Add(-10 * time.Millisecond)}
+	for i := byte(1); i <= 6; i++ {
+		ch <- micFrame{pcm: []byte{i}, at: after.Add(time.Duration(i) * time.Millisecond)}
+	}
+	deadline := time.Now().Add(time.Second)
+	for len(ch) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	got := w.Close()
+	if len(got) != 3 {
+		t.Fatalf("len(got) = %d, want 3", len(got))
+	}
+	for i, want := range []byte{1, 2, 3} {
+		if len(got[i].pcm) != 1 || got[i].pcm[0] != want {
+			t.Fatalf("got[%d] = %v, want [%d] (oldest post-guard frames must not be evicted)", i, got[i].pcm, want)
+		}
+	}
+}

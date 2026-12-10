@@ -228,18 +228,19 @@ print(image)
 service_active() {
 	local svc=$1 out
 	# Fail closed: a failed `compose ps` is an error, never an empty result.
-	out="$(compose ps --status running --status restarting -q "$svc" 2>/dev/null)" ||
+	out="$(compose ps --status running --status restarting --status paused -q "$svc" 2>/dev/null)" ||
 		die "cannot inspect $svc containers (is the Docker daemon running?)"
 	[[ -n "$out" ]]
 }
 
 # Every container on the host, regardless of which Compose project owns it,
-# with this exact Docker volume mounted and running (or restarting). Read-only
-# mounts are included: a restore swaps files underneath the mount, which is
-# unsafe even for a reader.
+# with this exact Docker volume mounted and active (running, restarting, or
+# paused). Read-only mounts are included: a restore swaps files underneath the
+# mount, which is unsafe even for a reader, and a paused container retains its
+# mount and can resume mid-operation.
 volume_mounters() {
 	local volume=$1
-	docker ps --filter "volume=$volume" --filter status=running --filter status=restarting -q
+	docker ps --filter "volume=$volume" --filter status=running --filter status=restarting --filter status=paused -q
 }
 
 # Print whether a container mounts $volume read-write, from `docker inspect`

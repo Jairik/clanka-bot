@@ -92,7 +92,12 @@ type LoopConfig struct {
 	Chime       []byte
 	ChimeFormat audio.Format
 	WakeWord    string
+	// VADOpenTimeout bounds the Silero VAD handshake so a slow or wedged VAD
+	// peer falls back to RMS well inside the capture window. Defaults to 500ms.
+	VADOpenTimeout time.Duration
 }
+
+const defaultVADOpenTimeout = 500 * time.Millisecond
 
 // LoopDeps are the loop's collaborators, separated so tests fake the services
 // without touching the mic.
@@ -338,7 +343,13 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 
 	var detector FrameDetector
 	if l.cfg.Endpoint.VAD && l.deps.VAD != nil {
-		vadSess, vadErr := l.deps.VAD.Open(sessCtx)
+		vadTimeout := l.cfg.VADOpenTimeout
+		if vadTimeout <= 0 {
+			vadTimeout = defaultVADOpenTimeout
+		}
+		vadCtx, vadCancel := context.WithTimeout(sessCtx, vadTimeout)
+		vadSess, vadErr := l.deps.VAD.Open(vadCtx)
+		vadCancel()
 		if vadErr != nil {
 			l.deps.Logger.Warn("voice: vad unavailable, falling back to rms", "error", vadErr.Error())
 		} else {
@@ -624,14 +635,14 @@ func PrerollFrameCount(frameBytes, rate int) int {
 	return n
 }
 
-// captureBufferFrameCount bounds a capture window to one second of audio. That
-// covers a slow STT refusal probe and a VAD handshake without letting a wedged
-// service grow the buffer past a useful utterance start.
+// captureBufferFrameCount bounds a capture window to two seconds of audio. That
+// covers the STT refusal probe (300 ms) plus the bounded VAD setup timeout
+// (500 ms) with ample headroom without letting a wedged service grow unbounded.
 func captureBufferFrameCount(frameBytes, rate int) int {
 	if rate <= 0 || frameBytes < 2 {
 		return 1
 	}
-	n := int(math.Ceil(float64(rate) / float64(frameBytes/2)))
+	n := int(math.Ceil(float64(2*rate) / float64(frameBytes/2)))
 	if n < 1 {
 		n = 1
 	}
@@ -683,9 +694,11 @@ func (w *captureWindow) run() {
 				continue
 			}
 			w.mu.Lock()
-			w.items = append(w.items, fr)
-			if len(w.items) > w.max {
-				w.items = w.items[1:]
+			// Preserve the oldest post-guard frames (the start of the user's
+			// request) rather than evicting them with later silence if setup
+			// ever outlasts the buffer.
+			if len(w.items) < w.max {
+				w.items = append(w.items, fr)
 			}
 			w.mu.Unlock()
 		}

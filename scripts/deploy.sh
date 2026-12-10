@@ -86,14 +86,15 @@ EOF
 }
 
 # A rollback checks out a detached commit before it can read that commit's
-# Compose file. When it aborts (missing image, receiver setup failure,
-# audio-owner conflict, a failed `docker compose up`) put the original branch
-# or commit back and, only when the legacy assistant did not start, restart the
-# staged audio owners that stop_staged_audio_owners stopped. ROLLBACK_PENDING is
-# cleared only after `up` succeeds, so a failed transition rolls the whole
-# handoff back instead of leaving the working audio stack stopped.
+# Compose file. While ROLLBACK_PENDING is 1 (through `up`, health and smoke),
+# the stopped staged audio containers stay preserved (no `--remove-orphans`
+# yet). On abort, any newly started legacy assistant is stopped first so two
+# owners never fight over Pulse/BlueZ, the original Git ref is restored, and
+# the preserved audio owners are started again. Only after health and smoke
+# pass are orphans pruned and ROLLBACK_PENDING cleared.
 ROLLBACK_ORIGINAL_REF=""
 ROLLBACK_PENDING=0
+ROLLBACK_ASSISTANT_PREEXISTING=0
 ROLLBACK_STOPPED_CONTAINERS=()
 
 # Fail closed when the probe fails: assume the assistant is (or may be) running
@@ -108,11 +109,29 @@ assistant_container_present() {
 }
 
 restart_rollback_stopped_containers() {
-	local id
+	local id assistant_ids
 	((${#ROLLBACK_STOPPED_CONTAINERS[@]} > 0)) || return 0
-	if assistant_container_present; then
-		warn "the legacy assistant is running; not restarting the audio owners the aborted rollback stopped (two owners must not fight for Pulse/BlueZ)"
-		return 0
+	if ((ROLLBACK_ASSISTANT_PREEXISTING == 1)); then
+		if assistant_container_present; then
+			warn "the legacy assistant is running; not restarting the audio owners the aborted rollback stopped (two owners must not fight for Pulse/BlueZ)"
+			return 0
+		fi
+	else
+		# Any assistant container running now was started by this aborted
+		# rollback. Stop it before restarting the original staged owners, and
+		# fail closed if it cannot be inspected or stopped.
+		if ! assistant_ids="$(docker ps -q --filter label=com.docker.compose.service=assistant 2>/dev/null)"; then
+			warn "cannot inspect the legacy assistant; not restarting the audio owners the aborted rollback stopped"
+			return 0
+		fi
+		if [[ -n "$assistant_ids" ]]; then
+			# shellcheck disable=SC2086  # one container id per line
+			if ! docker stop $assistant_ids >/dev/null 2>&1; then
+				warn "could not stop the newly started legacy assistant; not restarting the audio owners the aborted rollback stopped (two owners must not fight for Pulse/BlueZ)"
+				return 0
+			fi
+			warn "stopped the newly started legacy assistant after the aborted rollback"
+		fi
 	fi
 	for id in "${ROLLBACK_STOPPED_CONTAINERS[@]}"; do
 		if docker start "$id" >/dev/null 2>&1; then
@@ -621,18 +640,24 @@ main() {
 		((missing == 0)) || die "rollback images are missing for $sha"
 
 		# The newer generation's staged audio owners must release Pulse/BlueZ
-		# before the legacy assistant starts.
+		# before the legacy assistant starts. Record whether assistant was
+		# already running beforehand so recovery knows whether an active
+		# assistant on abort was started by this rollback.
+		if assistant_container_present; then
+			ROLLBACK_ASSISTANT_PREEXISTING=1
+		else
+			ROLLBACK_ASSISTANT_PREEXISTING=0
+		fi
 		stop_staged_audio_owners
 		ensure_one_audio_owner
-		# ROLLBACK_PENDING stays set through `up`: an aborted transition that
-		# did not start the legacy assistant restores the checkout and starts
-		# the audio owners it stopped.
-		if ! docker compose up -d --no-build --remove-orphans; then
+		# Omit --remove-orphans until health and smoke both pass so the
+		# stopped staged containers stay intact and restartable if the
+		# rollback aborts.
+		if ! docker compose up -d --no-build; then
 			printf -- '--- docker compose ps ---\n' >&2
 			docker compose ps >&2 || true
 			die "docker compose up failed"
 		fi
-		ROLLBACK_PENDING=0
 	else
 		ensure_on_branch
 		if [[ -n "${DEPLOY_EXPECTED_SHA:-}" ]]; then
@@ -675,6 +700,15 @@ main() {
 
 	wait_for_health
 	run_smoke
+	if ((ROLLBACK_PENDING == 1)); then
+		# The rolled-back generation is healthy and passed smoke; commit to
+		# it and prune obsolete orphan containers from the newer generation.
+		ROLLBACK_PENDING=0
+		ROLLBACK_STOPPED_CONTAINERS=()
+		if ! docker compose up -d --no-build --remove-orphans; then
+			warn "rollback is healthy, but removing obsolete orphan containers failed"
+		fi
+	fi
 	# Publish the selected commit only after both post-start checks succeed.
 	tmp="$(mktemp "$state_file.XXXXXX")"
 	printf '%s\n' "$full_sha" >"$tmp"

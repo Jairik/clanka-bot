@@ -21,7 +21,7 @@ volume definitions remain in place.
 | `shellcheck -S warning` on 8 scripts incl. `scripts/lib/dotenv.sh` & `t06_rehearsal_test.sh` | Passed (exit 0; pre-existing `SC2337` warnings resolved). |
 | `bash scripts/tests/check_compose_test.sh` | 167 passed, 0 failed (enforces zero host ports on `voice` and explicit container-loopback `VOICE_BUSY_ADDR`). |
 | `bash scripts/tests/smoke_test.sh` | 66 passed, 0 failed (shared Compose-compatible `scripts/lib/dotenv.sh` parser with `$$` escaping and process-env precedence). |
-| `bash scripts/tests/deploy_test.sh` | 279 passed, 0 failed (project-scoped inventory/stops/abort cleanup refusing before stopping on foreign audio owners, source vs target `docker-compose.voice.yml` overlay preservation/drop, immutable `.Image` ID override pinning with `--pull never`, same-generation `voice`+`lights`+`COMPOSE_PROFILES` reconciliation, silent legacy smoke skip refusal, `--remove-orphans=false` through health and smoke even under `COMPOSE_REMOVE_ORPHANS=1`, exited-service health failure, SHA-only rollback). |
+| `bash scripts/tests/deploy_test.sh` | 303 passed, 0 failed (same-service and cross-service foreign audio-owner refusal before any stop or `up`, strict `sha256:` `.Image` validation and fail-closed recovery-override propagation, legacy-to-legacy preexisting `assistant` reconciliation by immutable `.Image` ID, auto-carried `lights` profile for compatible targets and abort recovery, `docker-compose.voice.yml` overlay preservation/drop, silent legacy smoke skip refusal, `--remove-orphans=false` under `COMPOSE_REMOVE_ORPHANS=1`, exited-service health failure, SHA-only rollback). |
 | `bash scripts/tests/deploy_watch_test.sh` | 175 passed, 0 failed (probes running `voice` container's effective `VOICE_BUSY_ADDR` via `docker inspect` + `docker exec`, matches Compose unset-vs-empty port semantics, falls back to legacy `:8080/busy`, shared `.env` parser). |
 | `bash scripts/tests/doctor_test.sh` | All 115 tests passed (shared `.env` parser, unreadable Funnel warning, per-stanza `8443 -> 9120` Serve matching). |
 | `bash scripts/tests/backup_test.sh` | 147 passed, 0 failed (unique `mktemp` staging, refusal on leftover `.clanka-prev.*`, RW-only backup writer inspection allowing `:ro` readers even without `--no-stop`, paused-container guard on both backup and restore, restore refusing all mounts, deploy flock, generation-aware ownership). |
@@ -174,20 +174,19 @@ touched.
   reproduced locally (plus fixing the `t06_rehearsal_test.sh` `SC2337` pipe
   race and `docker rm -fv` anonymous-volume cleanup), independently verified
   `PASS+NOTES` (`final-review-fixes-verifier-1`), and committed at `7b391d6`.
-- **Final independent review round 5 (`codex/gpt-6.2-sol@high`)** at `8a20832`
-  confirmed inventory fail-closed and silent-skip smoke rejection fixed, and
-  raised 3 remaining rollback items in `scripts/deploy.sh` plus upgrading the
-  live cross-generation rehearsal: scoping inventory, stops, and abort cleanup
-  strictly to the active Compose project (refusing before stopping when another
-  project owns `voice`/`lights`), auto-detecting and resolving
-  `docker-compose.voice.yml` independently for source vs target, and pinning
-  each running container's immutable `.Image` ID in an ephemeral Compose
-  override so a rebuilt/moved mutable tag cannot change restored image
-  contents. All 3 fixes, expanded `deploy_test.sh` (279/279, incl. `lights` +
-  `COMPOSE_PROFILES` reconciliation), and upgraded live Step 7 rehearsal
-  (two-file voice overlay, neighboring foreign project untouched, moved mutable
-  tag pinned by immutable `.Image` ID, strictly zero Docker diff) were
-  implemented and verified.
+- **Final independent review round 6 (`codex/gpt-6.2-sol@high`)** at `de5b7b5`
+  confirmed `lights`/profile unit coverage and the live rehearsal fixed, and
+  raised 4 final rollback items in `scripts/deploy.sh` plus a `StartedAt`
+  immutability check in `t06_rehearsal_test.sh`: refusing foreign same-service
+  audio owners (e.g. foreign `voice` during voice rollback) in
+  `refuse_foreign_audio_owners`/`ensure_one_audio_owner`, strict `sha256:`
+  `.Image` validation plus fail-closed propagation when recovery-override
+  creation/write fails (never launching unpinned mutable tags), capturing and
+  reconciling a preexisting `assistant` by immutable `.Image` ID on
+  legacy-to-legacy rollback abort, and auto-carrying a running `lights` profile
+  into compatible targets and abort recovery. All 4 fixes, `deploy_test.sh`
+  (303/303), and live `make t06-rehearsal` (with `StartedAt` immutability and
+  strictly zero Docker diff) were implemented and verified.
 
 ## Remaining gates for T-06b
 

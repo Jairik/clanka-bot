@@ -581,7 +581,10 @@ XGEN_VOICE_BEFORE="$(COMPOSE_PROJECT_NAME="$XGEN_PROJECT" docker compose -f "$XG
 [[ -n "$XGEN_VOICE_BEFORE" ]] || fail "cross-generation staged voice container missing"
 
 # 7a. Default host-wide rollback must refuse when a foreign project owns voice,
-# leaving both the foreign voice container and our own voice container running.
+# leaving both the foreign voice container and our own voice container running
+# with unchanged StartedAt timestamps (no transient stop/restart).
+XGEN_FOREIGN_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$XGEN_FOREIGN_VOICE_CID")"
+XGEN_LOCAL_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$XGEN_VOICE_BEFORE")"
 if (
 	cd "$XGEN_REPO"
 	unset COMPOSE_FILE COMPOSE_PROFILES DEPLOY_AUDIO_OWNER_SCOPE
@@ -599,8 +602,12 @@ grep -qF "another Compose project" "$WORK/xgen-foreign-refuse.log" || {
 }
 [[ "$(docker inspect -f '{{.State.Running}}' "$XGEN_FOREIGN_VOICE_CID")" == "true" ]] ||
 	fail "rollback stopped a foreign project's voice container"
+[[ "$(docker inspect -f '{{.State.StartedAt}}' "$XGEN_FOREIGN_VOICE_CID")" == "$XGEN_FOREIGN_STARTED" ]] ||
+	fail "foreign voice container restarted transiently during refusal"
 [[ "$(docker inspect -f '{{.State.Running}}' "$XGEN_VOICE_BEFORE")" == "true" ]] ||
 	fail "rollback stopped local voice before refusing on foreign audio owner"
+[[ "$(docker inspect -f '{{.State.StartedAt}}' "$XGEN_VOICE_BEFORE")" == "$XGEN_LOCAL_STARTED" ]] ||
+	fail "local voice container restarted transiently during refusal"
 [[ "$(git -C "$XGEN_REPO" rev-parse HEAD)" == "$XGEN_STAGED_SHA" ]] ||
 	fail "foreign-owner refusal did not restore Git HEAD"
 docker rm -fv "$XGEN_FOREIGN_VOICE_CID" >/dev/null 2>&1 || true

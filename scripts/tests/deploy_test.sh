@@ -52,7 +52,13 @@ shift || true
 case "$cmd" in
 compose)
 	# Global flags before the subcommand (image-keys.py passes --profile).
-	while [[ "${1:-}" == --profile || "${1:-}" == --env-file ]]; do shift 2; done
+	profile_all=0
+	while [[ "${1:-}" == --profile || "${1:-}" == --env-file ]]; do
+		if [[ "${1:-}" == --profile && "${2:-}" == "*" ]]; then
+			profile_all=1
+		fi
+		shift 2
+	done
 	sub="${1:-}"
 	shift || true
 	case "$sub" in
@@ -65,9 +71,13 @@ compose)
 				exit 1
 			fi
 			# config --services honours active COMPOSE_PROFILES: a service
-			# listed in inactive-services is defined but not active.
+			# listed in inactive-services is defined but not active, and a
+			# lights-profile service is active only with --profile '*' or
+			# COMPOSE_PROFILES containing lights.
 			if [[ -f "$dir/inactive-services" ]]; then
 				grep -vxF -f "$dir/inactive-services" "$dir/services"
+			elif [[ -f "$dir/lights-profile-service" && "$profile_all" -eq 0 ]] && [[ ",${COMPOSE_PROFILES-}," != *,lights,* ]]; then
+				grep -vxF "lights" "$dir/services"
 			else
 				cat "$dir/services"
 			fi
@@ -167,7 +177,7 @@ inspect)
 			cat "$dir/container-image-ids/$last"
 			exit 0
 		fi
-		echo "healthy"
+		echo "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 		exit 0
 	fi
 	if [[ " $* " == *"{{.Config.Image}}"* ]]; then
@@ -1217,6 +1227,150 @@ test_rollback_fails_before_checkout_when_running_image_id_cannot_be_captured() {
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "image ID capture failure must leave HEAD untouched"; fi
 }
 
+test_voice_rollback_refuses_foreign_voice_owner() {
+	local repo first before short
+	repo=$(new_repo)
+	touch "$repo/docker-compose.voice.yml"
+	git -C "$repo" add docker-compose.voice.yml
+	git -C "$repo" commit -qm "voice commit 1"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add second.txt
+	git -C "$repo" commit -qm "voice commit 2"
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services voice wakeword stt tts core web-search
+	printf 'clanka/voice:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\nclanka/web-search:%s\n' \
+		"$short" "$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\n' >"$SCENARIO/running"
+	printf 'otherproj:voice\n' >"$SCENARIO/foreign-running"
+	run_deploy "$repo" "$first"
+	assert_nonzero "voice-to-voice rollback refuses a foreign voice owner"
+	assert_out_contains "foreign voice refusal names the other project" "another Compose project (otherproj) owns voice"
+	assert_calls_not_contains "voice rollback never reaches compose up beside a foreign voice owner" "docker compose up"
+	assert_calls_not_contains "voice rollback never stops foreign voice" "cid-foreign-otherproj-voice"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "foreign voice refusal must restore HEAD"; fi
+}
+
+test_rollback_abort_fails_closed_when_recovery_override_cannot_be_created() {
+	local repo first before short
+	repo=$(new_repo)
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant wakeword
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+	printf 'wakeword\nvoice\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-images" "$SCENARIO/container-image-ids"
+	printf 'clanka/wakeword:dev\n' >"$SCENARIO/container-images/cid-wakeword"
+	printf 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' >"$SCENARIO/container-image-ids/cid-wakeword"
+	: >"$SCENARIO/up-starts-assistant"
+	# Point TMPDIR at a nonexistent path so mktemp fails during override creation.
+	TMPDIR="$SCENARIO/no-such-tmpdir" run_deploy "$repo" "$first"
+	assert_nonzero "failed smoke aborts rollback"
+	assert_out_contains "override creation failure is reported" "could not create rollback recovery override file"
+	assert_out_contains "unpinned fallback is refused" "refusing to restore dependency services"
+	assert_calls_not_contains "recovery must NOT invoke compose up with unpinned tags when override fails" "--no-deps wakeword"
+	assert_calls_not_contains "voice is not restarted when pinned dependency recovery failed" "started voice"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted rollback must still restore HEAD"; fi
+
+	# Also verify a non-sha256 unusable running image ID fails closed before checkout.
+	new_scenario
+	set_services assistant wakeword
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+	printf 'wakeword\nvoice\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-image-ids"
+	printf 'not-a-sha256\n' >"$SCENARIO/container-image-ids/cid-wakeword"
+	run_deploy "$repo" "$first"
+	assert_nonzero "unusable non-sha256 image ID fails closed before checkout"
+	assert_out_contains "unusable image ID error is explained" "unusable running image ID"
+	assert_calls_not_contains "unusable image ID aborts before stopping voice" "stopped voice"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "unusable image ID must leave HEAD unchanged"; fi
+}
+
+test_legacy_to_legacy_rollback_abort_reconciles_original_assistant() {
+	local repo first before short
+	repo=$(new_repo)
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant wakeword
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+	# Preexisting legacy assistant is running before rollback starts.
+	printf 'assistant\nwakeword\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-image-ids"
+	printf 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' >"$SCENARIO/container-image-ids/cid-assistant"
+	printf 'sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\n' >"$SCENARIO/container-image-ids/cid-wakeword"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed legacy-to-legacy rollback smoke aborts"
+	assert_calls_contains "aborted legacy-to-legacy rollback reconciles original assistant" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps assistant"
+	assert_calls_order "dependencies restore before original assistant reconciles" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps assistant"
+	grep -qF 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' "$SCENARIO/recovery-override-snapshot" &&
+		pass || fail "assistant reconciliation must pin its original immutable .Image ID"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted legacy-to-legacy rollback must restore HEAD"; fi
+}
+
+test_rollback_auto_carries_running_lights_profile_into_compatible_target() {
+	local repo first before short
+	repo=$(new_repo)
+	touch "$repo/docker-compose.voice.yml"
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "smoke: ok"
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "voice+lights commit 1"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add second.txt
+	git -C "$repo" commit -qm "voice+lights commit 2"
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services voice lights wakeword core
+	: >"$SCENARIO/lights-profile-service"
+	printf 'clanka/voice:%s\nclanka/lights:%s\nclanka/wakeword:%s\nclanka/core:%s\n' \
+		"$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\nwakeword\ncore\n' >"$SCENARIO/running"
+	# Bare rollback without COMPOSE_PROFILES set: lights is running, so deploy.sh
+	# must auto-carry COMPOSE_PROFILES=lights into the compatible target!
+	run_deploy "$repo" "$first"
+	assert_status 0 "bare rollback with running lights succeeds on compatible target"
+	assert_calls_contains "health check includes auto-carried lights service" "docker compose ps -a -q lights"
+	grep -qF 'COMPOSE_PROFILES=lights' "$SCENARIO/env" &&
+		pass || fail "bare rollback must carry lights profile into compatible target"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$first" ]]; then pass; else fail "successful rollback stays on target commit"; fi
+}
+
 test_rollback_refuses_silent_smoke_skip_without_explicit_opt_out() {
 	local repo first before short
 	repo=$(new_repo)
@@ -1811,6 +1965,10 @@ run_test test_rollback_fails_closed_when_original_service_inventory_fails
 run_test test_rollback_between_two_voice_revisions_reconciles_voice_image_on_abort
 run_test test_rollback_refuses_foreign_project_audio_owner_without_stopping_it
 run_test test_rollback_fails_before_checkout_when_running_image_id_cannot_be_captured
+run_test test_voice_rollback_refuses_foreign_voice_owner
+run_test test_rollback_abort_fails_closed_when_recovery_override_cannot_be_created
+run_test test_legacy_to_legacy_rollback_abort_reconciles_original_assistant
+run_test test_rollback_auto_carries_running_lights_profile_into_compatible_target
 run_test test_rollback_refuses_silent_smoke_skip_without_explicit_opt_out
 run_test test_rollback_dependency_list_matches_real_voice_compose_services
 run_test test_reports_timeout_with_diagnostics

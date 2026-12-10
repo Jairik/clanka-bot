@@ -866,9 +866,9 @@ EOF
 	before=$(git -C "$repo" rev-parse HEAD)
 	short=$(git -C "$repo" rev-parse --short "$first")
 	new_scenario
-	set_services assistant openwakeword stt tts core
-	printf 'clanka/assistant:%s\nclanka/openwakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\n' \
-		"$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	set_services assistant wakeword stt tts core web-search
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\nclanka/web-search:%s\n' \
+		"$short" "$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
 	printf 'voice\nlights\n' >"$SCENARIO/running"
 	: >"$SCENARIO/remove-orphans-deletes-staged"
 	: >"$SCENARIO/up-starts-assistant"
@@ -879,12 +879,12 @@ EOF
 	assert_calls_contains "provisional rollback up explicitly disables orphan removal" \
 		"docker compose up -d --no-build --remove-orphans=false"
 	assert_calls_contains "abort restores original dependency services with --no-deps" \
-		"docker compose up -d --no-build --remove-orphans=false --no-deps openwakeword stt tts core"
+		"docker compose up -d --no-build --remove-orphans=false --no-deps wakeword stt tts core web-search"
 	assert_calls_order "newly started assistant stops before dependency restore" \
 		"stopped assistant" \
-		"docker compose up -d --no-build --remove-orphans=false --no-deps openwakeword stt tts core"
+		"docker compose up -d --no-build --remove-orphans=false --no-deps wakeword stt tts core web-search"
 	assert_calls_order "dependency services restore before voice restarts" \
-		"docker compose up -d --no-build --remove-orphans=false --no-deps openwakeword stt tts core" \
+		"docker compose up -d --no-build --remove-orphans=false --no-deps wakeword stt tts core web-search" \
 		"started voice"
 	assert_calls_contains "voice restarts after dependencies recover" "started voice"
 	assert_calls_contains "lights restarts after dependencies recover" "started lights"
@@ -910,9 +910,9 @@ EOF
 	before=$(git -C "$repo" rev-parse HEAD)
 	short=$(git -C "$repo" rev-parse --short "$first")
 	new_scenario
-	set_services assistant openwakeword stt tts
-	printf 'clanka/assistant:%s\nclanka/openwakeword:%s\nclanka/stt:%s\nclanka/tts:%s\n' \
-		"$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	set_services assistant wakeword stt tts web-search
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/web-search:%s\n' \
+		"$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
 	printf 'voice\nlights\n' >"$SCENARIO/running"
 	: >"$SCENARIO/up-starts-assistant"
 	: >"$SCENARIO/recovery-up-fails"
@@ -944,6 +944,59 @@ test_rollback_fails_closed_before_stopping_when_assistant_preflight_fails() {
 	assert_calls_not_contains "no staged owner is stopped when preflight fails" "stopped voice"
 	assert_calls_not_contains "rollback never reaches compose up when preflight fails" "docker compose up"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "preflight failure must restore the original commit"; fi
+}
+
+test_rollback_restores_dependencies_even_when_no_staged_owner_was_stopped() {
+	local repo first before short
+	repo=$(new_repo)
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant wakeword stt tts core web-search
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\nclanka/web-search:%s\n' \
+		"$short" "$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	# No staged voice/lights running beforehand, but rollback `up` starts
+	# assistant and recreates dependencies before smoke fails.
+	: >"$SCENARIO/up-starts-assistant"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed rollback smoke exits non-zero"
+	assert_calls_contains "newly started assistant stops even when no staged owner was stopped" "stopped assistant"
+	assert_calls_contains "recreated dependencies restore even when no staged owner was stopped" \
+		"docker compose up -d --no-build --remove-orphans=false --no-deps wakeword stt tts core web-search"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted rollback must restore the original commit"; fi
+}
+
+test_rollback_dependency_list_matches_real_voice_compose_services() {
+	local svc
+	if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+		pass
+		return
+	fi
+	local real_voice_services
+	real_voice_services="$(cd "$REPO_ROOT" && docker compose -f docker-compose.yml -f docker-compose.voice.yml config --services 2>/dev/null)" || {
+		fail "could not resolve real voice Compose services"
+		return
+	}
+	while IFS= read -r svc; do
+		[[ -n "$svc" && "$svc" != "voice" ]] || continue
+		if grep -qE "for dep_svc in .*\\b${svc}\\b" "$REPO_ROOT/scripts/deploy.sh"; then
+			pass
+		else
+			fail "deploy.sh rollback dependency list is missing real voice-stack service '$svc'"
+		fi
+	done <<<"$real_voice_services"
 }
 
 test_reports_timeout_with_diagnostics() {
@@ -1468,6 +1521,8 @@ run_test test_rollback_recovers_staged_audio_when_smoke_fails
 run_test test_rollback_restores_staged_dependencies_before_restarting_voice
 run_test test_rollback_does_not_restart_voice_if_dependency_recovery_fails
 run_test test_rollback_fails_closed_before_stopping_when_assistant_preflight_fails
+run_test test_rollback_restores_dependencies_even_when_no_staged_owner_was_stopped
+run_test test_rollback_dependency_list_matches_real_voice_compose_services
 run_test test_reports_timeout_with_diagnostics
 run_test test_reports_unhealthy_service
 run_test test_cold_start_grace_then_healthy

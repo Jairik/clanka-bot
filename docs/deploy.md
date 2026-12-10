@@ -154,7 +154,7 @@ scripts/deploy.sh <sha>      # or: make rollback SHA=<sha>
    run best-effort image pruning. If the provisional `up`, health wait, or smoke
    fails, the exit handler restores the original Git ref, stops any newly
    started competing `assistant`, reapplies the original generation's shared
-   dependency services (`openwakeword`, `stt`, `tts`, `core`, `searxng`) and
+   dependency services (`wakeword`, `stt`, `tts`, `core`, `web-search`) and
    verifies them ready, and then restarts the preserved staged audio owners.
 
 The next plain `make deploy` switches back to the tracked branch and pulls;

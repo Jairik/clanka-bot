@@ -21,7 +21,7 @@ volume definitions remain in place.
 | `shellcheck -S warning` on 8 scripts incl. `scripts/lib/dotenv.sh` & `t06_rehearsal_test.sh` | Passed (exit 0; pre-existing `SC2337` warnings resolved). |
 | `bash scripts/tests/check_compose_test.sh` | 167 passed, 0 failed (enforces zero host ports on `voice` and explicit container-loopback `VOICE_BUSY_ADDR`). |
 | `bash scripts/tests/smoke_test.sh` | 66 passed, 0 failed (shared Compose-compatible `scripts/lib/dotenv.sh` parser with `$$` escaping and process-env precedence). |
-| `bash scripts/tests/deploy_test.sh` | 232 passed, 0 failed (profile/receiver resolution and image validation before stopping staged audio owners, fail-closed assistant preflight before stopping, `--remove-orphans=false` through health and smoke even under `COMPOSE_REMOVE_ORPHANS=1`, stopping newly started assistant, restoring original dependency services and verifying readiness before restarting preserved audio owners, exited-service health failure, SHA-only rollback). |
+| `bash scripts/tests/deploy_test.sh` | 241 passed, 0 failed (profile/receiver resolution and image validation before stopping staged audio owners, fail-closed assistant preflight before stopping, `--remove-orphans=false` through health and smoke even under `COMPOSE_REMOVE_ORPHANS=1`, stopping newly started assistant, restoring real original dependency services `wakeword`/`stt`/`tts`/`core`/`web-search` and verifying readiness before restarting preserved audio owners, exited-service health failure, SHA-only rollback). |
 | `bash scripts/tests/deploy_watch_test.sh` | 175 passed, 0 failed (probes running `voice` container's effective `VOICE_BUSY_ADDR` via `docker inspect` + `docker exec`, matches Compose unset-vs-empty port semantics, falls back to legacy `:8080/busy`, shared `.env` parser). |
 | `bash scripts/tests/doctor_test.sh` | All 115 tests passed (shared `.env` parser, unreadable Funnel warning, per-stanza `8443 -> 9120` Serve matching). |
 | `bash scripts/tests/backup_test.sh` | 147 passed, 0 failed (unique `mktemp` staging, refusal on leftover `.clanka-prev.*`, RW-only backup writer inspection allowing `:ro` readers even without `--no-stop`, paused-container guard on both backup and restore, restore refusing all mounts, deploy flock, generation-aware ownership). |
@@ -177,12 +177,13 @@ touched.
   confirmed 3 of 4 round-2 blockers fixed (VAD setup/lifetime, paused mounts,
   busy port) and raised 3 remaining rollback items in `scripts/deploy.sh` (plus
   `docs/deploy.md:149`): restoring shared dependency services
-  (`openwakeword`, `stt`, `tts`, `core`, `searxng`) and verifying readiness
-  before restarting preserved staged audio owners, passing
-  `--remove-orphans=false` explicitly on provisional rollback `up` (overriding
-  `COMPOSE_REMOVE_ORPHANS=1`), and failing closed on an indeterminate assistant
-  preflight before stopping any staged owner. All 3 fixes, the doc update, and
-  regression tests (232/232 in `deploy_test.sh`) were implemented and verified.
+  (`wakeword`, `stt`, `tts`, `core`, `web-search`) and verifying readiness
+  before restarting preserved staged audio owners (and restoring them even when
+  no staged audio owner was stopped), passing `--remove-orphans=false`
+  explicitly on provisional rollback `up` (overriding `COMPOSE_REMOVE_ORPHANS=1`),
+  and failing closed on an indeterminate assistant preflight before stopping
+  any staged owner. All 3 fixes, the doc update, and regression tests were
+  implemented and verified.
 
 ## Remaining gates for T-06b
 

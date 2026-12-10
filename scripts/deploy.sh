@@ -200,31 +200,39 @@ restore_staged_dependencies() {
 }
 
 restart_rollback_stopped_containers() {
-	local id assistant_ids
+	local id assistant_ids assistant_clear=1 deps_ok=1
+	if ((ROLLBACK_UP_ATTEMPTED == 1 && ROLLBACK_ASSISTANT_PREEXISTING == 0)); then
+		# Any assistant container running now was started by this aborted
+		# rollback. Stop it even when no staged audio owner was running, and
+		# fail closed before restarting staged owners if stopping it fails.
+		if ! assistant_ids="$(docker ps -q --filter label=com.docker.compose.service=assistant 2>/dev/null)"; then
+			warn "cannot inspect the legacy assistant; not restarting the audio owners the aborted rollback stopped"
+			assistant_clear=0
+		elif [[ -n "$assistant_ids" ]]; then
+			# shellcheck disable=SC2086  # one container id per line
+			if ! docker stop $assistant_ids >/dev/null 2>&1; then
+				warn "could not stop the newly started legacy assistant; not restarting the audio owners the aborted rollback stopped (two owners must not fight for Pulse/BlueZ)"
+				assistant_clear=0
+			else
+				warn "stopped the newly started legacy assistant after the aborted rollback"
+			fi
+		fi
+	fi
+	if ((ROLLBACK_UP_ATTEMPTED == 1 && ${#ROLLBACK_ORIGINAL_DEPS[@]} > 0)); then
+		if ! restore_staged_dependencies; then
+			deps_ok=0
+		fi
+	fi
 	((${#ROLLBACK_STOPPED_CONTAINERS[@]} > 0)) || return 0
 	if ((ROLLBACK_ASSISTANT_PREEXISTING == 1)); then
 		if assistant_container_present; then
 			warn "the legacy assistant is running; not restarting the audio owners the aborted rollback stopped (two owners must not fight for Pulse/BlueZ)"
 			return 0
 		fi
-	else
-		# Any assistant container running now was started by this aborted
-		# rollback. Stop it before restarting the original staged owners, and
-		# fail closed if it cannot be inspected or stopped.
-		if ! assistant_ids="$(docker ps -q --filter label=com.docker.compose.service=assistant 2>/dev/null)"; then
-			warn "cannot inspect the legacy assistant; not restarting the audio owners the aborted rollback stopped"
-			return 0
-		fi
-		if [[ -n "$assistant_ids" ]]; then
-			# shellcheck disable=SC2086  # one container id per line
-			if ! docker stop $assistant_ids >/dev/null 2>&1; then
-				warn "could not stop the newly started legacy assistant; not restarting the audio owners the aborted rollback stopped (two owners must not fight for Pulse/BlueZ)"
-				return 0
-			fi
-			warn "stopped the newly started legacy assistant after the aborted rollback"
-		fi
+	elif ((assistant_clear == 0)); then
+		return 0
 	fi
-	if ! restore_staged_dependencies; then
+	if ((deps_ok == 0)); then
 		warn "staged dependencies did not recover; not restarting stopped audio owners onto disconnected services"
 		return 0
 	fi
@@ -699,7 +707,7 @@ main() {
 		ROLLBACK_ORIGINAL_DEPS=()
 		local orig_services dep_svc
 		orig_services="$(docker compose config --services 2>/dev/null || true)"
-		for dep_svc in openwakeword stt tts core searxng; do
+		for dep_svc in wakeword stt tts core web-search; do
 			if grep -qx "$dep_svc" <<<"$orig_services"; then
 				ROLLBACK_ORIGINAL_DEPS+=("$dep_svc")
 			fi

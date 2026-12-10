@@ -203,7 +203,7 @@ func newTestLoop(stt STTService, responder Responder, player CuePlayer, ducker D
 			},
 			Chime:       []byte{1, 2},
 			ChimeFormat: audio.Format{Rate: 16000, Width: 2, Channels: 1},
-			WakeWord:    "clanker",
+			WakeWords:   []string{"clanker"},
 		},
 		deps: LoopDeps{
 			Wake:      &fakeWake{},

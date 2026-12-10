@@ -66,12 +66,14 @@ type Config struct {
 // Load reads and validates the environment.
 func Load() (Config, error) {
 	cfg := Config{
-		HermesURL:     env("VOICE_HERMES_URL", "http://core:8642"),
-		HermesAPIKey:  os.Getenv("VOICE_HERMES_API_KEY"),
-		SessionID:     env("VOICE_SESSION_ID", "clanka-voice"),
-		StateDir:      env("VOICE_STATE_DIR", "/data"),
-		WakeWordAddr:  env("VOICE_WAKEWORD_ADDR", "wakeword:10400"),
-		WakeWord:      env("VOICE_WAKE_WORD", "clanker"),
+		HermesURL:    env("VOICE_HERMES_URL", "http://core:8642"),
+		HermesAPIKey: os.Getenv("VOICE_HERMES_API_KEY"),
+		SessionID:    env("VOICE_SESSION_ID", "clanka-voice"),
+		StateDir:     env("VOICE_STATE_DIR", "/data"),
+		WakeWordAddr: env("VOICE_WAKEWORD_ADDR", "wakeword:10400"),
+		// Comma-separated. The service is asked for every name, and only these
+		// names may start a turn; anything else it fires is ignored.
+		WakeWord:      env("VOICE_WAKE_WORD", "clanker,yo_dipshit,botbitch"),
 		STTAddr:       env("VOICE_STT_ADDR", "stt:10300"),
 		STTLanguage:   env("VOICE_STT_LANGUAGE", "en"),
 		STTModel:      env("VOICE_STT_MODEL", ""),
@@ -198,6 +200,19 @@ func duration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+// WakeWords splits the configured allowlist. A name may be a house-trained
+// detector ("clanker", "yo_dipshit", "botbitch") or an upstream one
+// ("okay_nabu"). Empty entries are dropped so a trailing comma is harmless.
+func (c Config) WakeWords() []string {
+	var names []string
+	for _, name := range strings.Split(c.WakeWord, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // String never includes a secret.

@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestLoadRequiresSecrets(t *testing.T) {
 	t.Setenv("VOICE_HERMES_API_KEY", "")
@@ -25,8 +28,11 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.SessionID != "clanka-voice" || cfg.WakeWord != "clanker" {
+	if cfg.SessionID != "clanka-voice" || cfg.WakeWord != "clanker,yo_dipshit,botbitch" {
 		t.Fatalf("defaults = %+v", cfg)
+	}
+	if got, want := cfg.WakeWords(), []string{"clanker", "yo_dipshit", "botbitch"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("wake allowlist = %v, want %v", got, want)
 	}
 	if cfg.StateDir != "/data" || !cfg.MicEnabled || cfg.SinkMode != "pulse" || !cfg.Duck {
 		t.Fatalf("audio/state defaults = %+v", cfg)

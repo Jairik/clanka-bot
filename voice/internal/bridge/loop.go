@@ -91,13 +91,28 @@ type LoopConfig struct {
 	// Chime plays on wake detection; nil disables it.
 	Chime       []byte
 	ChimeFormat audio.Format
-	WakeWord    string
+	// WakeWords is the allowlist of detectors that may start a turn. Empty
+	// accepts any detection the service sends, which is only for tests.
+	WakeWords []string
 	// VADOpenTimeout bounds the Silero VAD handshake so a slow or wedged VAD
 	// peer falls back to RMS well inside the capture window. Defaults to 500ms.
 	VADOpenTimeout time.Duration
 }
 
 const defaultVADOpenTimeout = 500 * time.Millisecond
+
+// AllowsWake reports whether a detection may start (or interrupt) a turn.
+func (c LoopConfig) AllowsWake(name string) bool {
+	if len(c.WakeWords) == 0 {
+		return true
+	}
+	for _, allowed := range c.WakeWords {
+		if allowed == name {
+			return true
+		}
+	}
+	return false
+}
 
 // LoopDeps are the loop's collaborators, separated so tests fake the services
 // without touching the mic.
@@ -227,7 +242,7 @@ func (l *Loop) waitForWake(ctx context.Context) (string, bool, error) {
 		if !fired {
 			continue
 		}
-		if l.cfg.WakeWord != "" && name != l.cfg.WakeWord {
+		if !l.cfg.AllowsWake(name) {
 			l.deps.Logger.Warn("voice: wake ignored", "model", name)
 			continue
 		}
@@ -513,7 +528,7 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 				watch, detections = nil, nil
 				continue
 			}
-			if l.cfg.WakeWord != "" && detection.Name != l.cfg.WakeWord {
+			if !l.cfg.AllowsWake(detection.Name) {
 				l.deps.Logger.Warn("voice: detection ignored", "model", detection.Name)
 				_ = watch.Close()
 				watch, detections = l.watch(sessCtx)

@@ -106,7 +106,7 @@ services:
       # ignored, so a typo cannot wake the Assistant with another model.
       ASSISTANT_PULSE_SOURCE: ${ASSISTANT_PULSE_SOURCE:-}
       ASSISTANT_WAKEWORD_ADDR: "wakeword:10400"
-      ASSISTANT_WAKEWORD_MODELS: ${WAKEWORD_MODELS:-${WAKEWORD_MODEL:-clanker}}
+      ASSISTANT_WAKEWORD_MODELS: ${WAKEWORD_MODELS:-${WAKEWORD_MODEL:-clanker,yo_dipshit,botbitch}}
       # The default for every model, and the per-model overrides the Assistant
       # sends with each detect stream (clanker:0.6,okay_nabu:0.5).
       ASSISTANT_WAKEWORD_THRESHOLD: ${WAKEWORD_THRESHOLD:-0.5}
@@ -659,7 +659,7 @@ services:
       VOICE_SESSION_ID: ${VOICE_SESSION_ID:-clanka-voice}
       VOICE_STATE_DIR: /data
       VOICE_WAKEWORD_ADDR: "wakeword:10400"
-      VOICE_WAKE_WORD: clanker
+      VOICE_WAKE_WORD: ${VOICE_WAKE_WORDS:-${WAKEWORD_MODELS:-${WAKEWORD_MODEL:-clanker,yo_dipshit,botbitch}}}
       VOICE_STT_ADDR: "stt:10300"
       VOICE_STT_MODEL: ${STT_MODEL:-parakeet-tdt-0.6b-v2}
       VOICE_STT_LANGUAGE: ${STT_LANGUAGE:-en}

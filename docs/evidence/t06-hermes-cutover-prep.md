@@ -187,6 +187,18 @@ touched.
   into compatible targets and abort recovery. All 4 fixes, `deploy_test.sh`
   (303/303), and live `make t06-rehearsal` (with `StartedAt` immutability and
   strictly zero Docker diff) were implemented and verified.
+- **Final independent review round 7 (`codex/gpt-6.2-sol@high`)** at `a4cb7a3`
+  confirmed foreign audio-owner checks and Round-6 test notes, and identified 3
+  remaining rollback edge cases in `scripts/deploy.sh`: requiring full 64-hex
+  `sha256:` pins for every service passed to recovery `up` (no partial
+  overrides, preserving originally stopped services, propagating override/env
+  failures), including `embed` in the legacy dependency recovery inventory and
+  health check before reconciling `assistant`, and resolving effective Compose
+  profiles (including `.env`) so auto-detected `lights` preserves unrelated
+  profiles (`spotify`) and legacy targets selecting `assistant` explicitly
+  strip `lights` (exporting `COMPOSE_PROFILES` even when empty so `.env` cannot
+  re-enable `lights`). All 3 fixes and unit + live rehearsal tests were
+  implemented and verified.
 
 ## Remaining gates for T-06b
 

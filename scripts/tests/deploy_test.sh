@@ -70,22 +70,36 @@ compose)
 				echo "compose config error" >&2
 				exit 1
 			fi
-			# config --services honours active COMPOSE_PROFILES: a service
-			# listed in inactive-services is defined but not active, and a
-			# lights-profile service is active only with --profile '*' or
-			# COMPOSE_PROFILES containing lights.
+			# config --services honours effective COMPOSE_PROFILES (process
+			# env overrides compose-environment/.env, matching Compose):
+			# a service in inactive-services is inactive, a lights-profile
+			# service requires `lights` (or --profile '*'), and a
+			# spotify-profile service requires `spotify` (or --profile '*').
+			eff_profiles="${COMPOSE_PROFILES-}"
+			if [[ ! -v COMPOSE_PROFILES && -f "$dir/compose-environment" ]]; then
+				eff_profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$dir/compose-environment" | tail -n 1)"
+			fi
 			if [[ -f "$dir/inactive-services" ]]; then
 				grep -vxF -f "$dir/inactive-services" "$dir/services"
-			elif [[ -f "$dir/lights-profile-service" && "$profile_all" -eq 0 ]] && [[ ",${COMPOSE_PROFILES-}," != *,lights,* ]]; then
-				grep -vxF "lights" "$dir/services"
 			else
-				cat "$dir/services"
+				svc_out="$(cat "$dir/services")"
+				if [[ -f "$dir/lights-profile-service" && "$profile_all" -eq 0 ]] && [[ ",${eff_profiles}," != *,lights,* ]]; then
+					svc_out="$(grep -vxF "lights" <<<"$svc_out" || true)"
+				fi
+				if [[ -f "$dir/spotify-profile-service" && "$profile_all" -eq 0 ]] && [[ ",${eff_profiles}," != *,spotify,* ]]; then
+					svc_out="$(grep -vxF "soloist" <<<"$svc_out" || true)"
+				fi
+				printf '%s\n' "$svc_out"
 			fi
 			;;
 		--images)
-			# config --images honours the active profiles: a ref listed in
+			# config --images honours the effective profiles: a ref listed in
 			# spotify-images is defined but not active until spotify is.
-			if [[ -f "$dir/spotify-images" ]] && [[ ",${COMPOSE_PROFILES-}," != *,spotify,* ]]; then
+			eff_profiles="${COMPOSE_PROFILES-}"
+			if [[ ! -v COMPOSE_PROFILES && -f "$dir/compose-environment" ]]; then
+				eff_profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$dir/compose-environment" | tail -n 1)"
+			fi
+			if [[ -f "$dir/spotify-images" ]] && [[ ",${eff_profiles}," != *,spotify,* ]]; then
 				grep -vxF -f "$dir/spotify-images" "$dir/images"
 			else
 				cat "$dir/images"
@@ -151,6 +165,12 @@ compose)
 		fi
 		if [[ -f "$dir/up-starts-assistant" && " $* " != *" --no-deps "* ]]; then
 			echo "assistant" >>"$dir/running"
+		fi
+		if [[ -f "$dir/up-starts-services" && " $* " != *" --no-deps "* ]]; then
+			cat "$dir/up-starts-services" >>"$dir/running"
+		fi
+		if [[ -f "$dir/up-removes-image" && " $* " != *" --no-deps "* ]]; then
+			cat "$dir/up-removes-image" >>"$dir/images-missing"
 		fi
 		if [[ -f "$dir/up-fails" ]] ||
 			{ [[ -f "$dir/recovery-up-fails" ]] && [[ " $* " == *" --no-deps "* ]]; }; then
@@ -951,7 +971,7 @@ EOF
 	set_services assistant wakeword stt tts core web-search
 	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\nclanka/web-search:%s\n' \
 		"$short" "$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
-	printf 'voice\nlights\n' >"$SCENARIO/running"
+	printf 'voice\nlights\nwakeword\nstt\ntts\ncore\nweb-search\n' >"$SCENARIO/running"
 	: >"$SCENARIO/remove-orphans-deletes-staged"
 	: >"$SCENARIO/up-starts-assistant"
 	# Even with COMPOSE_REMOVE_ORPHANS=1 set, provisional up must pass
@@ -995,7 +1015,7 @@ EOF
 	set_services assistant wakeword stt tts web-search
 	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/web-search:%s\n' \
 		"$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
-	printf 'voice\nlights\n' >"$SCENARIO/running"
+	printf 'voice\nlights\nwakeword\nstt\ntts\nweb-search\n' >"$SCENARIO/running"
 	: >"$SCENARIO/up-starts-assistant"
 	: >"$SCENARIO/recovery-up-fails"
 	run_deploy "$repo" "$first"
@@ -1049,8 +1069,9 @@ EOF
 	set_services assistant wakeword stt tts core web-search
 	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\nclanka/web-search:%s\n' \
 		"$short" "$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
-	# No staged voice/lights running beforehand, but rollback `up` starts
-	# assistant and recreates dependencies before smoke fails.
+	# No staged voice/lights running beforehand, but dependencies are running
+	# and rollback `up` starts assistant and recreates dependencies before smoke fails.
+	printf 'wakeword\nstt\ntts\ncore\nweb-search\n' >"$SCENARIO/running"
 	: >"$SCENARIO/up-starts-assistant"
 	run_deploy "$repo" "$first"
 	assert_nonzero "failed rollback smoke exits non-zero"
@@ -1082,7 +1103,8 @@ EOF
 	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\nclanka/web-search:%s\n' \
 		"$short" "$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
 	# Staged services are running :dev images (from voice-staging.sh); no
-	# :<orig_sha> images exist locally.
+	# :<orig_sha> images exist locally. web-search is originally stopped and
+	# must NOT be started during recovery.
 	printf 'wakeword\nstt\ntts\ncore\nvoice\n' >"$SCENARIO/running"
 	mkdir -p "$SCENARIO/container-images"
 	printf 'clanka/wakeword:dev\n' >"$SCENARIO/container-images/cid-wakeword"
@@ -1095,7 +1117,7 @@ EOF
 	assert_nonzero "failed smoke aborts rollback"
 	grep -qF 'CLANKA_TAG_WAKEWORD=dev' "$SCENARIO/recovery-up-env" && pass || fail "recovery must reuse captured wakeword :dev tag"
 	grep -qF 'CLANKA_TAG_CORE=dev' "$SCENARIO/recovery-up-env" && pass || fail "recovery must reuse captured core :dev tag"
-	assert_calls_contains "recovery uses --pull never" "docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search"
+	assert_calls_contains "recovery uses --pull never for running deps only" "docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core"
 	assert_calls_contains "voice restarts after :dev dependencies recover" "started voice"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted rollback must restore original commit"; fi
 }
@@ -1170,11 +1192,11 @@ EOF
 	COMPOSE_PROFILES=lights run_deploy "$repo" "$first"
 	assert_nonzero "failed voice-to-voice rollback aborts"
 	assert_calls_contains "dependencies restore before reconciling voice and lights" \
-		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search"
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core"
 	assert_calls_contains "rejected voice and lights images reconcile back together" \
 		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps voice lights"
 	assert_calls_order "dependencies restore before voice and lights reconcile" \
-		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core" \
 		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps voice lights"
 	grep -qF 'COMPOSE_PROFILES=lights' "$SCENARIO/recovery-up-env" && pass || fail "abort recovery must restore COMPOSE_PROFILES=lights"
 	grep -qF 'docker-compose.voice.yml' "$SCENARIO/recovery-up-env" && pass || fail "abort recovery must preserve docker-compose.voice.yml overlay"
@@ -1371,6 +1393,258 @@ EOF
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$first" ]]; then pass; else fail "successful rollback stays on target commit"; fi
 }
 
+test_rollback_rejects_short_sha256_and_preserves_originally_stopped_deps() {
+	local repo first before short
+	repo=$(new_repo)
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+
+	# 1. A short/malformed sha256: prefix is rejected before checkout.
+	new_scenario
+	set_services assistant wakeword
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+	printf 'wakeword\nvoice\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-image-ids"
+	printf 'sha256:short123\n' >"$SCENARIO/container-image-ids/cid-wakeword"
+	run_deploy "$repo" "$first"
+	assert_nonzero "short sha256 image ID fails closed before checkout"
+	assert_out_contains "short sha256 error is reported" "unusable running image ID"
+	assert_calls_not_contains "short sha256 aborts before stopping voice" "stopped voice"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "short sha256 must leave HEAD unchanged"; fi
+
+	# 2. Mixed running (wakeword) + originally stopped (stt): provisional up
+	# starts stt, smoke fails, abort must pin & restore ONLY wakeword (never
+	# passing unpinned stt to recovery up) and stop newly started stt.
+	new_scenario
+	set_services assistant wakeword stt
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\n' "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'wakeword\nvoice\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-image-ids"
+	printf 'sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\n' >"$SCENARIO/container-image-ids/cid-wakeword"
+	printf 'assistant\nstt\n' >"$SCENARIO/up-starts-services"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed smoke aborts rollback"
+	assert_calls_contains "originally stopped stt started by provisional up is stopped on abort" "stopped stt"
+	assert_calls_contains "recovery restores only originally running wakeword" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword"
+	assert_calls_not_contains "recovery never passes originally stopped stt to up" "--no-deps wakeword stt"
+	grep -qF 'sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef' "$SCENARIO/recovery-override-snapshot" &&
+		pass || fail "recovery override must pin wakeword full sha256 ID"
+	if grep -qF 'stt:' "$SCENARIO/recovery-override-snapshot" 2>/dev/null; then
+		fail "recovery override must not contain originally stopped stt"
+	else
+		pass
+	fi
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted rollback must restore HEAD"; fi
+
+	# 3. If a pinned immutable image disappears before recovery, fail closed
+	# rather than falling back to a mutable tag.
+	new_scenario
+	set_services assistant wakeword stt
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\nclanka/stt:%s\n' "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'wakeword\nstt\nvoice\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-image-ids"
+	printf 'sha256:1111111111111111111111111111111111111111111111111111111111111111\n' >"$SCENARIO/container-image-ids/cid-wakeword"
+	printf 'sha256:2222222222222222222222222222222222222222222222222222222222222222\n' >"$SCENARIO/container-image-ids/cid-stt"
+	printf 'sha256:2222222222222222222222222222222222222222222222222222222222222222\n' >"$SCENARIO/up-removes-image"
+	: >"$SCENARIO/up-starts-assistant"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed smoke aborts rollback"
+	assert_out_contains "missing pin for stt fails closed without partial override" "is not available locally; refusing unpinned rollback recovery"
+	assert_calls_not_contains "partial override never calls recovery compose up" "--no-deps wakeword stt"
+	assert_calls_not_contains "voice does not restart when pinned dependency recovery refused" "started voice"
+}
+
+test_legacy_to_legacy_rollback_abort_restores_embed_before_assistant() {
+	local repo first before short
+	repo=$(new_repo)
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+
+	# 1. Legacy abort restores and health-checks pinned embed before assistant.
+	new_scenario
+	set_services assistant embed wakeword
+	printf 'clanka/assistant:%s\nclanka/embed:%s\nclanka/wakeword:%s\n' "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'assistant\nembed\nwakeword\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-image-ids"
+	printf 'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\n' >"$SCENARIO/container-image-ids/cid-assistant"
+	printf 'sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n' >"$SCENARIO/container-image-ids/cid-embed"
+	printf 'sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n' >"$SCENARIO/container-image-ids/cid-wakeword"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed legacy rollback aborts"
+	assert_calls_contains "embed is restored alongside wakeword with --no-deps" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps embed wakeword"
+	assert_calls_order "embed restores before assistant reconciles" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps embed wakeword" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps assistant"
+	grep -qF 'sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' "$SCENARIO/recovery-override-snapshot" &&
+		pass || fail "embed recovery must pin its immutable .Image ID"
+	grep -qF 'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd' "$SCENARIO/recovery-override-snapshot" &&
+		pass || fail "assistant recovery must pin its immutable .Image ID"
+
+	# 2. If embed recovery fails health check, assistant must NOT reconcile.
+	new_scenario
+	set_services assistant embed wakeword
+	printf 'clanka/assistant:%s\nclanka/embed:%s\nclanka/wakeword:%s\n' "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'assistant\nembed\nwakeword\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-image-ids"
+	printf 'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\n' >"$SCENARIO/container-image-ids/cid-assistant"
+	printf 'sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n' >"$SCENARIO/container-image-ids/cid-embed"
+	printf 'sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n' >"$SCENARIO/container-image-ids/cid-wakeword"
+	# embed is healthy for the provisional rollback wait (1st inspect), then exited on recovery!
+	set_health_flip embed healthy "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 1
+	set_health embed exited
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed legacy rollback aborts"
+	assert_out_contains "failed embed health check prevents assistant reconciliation" "dependencies did not recover; not reconciling assistant"
+	assert_calls_not_contains "assistant is not reconciled when embed fails recovery" "--no-deps assistant"
+}
+
+test_rollback_lights_profile_honors_compose_env_and_strips_lights_for_legacy() {
+	local repo first before short
+	repo=$(new_repo)
+	touch "$repo/docker-compose.voice.yml"
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "smoke: ok"
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "voice+lights commit 1"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add second.txt
+	git -C "$repo" commit -qm "voice+lights commit 2"
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+
+	# Case A: .env (compose-environment) has COMPOSE_PROFILES=lights,spotify
+	# (shell unset) and lights is running. Compatible target must NOT mask
+	# spotify by exporting COMPOSE_PROFILES=lights.
+	new_scenario
+	set_services voice lights soloist wakeword core
+	: >"$SCENARIO/lights-profile-service"
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'COMPOSE_PROFILES=lights,spotify\n' >"$SCENARIO/compose-environment"
+	printf 'clanka/voice:%s\nclanka/lights:%s\nclanka/soloist:%s\nclanka/wakeword:%s\nclanka/core:%s\n' \
+		"$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\nwakeword\ncore\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_status 0 "compatible rollback with .env lights,spotify succeeds"
+	assert_calls_contains "lights stays active from .env" "docker compose ps -a -q lights"
+	assert_calls_contains "spotify (soloist) is not masked by auto-detected lights" "docker compose ps -a -q soloist"
+
+	# Case B: .env has COMPOSE_PROFILES=spotify (shell unset) and lights is
+	# running (auto-detected). Compatible target must export spotify,lights so
+	# spotify is preserved alongside auto-carried lights.
+	git -C "$repo" checkout -q main
+	new_scenario
+	set_services voice lights soloist wakeword core
+	: >"$SCENARIO/lights-profile-service"
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'COMPOSE_PROFILES=spotify\n' >"$SCENARIO/compose-environment"
+	printf 'clanka/voice:%s\nclanka/lights:%s\nclanka/soloist:%s\nclanka/wakeword:%s\nclanka/core:%s\n' \
+		"$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\nwakeword\ncore\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_status 0 "compatible rollback with .env spotify + running lights succeeds"
+	assert_env_contains "auto-carried lights preserves .env spotify profile" "COMPOSE_PROFILES=spotify,lights"
+	assert_calls_contains "lights is active on compatible target" "docker compose ps -a -q lights"
+	assert_calls_contains "soloist stays active on compatible target" "docker compose ps -a -q soloist"
+
+	# Case C: .env has COMPOSE_PROFILES=lights,spotify (shell unset), rolling
+	# back to legacy target selecting assistant (which also defines lights
+	# behind profile lights). Must explicitly export COMPOSE_PROFILES=spotify
+	# so lights is stripped (not re-enabled from .env) and spotify survives.
+	git -C "$repo" checkout -q main
+	new_scenario
+	set_services assistant lights soloist wakeword
+	: >"$SCENARIO/lights-profile-service"
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'COMPOSE_PROFILES=lights,spotify\n' >"$SCENARIO/compose-environment"
+	printf 'clanka/assistant:%s\nclanka/soloist:%s\nclanka/wakeword:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\nwakeword\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_status 0 "legacy rollback with .env lights,spotify strips lights and keeps spotify"
+	assert_env_contains "legacy target exports spotify without lights" "COMPOSE_PROFILES=spotify"
+	assert_calls_not_contains "lights is not active alongside legacy assistant" "docker compose ps -a -q lights"
+	assert_calls_contains "spotify (soloist) remains active on legacy target" "docker compose ps -a -q soloist"
+
+	# Case D: .env has COMPOSE_PROFILES=lights (shell unset), rolling back to
+	# legacy target selecting assistant (without soloist key). Must export
+	# COMPOSE_PROFILES="" (not unset!) so .env does not re-enable lights.
+	git -C "$repo" checkout -q main
+	new_scenario
+	rm -f "$SCENARIO/soloist/api-key"
+	set_services assistant lights wakeword
+	: >"$SCENARIO/lights-profile-service"
+	printf 'COMPOSE_PROFILES=lights\n' >"$SCENARIO/compose-environment"
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\nwakeword\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_status 0 "legacy rollback with .env lights overrides .env with empty profiles"
+	assert_calls_not_contains "empty exported COMPOSE_PROFILES prevents .env from re-enabling lights" "docker compose ps -a -q lights"
+	assert_calls_contains "legacy assistant starts cleanly" "docker compose ps -a -q assistant"
+
+	# Case E: abort recovery with .env spotify + auto-detected running lights
+	# restores COMPOSE_PROFILES=spotify,lights on recovery up.
+	git -C "$repo" checkout -q main
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add scripts/smoke.sh
+	git -C "$repo" commit -qm "failing smoke for profile abort"
+	local fail_target
+	fail_target=$(git -C "$repo" rev-parse HEAD)
+	echo three >"$repo/third.txt"
+	git -C "$repo" add third.txt
+	git -C "$repo" commit -qm "post-fail commit"
+	short=$(git -C "$repo" rev-parse --short "$fail_target")
+	new_scenario
+	set_services assistant lights soloist wakeword
+	: >"$SCENARIO/lights-profile-service"
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'COMPOSE_PROFILES=spotify\n' >"$SCENARIO/compose-environment"
+	printf 'clanka/assistant:%s\nclanka/soloist:%s\nclanka/wakeword:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\nwakeword\n' >"$SCENARIO/running"
+	: >"$SCENARIO/up-starts-assistant"
+	run_deploy "$repo" "$fail_target"
+	assert_nonzero "aborted rollback with .env spotify + running lights exits non-zero"
+	assert_env_contains "legacy target stripped lights and kept spotify" "COMPOSE_PROFILES=spotify"
+	grep -qF 'COMPOSE_PROFILES=spotify,lights' "$SCENARIO/recovery-up-env" &&
+		pass || fail "abort recovery must restore COMPOSE_PROFILES=spotify,lights"
+	git -C "$repo" checkout -q main
+}
+
 test_rollback_refuses_silent_smoke_skip_without_explicit_opt_out() {
 	local repo first before short
 	repo=$(new_repo)
@@ -1422,7 +1696,7 @@ test_rollback_dependency_list_matches_real_voice_compose_services() {
 		pass
 		return
 	fi
-	local real_voice_services
+	local real_voice_services real_legacy_deps
 	real_voice_services="$(cd "$REPO_ROOT" && docker compose -f docker-compose.yml -f docker-compose.voice.yml config --services 2>/dev/null)" || {
 		fail "could not resolve real voice Compose services"
 		return
@@ -1435,6 +1709,23 @@ test_rollback_dependency_list_matches_real_voice_compose_services() {
 			fail "deploy.sh rollback dependency list is missing real voice-stack service '$svc'"
 		fi
 	done <<<"$real_voice_services"
+	# Also verify every mandatory depends_on prerequisite of legacy assistant
+	# (including embed) in real docker-compose.yml is in the dependency list.
+	real_legacy_deps="$(cd "$REPO_ROOT" && docker compose -f docker-compose.yml config --format json 2>/dev/null | python3 -I -c 'import json, sys
+cfg = json.load(sys.stdin)
+for name in sorted((cfg.get("services", {}).get("assistant", {}).get("depends_on") or {}).keys()):
+    print(name)')" || {
+		fail "could not resolve real legacy assistant depends_on services"
+		return
+	}
+	while IFS= read -r svc; do
+		[[ -n "$svc" ]] || continue
+		if grep -qE "for dep_svc in .*\\b${svc}\\b" "$REPO_ROOT/scripts/deploy.sh"; then
+			pass
+		else
+			fail "deploy.sh rollback dependency list is missing legacy assistant dependency '$svc'"
+		fi
+	done <<<"$real_legacy_deps"
 }
 
 test_reports_timeout_with_diagnostics() {
@@ -1969,6 +2260,9 @@ run_test test_voice_rollback_refuses_foreign_voice_owner
 run_test test_rollback_abort_fails_closed_when_recovery_override_cannot_be_created
 run_test test_legacy_to_legacy_rollback_abort_reconciles_original_assistant
 run_test test_rollback_auto_carries_running_lights_profile_into_compatible_target
+run_test test_rollback_rejects_short_sha256_and_preserves_originally_stopped_deps
+run_test test_legacy_to_legacy_rollback_abort_restores_embed_before_assistant
+run_test test_rollback_lights_profile_honors_compose_env_and_strips_lights_for_legacy
 run_test test_rollback_refuses_silent_smoke_skip_without_explicit_opt_out
 run_test test_rollback_dependency_list_matches_real_voice_compose_services
 run_test test_reports_timeout_with_diagnostics

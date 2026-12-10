@@ -24,6 +24,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ -f "$SCRIPT_DIR/lib/dotenv.sh" ]]; then
+	# shellcheck source=lib/dotenv.sh
+	source "$SCRIPT_DIR/lib/dotenv.sh"
+fi
 HEALTH_TIMEOUT="${DEPLOY_HEALTH_TIMEOUT:-180}"
 POLL_INTERVAL="${DEPLOY_POLL_INTERVAL:-2}"
 # A crash-loop (`exited`/`dead`) is a real failure and is never within grace.
@@ -108,6 +112,7 @@ ROLLBACK_ORIGINAL_PROFILES_SET=0
 ROLLBACK_ORIGINAL_PROFILES=""
 ROLLBACK_CALLER_PROFILES_SET=0
 ROLLBACK_CALLER_PROFILES=""
+ROLLBACK_EFFECTIVE_PROFILES=""
 ROLLBACK_AUTO_LIGHTS_PROFILE=0
 ROLLBACK_ORIGINAL_GIT_SHA_SET=0
 ROLLBACK_ORIGINAL_GIT_SHA=""
@@ -117,10 +122,85 @@ ROLLBACK_ASSISTANT_PREEXISTING=0
 ROLLBACK_ORIGINAL_ASSISTANT_RUNNING=0
 ROLLBACK_RECOVERY_OVERRIDE=""
 ROLLBACK_ORIGINAL_DEPS=()
+ROLLBACK_ORIGINAL_STOPPED_DEPS=()
 ROLLBACK_ORIGINAL_RUNNING_OWNERS=()
 ROLLBACK_STOPPED_CONTAINERS=()
 declare -A ROLLBACK_ORIGINAL_TAG=()
 declare -A ROLLBACK_ORIGINAL_IMAGE_ID=()
+
+# Strict OCI/Docker immutable image ID check (full 64-hex SHA-256 digest).
+is_immutable_image_id() {
+	[[ "${1:-}" =~ ^sha256:[0-9a-f]{64}$ ]]
+}
+
+# Comma-separated Compose profile list helpers that preserve unrelated profiles.
+profiles_has() {
+	local list=$1 needle=$2 item
+	local -a items=()
+	IFS=',' read -r -a items <<<"$list"
+	for item in "${items[@]}"; do
+		[[ "$item" == "$needle" ]] && return 0
+	done
+	return 1
+}
+
+profiles_add() {
+	local list=$1 add=$2 item out=""
+	local -a items=()
+	IFS=',' read -r -a items <<<"$list"
+	for item in "${items[@]}"; do
+		[[ -n "$item" ]] || continue
+		out="${out:+${out},}${item}"
+	done
+	if ! profiles_has "$out" "$add"; then
+		out="${out:+${out},}${add}"
+	fi
+	printf '%s\n' "$out"
+}
+
+profiles_remove() {
+	local list=$1 drop=$2 item out=""
+	local -a items=()
+	IFS=',' read -r -a items <<<"$list"
+	for item in "${items[@]}"; do
+		[[ -n "$item" && "$item" != "$drop" ]] || continue
+		out="${out:+${out},}${item}"
+	done
+	printf '%s\n' "$out"
+}
+
+# Resolve Compose's effective COMPOSE_PROFILES when unset in the shell
+# (honouring .env / COMPOSE_ENV_FILES via `docker compose config --environment`).
+resolve_compose_env_profiles() {
+	local env_out val
+	if ! env_out="$(docker compose config --environment 2>/dev/null)"; then
+		die "cannot resolve Compose environment before rollback"
+	fi
+	val="$(sed -n 's/^COMPOSE_PROFILES=//p' <<<"$env_out" | tail -n 1)"
+	if [[ -z "$val" && -z "$env_out" && ! -v COMPOSE_ENV_FILES && -f "$ROOT/.env" ]] && declare -F dotenv_value >/dev/null 2>&1; then
+		val="$(dotenv_value "$ROOT/.env" COMPOSE_PROFILES)" ||
+			die "cannot parse $ROOT/.env for COMPOSE_PROFILES"
+	fi
+	printf '%s\n' "$val"
+}
+
+# Capture and validate a running container's immutable 64-hex SHA-256 `.Image`
+# ID before checkout so abort recovery can pin the exact original image contents
+# and never substitute a moved mutable tag.
+capture_rollback_service_image() {
+	local svc=$1 cid=$2 img_id img
+	img_id="$(docker inspect -f '{{.Image}}' "$cid" 2>/dev/null)" ||
+		die "cannot inspect running image ID for $svc before rollback"
+	is_immutable_image_id "$img_id" ||
+		die "unusable running image ID '${img_id:-empty}' for $svc before rollback"
+	docker image inspect "$img_id" >/dev/null 2>&1 ||
+		die "running image ID $img_id for $svc is not available locally for rollback recovery"
+	ROLLBACK_ORIGINAL_IMAGE_ID[$svc]="$img_id"
+	img="$(docker inspect -f '{{.Config.Image}}' "$cid" 2>/dev/null || true)"
+	if [[ "$img" == *:* && "$img" != *" "* ]]; then
+		ROLLBACK_ORIGINAL_TAG[$svc]="${img##*:}"
+	fi
+}
 
 # Resolve the Compose project name that owns this checkout so inventory, stops,
 # and abort recovery touch only this project's containers (never a neighboring
@@ -226,94 +306,123 @@ wait_for_recovered_services() {
 
 # Write a temporary Compose override pinning the exact immutable `.Image` IDs
 # captured before rollback so a rebuilt/moved mutable tag (such as :dev) cannot
-# substitute different image contents on abort recovery.
+# substitute different image contents on abort recovery. Requires a valid full
+# 64-hex SHA-256 ID available locally for EVERY service in "$@" (no partial
+# overrides) and fails closed on any temp-file or write failure.
 prepare_recovery_override() {
-	local svc has_pins=0
+	local svc img_id
 	if [[ -n "$ROLLBACK_RECOVERY_OVERRIDE" ]]; then
 		rm -f -- "$ROLLBACK_RECOVERY_OVERRIDE" 2>/dev/null || true
 		ROLLBACK_RECOVERY_OVERRIDE=""
 	fi
+	if (($# == 0)); then
+		warn "no services provided for rollback recovery override"
+		return 1
+	fi
 	for svc in "$@"; do
-		if [[ -n "${ROLLBACK_ORIGINAL_IMAGE_ID[$svc]:-}" ]]; then
-			has_pins=1
-			break
+		img_id="${ROLLBACK_ORIGINAL_IMAGE_ID[$svc]:-}"
+		if ! is_immutable_image_id "$img_id"; then
+			warn "missing valid immutable image ID for $svc; refusing unpinned rollback recovery"
+			return 1
+		fi
+		if ! docker image inspect "$img_id" >/dev/null 2>&1; then
+			warn "pinned immutable image ID $img_id for $svc is not available locally; refusing unpinned rollback recovery"
+			return 1
 		fi
 	done
-	((has_pins == 1)) || return 0
 	ROLLBACK_RECOVERY_OVERRIDE="$(mktemp "${TMPDIR:-/tmp}/clanka-rollback-override.XXXXXX.yml")" || {
 		warn "could not create rollback recovery override file"
 		return 1
 	}
-	if ! {
-		printf 'services:\n'
+	if ! (
+		printf 'services:\n' || exit 1
 		for svc in "$@"; do
-			if [[ -n "${ROLLBACK_ORIGINAL_IMAGE_ID[$svc]:-}" ]]; then
-				printf '  %s:\n' "$svc"
-				printf '    image: "%s"\n' "${ROLLBACK_ORIGINAL_IMAGE_ID[$svc]}"
-			fi
+			printf '  %s:\n    image: "%s"\n' "$svc" "${ROLLBACK_ORIGINAL_IMAGE_ID[$svc]}" || exit 1
 		done
-	} >"$ROLLBACK_RECOVERY_OVERRIDE"; then
+	) >"$ROLLBACK_RECOVERY_OVERRIDE"; then
 		rm -f -- "$ROLLBACK_RECOVERY_OVERRIDE" 2>/dev/null || true
 		ROLLBACK_RECOVERY_OVERRIDE=""
 		warn "could not write rollback recovery override file"
+		return 1
+	fi
+	if [[ ! -s "$ROLLBACK_RECOVERY_OVERRIDE" ]]; then
+		rm -f -- "$ROLLBACK_RECOVERY_OVERRIDE" 2>/dev/null || true
+		ROLLBACK_RECOVERY_OVERRIDE=""
+		warn "rollback recovery override file is empty"
 		return 1
 	fi
 }
 
 # Restore the original Compose files, profiles, GIT_SHA, and captured image
 # pins/tags before rollback recovery so Compose replays the exact source stack
-# with --pull never. Fails closed if the override file cannot be created so
-# recovery never launches unpinned mutable tags.
+# with --pull never. Fails closed if any base Compose file is missing or the
+# override file cannot be created/written so recovery never launches unpinned
+# mutable tags.
 apply_original_rollback_env() {
-	local var svc key base_files
+	local var svc key base_files sep f fpath
+	local -a base_list=()
+	sep="${COMPOSE_PATH_SEPARATOR:-:}"
+	base_files="${ROLLBACK_SOURCE_COMPOSE_FILE:-$ROOT/docker-compose.yml}"
+	IFS="$sep" read -r -a base_list <<<"$base_files"
+	for f in "${base_list[@]}"; do
+		[[ -n "$f" ]] || continue
+		if [[ "$f" == /* ]]; then
+			fpath="$f"
+		else
+			fpath="$ROOT/$f"
+		fi
+		if [[ ! -f "$fpath" ]]; then
+			warn "original Compose file missing for rollback recovery: $f"
+			return 1
+		fi
+	done
 	if ((ROLLBACK_ORIGINAL_PROFILES_SET == 1)); then
-		export COMPOSE_PROFILES="$ROLLBACK_ORIGINAL_PROFILES"
+		export COMPOSE_PROFILES="$ROLLBACK_ORIGINAL_PROFILES" || return 1
 	else
-		unset COMPOSE_PROFILES
+		unset COMPOSE_PROFILES || return 1
 	fi
 	if ((ROLLBACK_ORIGINAL_GIT_SHA_SET == 1)); then
-		export GIT_SHA="$ROLLBACK_ORIGINAL_GIT_SHA"
+		export GIT_SHA="$ROLLBACK_ORIGINAL_GIT_SHA" || return 1
 	elif [[ -n "$ROLLBACK_ORIGINAL_SHA" ]]; then
-		export GIT_SHA="$ROLLBACK_ORIGINAL_SHA"
+		export GIT_SHA="$ROLLBACK_ORIGINAL_SHA" || return 1
 	else
-		unset GIT_SHA
+		unset GIT_SHA || return 1
 	fi
 	while IFS= read -r var; do
-		[[ "$var" == CLANKA_TAG_* ]] && unset "$var"
+		if [[ "$var" == CLANKA_TAG_* ]]; then
+			unset "$var" || return 1
+		fi
 	done < <(compgen -e)
 	if [[ -f "$ROOT/scripts/image-keys.py" ]]; then
-		export_image_tags
+		export_image_tags || return 1
 		for svc in "$@"; do
 			key="${KEY_OF[$svc]:-}"
 			if [[ -n "$key" ]] && ! docker image inspect "clanka/$svc:key-$key" >/dev/null 2>&1; then
 				var="$(tag_var "$svc")"
-				unset "$var"
+				unset "$var" || return 1
 			fi
 		done
 	fi
 	for svc in "$@"; do
 		var="$(tag_var "$svc")"
 		if [[ -n "${ROLLBACK_ORIGINAL_TAG[$svc]:-}" ]]; then
-			export "$var=${ROLLBACK_ORIGINAL_TAG[$svc]}"
+			export "$var=${ROLLBACK_ORIGINAL_TAG[$svc]}" || return 1
 		elif [[ -z "${!var:-}" ]]; then
 			if [[ -n "$ROLLBACK_ORIGINAL_SHA" ]] && docker image inspect "clanka/$svc:$ROLLBACK_ORIGINAL_SHA" >/dev/null 2>&1; then
-				export "$var=$ROLLBACK_ORIGINAL_SHA"
+				export "$var=$ROLLBACK_ORIGINAL_SHA" || return 1
 			elif docker image inspect "clanka/$svc:dev" >/dev/null 2>&1; then
-				export "$var=dev"
+				export "$var=dev" || return 1
 			fi
 		fi
 	done
 	if ! prepare_recovery_override "$@"; then
 		return 1
 	fi
-	if [[ -n "$ROLLBACK_RECOVERY_OVERRIDE" ]]; then
-		base_files="${ROLLBACK_SOURCE_COMPOSE_FILE:-$ROOT/docker-compose.yml}"
-		export COMPOSE_FILE="${base_files}:${ROLLBACK_RECOVERY_OVERRIDE}"
-	elif [[ -n "$ROLLBACK_SOURCE_COMPOSE_FILE" ]]; then
-		export COMPOSE_FILE="$ROLLBACK_SOURCE_COMPOSE_FILE"
-	else
-		unset COMPOSE_FILE
+	if [[ -z "$ROLLBACK_RECOVERY_OVERRIDE" || ! -s "$ROLLBACK_RECOVERY_OVERRIDE" ]]; then
+		warn "rollback recovery override is unavailable"
+		return 1
 	fi
+	export COMPOSE_FILE="${base_files}${sep}${ROLLBACK_RECOVERY_OVERRIDE}" || return 1
 }
 
 # Reapply the original generation's shared dependency services (model services,
@@ -355,6 +464,19 @@ restart_rollback_stopped_containers() {
 				warn "stopped the newly started legacy assistant after the aborted rollback"
 			fi
 		fi
+	fi
+	if ((ROLLBACK_UP_ATTEMPTED == 1 && ${#ROLLBACK_ORIGINAL_STOPPED_DEPS[@]} > 0)); then
+		local stopped_svc stopped_cids
+		for stopped_svc in "${ROLLBACK_ORIGINAL_STOPPED_DEPS[@]}"; do
+			if stopped_cids="$(project_service_cids "$stopped_svc")" && [[ -n "$stopped_cids" ]]; then
+				# shellcheck disable=SC2086  # one container id per line
+				if docker stop $stopped_cids >/dev/null 2>&1; then
+					warn "stopped newly started $stopped_svc after the aborted rollback (was originally stopped)"
+				else
+					warn "could not stop newly started $stopped_svc after the aborted rollback"
+				fi
+			fi
+		done
 	fi
 	if ((ROLLBACK_UP_ATTEMPTED == 1 && ${#ROLLBACK_ORIGINAL_DEPS[@]} > 0)); then
 		if ! restore_staged_dependencies; then
@@ -942,13 +1064,9 @@ main() {
 		if [[ -v COMPOSE_PROFILES ]]; then
 			ROLLBACK_CALLER_PROFILES_SET=1
 			ROLLBACK_CALLER_PROFILES="$COMPOSE_PROFILES"
-			ROLLBACK_ORIGINAL_PROFILES_SET=1
-			ROLLBACK_ORIGINAL_PROFILES="$COMPOSE_PROFILES"
 		else
 			ROLLBACK_CALLER_PROFILES_SET=0
 			ROLLBACK_CALLER_PROFILES=""
-			ROLLBACK_ORIGINAL_PROFILES_SET=0
-			ROLLBACK_ORIGINAL_PROFILES=""
 		fi
 		ROLLBACK_AUTO_LIGHTS_PROFILE=0
 		if [[ -v GIT_SHA ]]; then
@@ -962,7 +1080,8 @@ main() {
 		# Detect the active source Compose file set and staged lights profile
 		# before checkout. When staging ran with docker-compose.voice.yml or
 		# `COMPOSE_PROFILES=lights` for that command only, preserve both for
-		# source inventory, compatible targets, and abort recovery.
+		# source inventory, compatible targets, and abort recovery without
+		# masking unrelated profiles (e.g. `spotify`) from `.env`.
 		local voice_cids lights_cids core_cids core_cfg
 		if [[ -n "${COMPOSE_FILE:-}" ]]; then
 			ROLLBACK_SOURCE_COMPOSE_FILE="$COMPOSE_FILE"
@@ -988,57 +1107,61 @@ main() {
 				export COMPOSE_FILE="$ROLLBACK_SOURCE_COMPOSE_FILE"
 			fi
 		fi
+		if ((ROLLBACK_CALLER_PROFILES_SET == 1)); then
+			ROLLBACK_EFFECTIVE_PROFILES="$ROLLBACK_CALLER_PROFILES"
+		else
+			ROLLBACK_EFFECTIVE_PROFILES="$(resolve_compose_env_profiles)"
+		fi
+		ROLLBACK_ORIGINAL_PROFILES_SET=$ROLLBACK_CALLER_PROFILES_SET
+		ROLLBACK_ORIGINAL_PROFILES="$ROLLBACK_EFFECTIVE_PROFILES"
 		lights_cids="$(project_service_cids lights)" ||
 			die "cannot inspect running lights container before rollback"
-		if [[ -n "$lights_cids" ]] && [[ ",${ROLLBACK_ORIGINAL_PROFILES}," != *,lights,* ]]; then
+		if [[ -n "$lights_cids" ]] && ! profiles_has "$ROLLBACK_EFFECTIVE_PROFILES" lights; then
 			ROLLBACK_ORIGINAL_PROFILES_SET=1
-			ROLLBACK_ORIGINAL_PROFILES="${ROLLBACK_ORIGINAL_PROFILES:+${ROLLBACK_ORIGINAL_PROFILES},}lights"
+			ROLLBACK_ORIGINAL_PROFILES="$(profiles_add "$ROLLBACK_EFFECTIVE_PROFILES" lights)"
 			ROLLBACK_AUTO_LIGHTS_PROFILE=1
 			export COMPOSE_PROFILES="$ROLLBACK_ORIGINAL_PROFILES"
 		fi
 		# Require a valid pre-rollback service inventory before checking out
 		# or stopping any audio owner so an unreadable Compose config cannot
-		# bypass dependency recovery on abort.
-		local orig_services dep_svc running_cids running_cid running_img_id running_img tag_env
+		# bypass dependency recovery on abort. Only actually running services
+		# enter ROLLBACK_ORIGINAL_DEPS (each with a validated 64-hex SHA-256
+		# `.Image` pin); originally stopped services stay stopped on abort.
+		local orig_services dep_svc running_cids running_cid tag_env
 		orig_services="$(docker compose config --services 2>/dev/null)" ||
 			die "cannot resolve current services before rollback"
 		[[ -n "$orig_services" ]] ||
 			die "docker compose config reported no services before rollback"
 		ROLLBACK_ORIGINAL_DEPS=()
+		ROLLBACK_ORIGINAL_STOPPED_DEPS=()
 		ROLLBACK_ORIGINAL_RUNNING_OWNERS=()
 		ROLLBACK_ORIGINAL_ASSISTANT_RUNNING=0
 		ROLLBACK_ORIGINAL_TAG=()
 		ROLLBACK_ORIGINAL_IMAGE_ID=()
-		for dep_svc in wakeword stt tts core web-search; do
-			if grep -qx "$dep_svc" <<<"$orig_services"; then
-				ROLLBACK_ORIGINAL_DEPS+=("$dep_svc")
+		for dep_svc in embed wakeword stt tts core web-search; do
+			running_cids="$(project_service_cids "$dep_svc")" ||
+				die "cannot inspect running $dep_svc container before rollback"
+			running_cid="${running_cids%%$'\n'*}"
+			if [[ -n "$running_cid" ]]; then
+				if grep -qx "$dep_svc" <<<"$orig_services"; then
+					ROLLBACK_ORIGINAL_DEPS+=("$dep_svc")
+					capture_rollback_service_image "$dep_svc" "$running_cid"
+				fi
+			else
+				ROLLBACK_ORIGINAL_STOPPED_DEPS+=("$dep_svc")
 			fi
 		done
-		for dep_svc in "${ROLLBACK_ORIGINAL_DEPS[@]}" assistant voice lights; do
+		for dep_svc in assistant voice lights; do
 			running_cids="$(project_service_cids "$dep_svc")" ||
 				die "cannot inspect running $dep_svc container before rollback"
 			running_cid="${running_cids%%$'\n'*}"
 			if [[ -n "$running_cid" ]]; then
 				if [[ "$dep_svc" == "assistant" ]]; then
 					ROLLBACK_ORIGINAL_ASSISTANT_RUNNING=1
-				elif [[ "$dep_svc" == "voice" || "$dep_svc" == "lights" ]]; then
+				else
 					ROLLBACK_ORIGINAL_RUNNING_OWNERS+=("$dep_svc")
 				fi
-				# Capture the running container's immutable `.Image` ID so a
-				# rebuilt/moved mutable tag (like :dev) cannot substitute
-				# different image contents during abort recovery. Reject any
-				# non-sha256 or missing local ID before checkout.
-				running_img_id="$(docker inspect -f '{{.Image}}' "$running_cid" 2>/dev/null)" ||
-					die "cannot inspect running image ID for $dep_svc before rollback"
-				[[ "$running_img_id" == sha256:* ]] ||
-					die "unusable running image ID '${running_img_id:-empty}' for $dep_svc before rollback"
-				docker image inspect "$running_img_id" >/dev/null 2>&1 ||
-					die "running image ID $running_img_id for $dep_svc is not available locally for rollback recovery"
-				ROLLBACK_ORIGINAL_IMAGE_ID[$dep_svc]="$running_img_id"
-				running_img="$(docker inspect -f '{{.Config.Image}}' "$running_cid" 2>/dev/null || true)"
-				if [[ "$running_img" == *:* && "$running_img" != *" "* ]]; then
-					ROLLBACK_ORIGINAL_TAG[$dep_svc]="${running_img##*:}"
-				fi
+				capture_rollback_service_image "$dep_svc" "$running_cid"
 			fi
 			if [[ -z "${ROLLBACK_ORIGINAL_TAG[$dep_svc]:-}" ]]; then
 				tag_env="$(tag_var "$dep_svc")"
@@ -1076,15 +1199,24 @@ main() {
 			[[ -n "$target_files" ]] || die "no valid Compose file resolved at $requested"
 			export COMPOSE_FILE="$target_files"
 		fi
-		# When the lights profile was auto-detected from a running lights
-		# container, carry it into compatible targets (ones that define lights
-		# and do not select assistant) and drop it for legacy targets that
-		# predate lights or run assistant instead.
-		if ((ROLLBACK_AUTO_LIGHTS_PROFILE == 1)); then
-			local target_all_services target_base_services
-			target_all_services="$(docker compose --profile '*' config --services 2>/dev/null || true)"
-			target_base_services="$(COMPOSE_PROFILES="$ROLLBACK_CALLER_PROFILES" docker compose config --services 2>/dev/null || true)"
-			if ! grep -qx lights <<<"$target_all_services" || grep -qx assistant <<<"$target_base_services"; then
+		# Align `lights` in the target's effective Compose profiles:
+		# - If the target selects legacy `assistant`, explicitly remove `lights`
+		#   from the effective profile list (exporting COMPOSE_PROFILES even
+		#   when empty so `.env` cannot re-enable `lights`) while preserving all
+		#   unrelated profiles (such as `spotify`).
+		# - Otherwise, if `lights` was auto-detected and the target predates
+		#   `lights`, drop the auto-added `lights` profile while preserving all
+		#   other profiles.
+		if profiles_has "$ROLLBACK_ORIGINAL_PROFILES" lights; then
+			local target_without_lights target_all_services target_base_services
+			target_without_lights="$(profiles_remove "$ROLLBACK_ORIGINAL_PROFILES" lights)"
+			target_all_services="$(docker compose --profile '*' config --services 2>/dev/null)" ||
+				die "cannot resolve target services at $requested"
+			target_base_services="$(COMPOSE_PROFILES="$target_without_lights" docker compose config --services 2>/dev/null)" ||
+				die "cannot resolve target services at $requested"
+			if grep -qx assistant <<<"$target_base_services"; then
+				export COMPOSE_PROFILES="$target_without_lights"
+			elif ! grep -qx lights <<<"$target_all_services" && ((ROLLBACK_AUTO_LIGHTS_PROFILE == 1)); then
 				if ((ROLLBACK_CALLER_PROFILES_SET == 1)); then
 					export COMPOSE_PROFILES="$ROLLBACK_CALLER_PROFILES"
 				else

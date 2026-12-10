@@ -239,6 +239,16 @@ touched.
   `COMPOSE_FILE` is unset so abort recovery preserves it ahead of the generated
   image-pin override. All 3 fixes and regression tests were implemented and
   verified.
+- **Final independent review round 12 (`codex/gpt-6.2-sol@high`)** at `a1001f5`
+  confirmed exact-name target-only refusal and identified three rollback
+  gaps. The profile probe preserves a root `.env` value, including an explicit
+  empty value, and consults the effective Compose files for a subdirectory
+  fallback. Recovery preserves `COMPOSE_FILE` and its separator from `.env`
+  and follows Compose 5.8.1's implicit `compose.override.yml` precedence.
+  Dotted service names such as `tool.adapter` use captured immutable image IDs
+  without exporting invalid Bash variable names. The deploy suite passed all
+  414 assertions, including real Compose fixtures for root, subdirectory, and
+  explicit-empty profile values.
 
 ## Remaining gates for T-06b
 

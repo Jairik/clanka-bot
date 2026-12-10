@@ -52,17 +52,17 @@ shift || true
 case "$cmd" in
 compose)
 	# Global flags before the subcommand (image-keys.py passes --profile;
-	# resolve_compose_env_profiles passes --project-directory and -f -).
+	# resolve_compose_env_profiles passes -f <file>... -f -).
 	profile_all=0
 	probe_stdin=0
-	probe_proj_dir=""
+	probe_first_file=""
 	while [[ "${1:-}" == --profile || "${1:-}" == --env-file || "${1:-}" == --project-directory || "${1:-}" == -f ]]; do
 		if [[ "${1:-}" == --profile && "${2:-}" == "*" ]]; then
 			profile_all=1
-		elif [[ "${1:-}" == --project-directory ]]; then
-			probe_proj_dir="$2"
 		elif [[ "${1:-}" == -f && "${2:-}" == "-" ]]; then
 			probe_stdin=1
+		elif [[ "${1:-}" == -f && -z "$probe_first_file" ]]; then
+			probe_first_file="$2"
 		fi
 		shift 2
 	done
@@ -156,39 +156,60 @@ sys.stdout.write(found)
 		--environment) cat "$dir/compose-environment" 2>/dev/null || true ;;
 		--format)
 			if [[ "$probe_stdin" -eq 1 ]]; then
-				printf '%s\n' "$probe_proj_dir" >>"$dir/probe-project-dirs"
-				python3 -I - "$dir" "$probe_proj_dir" <<'PY'
+				printf '%s\n' "$probe_first_file" >>"$dir/probe-first-files"
+				python3 -I - "$dir" "$probe_first_file" <<'PY'
 import json, os, re, sys
-d, pdir = sys.argv[1], sys.argv[2]
-if "COMPOSE_PROFILES" in os.environ:
-    val = os.environ["COMPOSE_PROFILES"]
-elif pdir and os.path.isfile(os.path.join(pdir, ".env")):
-    # Minimal .env lookup for subdir COMPOSE_FILE unit tests.
-    val = ""
-    for line in open(os.path.join(pdir, ".env"), encoding="utf-8"):
-        line = line.strip()
-        if line.startswith("COMPOSE_PROFILES="):
-            val = line.split("=", 1)[1].strip().strip('"').strip("'")
-elif os.path.isfile(os.path.join(d, "compose-profiles-env")):
-    val = open(os.path.join(d, "compose-profiles-env"), encoding="utf-8").read()
-elif os.path.isfile(os.path.join(d, "compose-environment")):
-    lines = open(os.path.join(d, "compose-environment"), encoding="utf-8").read().splitlines()
+d, first_file = sys.argv[1], sys.argv[2]
+
+def read_env_file(path):
+    out = {}
+    if not path or not os.path.isfile(path):
+        return out
+    lines = open(path, encoding="utf-8").read().splitlines()
     key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-    val = ""
     i = 0
     while i < len(lines):
-        if lines[i].startswith("COMPOSE_PROFILES="):
-            parts = [lines[i][len("COMPOSE_PROFILES="):]]
+        m = key_re.match(lines[i])
+        if m:
+            k, _, v = lines[i].partition("=")
+            parts = [v]
             i += 1
             while i < len(lines) and not key_re.match(lines[i]):
                 parts.append(lines[i])
                 i += 1
-            val = "\n".join(parts)
+            out[k] = "\n".join(parts).strip().strip('"').strip("'")
             continue
         i += 1
-else:
-    val = ""
-print(json.dumps({"services": {"_clanka_env_probe": {"environment": {"COMPOSE_PROFILES": val}}}}))
+    return out
+
+# Mirror Compose precedence: process env > root .env > first-file-dir .env >
+# test compose-environment fixture.
+root_env = read_env_file(os.path.join(os.getcwd(), ".env"))
+sub_env = {}
+if first_file:
+    fpath = first_file if os.path.isabs(first_file) else os.path.join(os.getcwd(), first_file)
+    sub_env = read_env_file(os.path.join(os.path.dirname(fpath), ".env"))
+fix_env = read_env_file(os.path.join(d, "compose-environment"))
+
+def get_val(key, unset_default=""):
+    if key in os.environ:
+        return os.environ[key]
+    if key in root_env:
+        return root_env[key]
+    if key in sub_env:
+        return sub_env[key]
+    if key == "COMPOSE_PROFILES" and os.path.isfile(os.path.join(d, "compose-profiles-env")):
+        return open(os.path.join(d, "compose-profiles-env"), encoding="utf-8").read()
+    if key in fix_env:
+        return fix_env[key]
+    return unset_default
+
+print(json.dumps({"services": {"_clanka_env_probe": {"environment": {
+    "COMPOSE_FILE": get_val("COMPOSE_FILE"),
+    "COMPOSE_PATH_SEPARATOR": get_val("COMPOSE_PATH_SEPARATOR"),
+    "COMPOSE_PROFILES": get_val("COMPOSE_PROFILES"),
+    "COMPOSE_PROFILES_SET": "1" if get_val("COMPOSE_PROFILES", None) is not None else "",
+}}}}))
 PY
 			else
 				cat "$dir/config.json" 2>/dev/null || echo '{"services":{}}'
@@ -1703,6 +1724,56 @@ YAML
 	grep -qE "^COMPOSE_FILE=${repo}/docker-compose\.yml:${repo}/docker-compose\.override\.yml:.*clanka-rollback-override" "$SCENARIO/recovery-up-env" &&
 		pass || fail "abort recovery must preserve implicit docker-compose.override.yml before image pins"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "implicit override abort must restore HEAD"; fi
+
+	# 9. Canonical override precedence: when BOTH compose.override.yml and
+	# compose.override.yaml exist, recovery must pick compose.override.yml
+	# (matching Compose 5.x's exact override precedence).
+	git -C "$repo" checkout -q main
+	printf 'services:\n  wakeword:\n    environment:\n      SRC: yml\n' >"$repo/compose.override.yml"
+	printf 'services:\n  wakeword:\n    environment:\n      SRC: yaml\n' >"$repo/compose.override.yaml"
+	git -C "$repo" add compose.override.yml compose.override.yaml
+	git -C "$repo" commit -qm "add both canonical compose override spellings"
+	before=$(git -C "$repo" rev-parse HEAD)
+	new_scenario
+	set_services assistant wakeword
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+	printf 'assistant\nwakeword\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_nonzero "aborted rollback with dual override files exits non-zero"
+	grep -qE "^COMPOSE_FILE=${repo}/docker-compose\.yml:${repo}/compose\.override\.yml:.*clanka-rollback-override" "$SCENARIO/recovery-up-env" &&
+		pass || fail "abort recovery must select compose.override.yml over compose.override.yaml"
+
+	# 10. Dotted source service (`tool.adapter`) with untagged image must not
+	# fail on invalid Bash identifier `CLANKA_TAG_TOOL.ADAPTER` during source
+	# inventory or abort recovery, and must still pin its immutable .Image ID.
+	git -C "$repo" checkout -q main
+	new_scenario
+	set_services assistant tool.adapter
+	printf 'clanka/assistant:%s\nmyreg/tool-adapter\n' "$short" >"$SCENARIO/images"
+	printf 'assistant\ntool.adapter\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-images" "$SCENARIO/container-image-ids"
+	printf 'myreg/tool-adapter\n' >"$SCENARIO/container-images/cid-tool.adapter"
+	printf 'sha256:7777777777777777777777777777777777777777777777777777777777777777\n' >"$SCENARIO/container-image-ids/cid-tool.adapter"
+	printf 'sha256:8888888888888888888888888888888888888888888888888888888888888888\n' >"$SCENARIO/container-image-ids/cid-assistant"
+	run_deploy "$repo" "$first"
+	assert_nonzero "aborted rollback with dotted service exits non-zero"
+	assert_calls_contains "dotted source service tool.adapter is recovered with --no-deps" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps tool.adapter"
+	grep -qF 'sha256:7777777777777777777777777777777777777777777777777777777777777777' "$SCENARIO/recovery-override-snapshot" &&
+		pass || fail "dotted source service must be pinned by immutable .Image ID"
+	assert_out_not_contains "dotted service does not trigger invalid identifier error" "not a valid identifier"
+
+	# Recovery must append its pin using the separator from the same dotenv file.
+	printf '.env\n' >>"$repo/.git/info/exclude"
+	printf 'COMPOSE_FILE=docker-compose.yml|docker-compose.voice.yml\nCOMPOSE_PATH_SEPARATOR=|\n' >"$repo/.env"
+	new_scenario
+	set_services assistant wakeword
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+	printf 'assistant\nwakeword\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed rollback with dotenv Compose files aborts"
+	grep -qF 'COMPOSE_FILE=docker-compose.yml|docker-compose.voice.yml|' "$SCENARIO/recovery-up-env" &&
+		pass || fail "abort recovery must preserve dotenv Compose files and their separator"
 }
 
 test_legacy_to_legacy_rollback_abort_restores_embed_before_assistant() {
@@ -1984,32 +2055,57 @@ YAML
 		else
 			fail "real Compose structured probe got '$resolved_profiles' instead of multiline spotify+lights"
 		fi
-		# Also verify subdirectory COMPOSE_FILE resolves the subdir's .env via
-		# --project-directory (both in deploy.sh enable_receiver and real Compose).
+		# Also verify real Docker Compose root .env vs sub/.env precedence via
+		# deploy.sh's exact 2-step resolve_compose_env_profiles logic:
+		# Case 1: exported COMPOSE_FILE=sub/compose.yaml, root .env=spotify,
+		# sub/.env=lights -> root .env wins ('spotify').
+		# Case 2: root .env sets a two-file COMPOSE_FILE (no
+		# COMPOSE_PROFILES), sub/.env=lights -> falls back to sub/.env ('lights').
+		# Case 3: root .env explicitly sets empty COMPOSE_PROFILES=,
+		# sub/.env=lights -> explicit empty wins ('').
 		mkdir -p "$probe_dir/sub"
+		printf 'services:\n  a:\n    image: alpine\n' >"$probe_dir/sub/compose.yaml"
 		printf 'COMPOSE_PROFILES=lights\n' >"$probe_dir/sub/.env"
-		printf 'services:\n  a:\n    image: alpine\n' >"$probe_dir/sub/docker-compose.yml"
-		local subdir_profiles
-		subdir_profiles="$(
-			env -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES COMPOSE_FILE="sub/docker-compose.yml" \
-				docker compose --project-directory "$probe_dir/sub" -f - config --format json 2>/dev/null <<'YAML' | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["services"]["_clanka_env_probe"]["environment"]["COMPOSE_PROFILES"])'
-services:
-  _clanka_env_probe:
-    image: scratch
-    environment:
-      COMPOSE_PROFILES: "${COMPOSE_PROFILES:-}"
-YAML
+		local helper_src prec_case1 prec_case2 prec_case3
+		helper_src="$(awk '/^json_probe_env_key\(\)/,/^array_contains\(\)/' "$REPO_ROOT/scripts/deploy.sh" | sed '$d')"
+		printf 'COMPOSE_PROFILES=spotify\n' >"$probe_dir/.env"
+		prec_case1="$(
+			cd "$probe_dir" && env -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES COMPOSE_FILE="sub/compose.yaml" \
+				bash -euo pipefail -c "die(){ echo \"\$*\" >&2; exit 1; }; $helper_src; resolve_compose_env_profiles"
 		)"
-		if [[ "$subdir_profiles" == "lights" ]]; then
+		if [[ "$prec_case1" == "spotify" ]]; then
 			pass
 		else
-			fail "real Compose subdir probe got '$subdir_profiles' instead of 'lights'"
+			fail "real Compose root-vs-subdir probe got '$prec_case1' instead of 'spotify'"
+		fi
+		printf 'services: {}\n' >"$probe_dir/sub/override.yaml"
+		printf 'COMPOSE_FILE=sub/compose.yaml|sub/override.yaml\nCOMPOSE_PATH_SEPARATOR=|\n' >"$probe_dir/.env"
+		prec_case2="$(
+			cd "$probe_dir" && env -u COMPOSE_PROFILES -u COMPOSE_FILE -u COMPOSE_ENV_FILES \
+				bash -euo pipefail -c "die(){ echo \"\$*\" >&2; exit 1; }; $helper_src; resolve_compose_env_profiles"
+		)"
+		if [[ "$prec_case2" == "lights" ]]; then
+			pass
+		else
+			fail "real Compose root-env-COMPOSE_FILE probe got '$prec_case2' instead of 'lights'"
+		fi
+		printf 'COMPOSE_PROFILES=\n' >"$probe_dir/.env"
+		prec_case3="$(
+			cd "$probe_dir" && env -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES COMPOSE_FILE="sub/compose.yaml" \
+				bash -euo pipefail -c "die(){ echo \"\$*\" >&2; exit 1; }; $helper_src; resolve_compose_env_profiles"
+		)"
+		if [[ "$prec_case3" == "" ]]; then
+			pass
+		else
+			fail "real Compose explicit-empty root .env probe got '$prec_case3' instead of ''"
 		fi
 		rm -rf "$probe_dir"
 	fi
 
-	# Case I: enable_receiver with COMPOSE_FILE in a subdirectory probes that
-	# subdirectory's project directory and preserves its .env lights profile.
+	# Case I: enable_receiver with COMPOSE_FILE in a subdirectory probes with
+	# `-f sub/docker-compose.yml -f -` and preserves sub/.env lights profile
+	# when root .env has no COMPOSE_PROFILES (and honours root .env first when
+	# both root .env and sub/.env define COMPOSE_PROFILES).
 	git -C "$repo" checkout -q main
 	cat >"$repo/scripts/smoke.sh" <<'EOF'
 #!/bin/sh
@@ -2019,7 +2115,7 @@ EOF
 	mkdir -p "$repo/sub"
 	printf 'services:\n  assistant:\n    image: clanka/assistant:${GIT_SHA:-dev}\n' >"$repo/sub/docker-compose.yml"
 	printf 'COMPOSE_PROFILES=lights\n' >"$repo/sub/.env"
-	printf 'sub/.env\n' >>"$repo/.gitignore"
+	printf 'sub/.env\n.env\n' >>"$repo/.gitignore"
 	git -C "$repo" add scripts/smoke.sh sub/docker-compose.yml .gitignore
 	git -C "$repo" commit -qm "add subdir compose file"
 	git -C "$repo" push -q origin main
@@ -2030,9 +2126,22 @@ EOF
 	printf 'clanka/voice:test\nclanka/lights:test\nclanka/soloist:test\n' >"$SCENARIO/images"
 	COMPOSE_FILE="sub/docker-compose.yml" run_deploy "$repo"
 	assert_status 0 "deploy with subdir COMPOSE_FILE succeeds"
-	grep -qxF -- "$repo/sub" "$SCENARIO/probe-project-dirs" &&
-		pass || fail "resolve_compose_env_profiles must pass subdir as --project-directory"
+	grep -qxF -- "sub/docker-compose.yml" "$SCENARIO/probe-first-files" &&
+		pass || fail "resolve_compose_env_profiles must pass effective COMPOSE_FILE ahead of -f -"
 	assert_env_contains "enable_receiver preserves subdir .env lights profile alongside spotify" "COMPOSE_PROFILES=lights,spotify"
+
+	# When root .env defines COMPOSE_PROFILES=hermes alongside sub/.env=lights,
+	# root .env must win (matching real Compose precedence).
+	printf 'COMPOSE_PROFILES=hermes\n' >"$repo/.env"
+	new_scenario
+	set_services voice lights soloist
+	: >"$SCENARIO/lights-profile-service"
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'clanka/voice:test\nclanka/soloist:test\n' >"$SCENARIO/images"
+	COMPOSE_FILE="sub/docker-compose.yml" run_deploy "$repo"
+	assert_status 0 "deploy with root .env + sub/.env succeeds"
+	assert_env_contains "root .env COMPOSE_PROFILES wins over sub/.env" "COMPOSE_PROFILES=hermes,spotify"
+	rm -f "$repo/.env"
 	git -C "$repo" checkout -q main
 }
 

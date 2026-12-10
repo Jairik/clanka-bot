@@ -109,6 +109,7 @@ ROLLBACK_ORIGINAL_REF=""
 ROLLBACK_ORIGINAL_SHA=""
 ROLLBACK_SOURCE_COMPOSE_FILE=""
 ROLLBACK_RECOVERY_BASE_FILES=""
+ROLLBACK_COMPOSE_PATH_SEPARATOR=":"
 ROLLBACK_ORIGINAL_PROFILES_SET=0
 ROLLBACK_ORIGINAL_PROFILES=""
 ROLLBACK_CALLER_PROFILES_SET=0
@@ -188,38 +189,19 @@ profiles_remove() {
 	printf '%s\n' "$out"
 }
 
-# Resolve the effective Compose project directory (dirname of the first file in
-# COMPOSE_FILE when set, else $ROOT) so Compose's implicit .env lookup matches
-# real Compose invocations even when COMPOSE_FILE points into a subdirectory.
-resolve_compose_project_dir() {
-	local sep="${COMPOSE_PATH_SEPARATOR:-:}" first="" item fpath
-	local -a files=()
-	if [[ -n "${COMPOSE_FILE:-}" ]]; then
-		IFS="$sep" read -r -a files <<<"$COMPOSE_FILE"
-		for item in "${files[@]}"; do
-			if [[ -n "$item" ]]; then
-				first="$item"
-				break
-			fi
-		done
-	fi
-	if [[ -n "$first" ]]; then
-		if [[ "$first" == /* ]]; then
-			fpath="$first"
-		else
-			fpath="$ROOT/$first"
-		fi
-		dirname -- "$fpath"
-	else
-		printf '%s\n' "$ROOT"
-	fi
+# Check whether a string is a valid Bash identifier (Compose allows dotted
+# service names like `tool.adapter`, which cannot be exported as CLANKA_TAG_*).
+is_valid_shell_var() {
+	[[ "${1:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
 }
 
 # Resolve Compose's implicit default file list in $ROOT when COMPOSE_FILE is
-# unset (matching Compose's standard base + override precedence order so abort
-# recovery preserves docker-compose.override.yml / compose.override.yaml).
+# unset (matching Compose 5.x's exact base + override precedence order:
+# compose.yaml > compose.yml > docker-compose.yml > docker-compose.yaml and
+# compose.override.yml > compose.override.yaml > docker-compose.override.yml >
+# docker-compose.override.yaml).
 resolve_default_compose_files() {
-	local sep="${COMPOSE_PATH_SEPARATOR:-:}" base="" override="" cand
+	local sep=$1 base="" override="" cand
 	for cand in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
 		if [[ -f "$ROOT/$cand" ]]; then
 			base="$ROOT/$cand"
@@ -227,7 +209,7 @@ resolve_default_compose_files() {
 		fi
 	done
 	[[ -n "$base" ]] || return 1
-	for cand in compose.override.yaml compose.override.yml docker-compose.override.yml docker-compose.override.yaml; do
+	for cand in compose.override.yml compose.override.yaml docker-compose.override.yml docker-compose.override.yaml; do
 		if [[ -f "$ROOT/$cand" ]]; then
 			override="$ROOT/$cand"
 			break
@@ -240,38 +222,72 @@ resolve_default_compose_files() {
 	fi
 }
 
-# Resolve Compose's effective COMPOSE_PROFILES through structured Compose JSON
-# interpolation (honouring process env, the effective project directory's .env,
-# COMPOSE_ENV_FILES, multiline values, and ignoring unrelated multiline
-# variables whose body contains `COMPOSE_PROFILES=`).
-resolve_compose_env_profiles() {
-	local proj_dir json val
-	proj_dir="$(resolve_compose_project_dir)"
-	if ! json="$(docker compose --project-directory "$proj_dir" -f - config --format json 2>/dev/null <<'YAML'
-services:
-  _clanka_env_probe:
-    image: scratch
-    environment:
-      COMPOSE_PROFILES: "${COMPOSE_PROFILES:-}"
-YAML
-	)"; then
-		die "cannot resolve Compose environment"
-	fi
-	val="$(python3 -I -c '
+json_probe_env_key() {
+	local key=$1
+	python3 -I -c '
 import json, sys
+key = sys.argv[1]
 try:
     cfg = json.load(sys.stdin)
     svc = (cfg.get("services") or {}).get("_clanka_env_probe") or {}
     env = svc.get("environment") or {}
-    val = env.get("COMPOSE_PROFILES")
+    val = env.get(key)
     if isinstance(val, str):
         sys.stdout.write(val)
     else:
         sys.exit(2)
 except Exception:
     sys.exit(1)
-' <<<"$json")" || die "cannot parse Compose environment JSON for COMPOSE_PROFILES"
-	printf '%s\n' "$val"
+' "$key"
+}
+
+# With no files this reads the root environment. Explicit -f can select the
+# first file's .env instead, so consult it only when the root value is absent.
+probe_compose_env() {
+	local json
+	if ! json="$(docker compose "$@" -f - config --format json 2>/dev/null <<'YAML'
+services:
+  _clanka_env_probe:
+    image: scratch
+    environment:
+      COMPOSE_FILE: "${COMPOSE_FILE:-}"
+      COMPOSE_PATH_SEPARATOR: "${COMPOSE_PATH_SEPARATOR:-}"
+      COMPOSE_PROFILES: "${COMPOSE_PROFILES:-}"
+      COMPOSE_PROFILES_SET: "${COMPOSE_PROFILES+1}"
+YAML
+	)"; then
+		die "cannot resolve Compose environment"
+	fi
+	printf '%s\n' "$json"
+}
+
+# Read only the interpolated profile value so multiline dotenv values cannot
+# be confused with separate variables.
+resolve_compose_env_profiles() {
+	local json root_profiles_set eff_file eff_sep item
+	local -a file_list=() f_args=()
+	json="$(probe_compose_env)" || return 1
+	root_profiles_set="$(json_probe_env_key COMPOSE_PROFILES_SET <<<"$json")" ||
+		die "cannot parse Compose environment JSON for profile presence"
+	if [[ "$root_profiles_set" == "1" ]]; then
+		json_probe_env_key COMPOSE_PROFILES <<<"$json" ||
+			die "cannot parse Compose environment JSON for COMPOSE_PROFILES"
+		return
+	fi
+	eff_file="$(json_probe_env_key COMPOSE_FILE <<<"$json")" ||
+		die "cannot parse Compose environment JSON for COMPOSE_FILE"
+	eff_sep="$(json_probe_env_key COMPOSE_PATH_SEPARATOR <<<"$json")" ||
+		die "cannot parse Compose environment JSON for COMPOSE_PATH_SEPARATOR"
+	IFS="${eff_sep:-:}" read -r -a file_list <<<"$eff_file"
+	for item in "${file_list[@]}"; do
+		[[ -n "$item" ]] || continue
+		f_args+=(-f "$item")
+	done
+	if ((${#f_args[@]} > 0)); then
+		json="$(probe_compose_env "${f_args[@]}")" || return 1
+	fi
+	json_probe_env_key COMPOSE_PROFILES <<<"$json" ||
+		die "cannot parse Compose environment JSON for COMPOSE_PROFILES"
 }
 
 array_contains() {
@@ -460,7 +476,7 @@ prepare_recovery_override() {
 apply_original_rollback_env() {
 	local var svc key base_files sep f fpath
 	local -a base_list=()
-	sep="${COMPOSE_PATH_SEPARATOR:-:}"
+	sep="$ROLLBACK_COMPOSE_PATH_SEPARATOR"
 	base_files="${ROLLBACK_RECOVERY_BASE_FILES:-${ROLLBACK_SOURCE_COMPOSE_FILE:-$ROOT/docker-compose.yml}}"
 	IFS="$sep" read -r -a base_list <<<"$base_files"
 	for f in "${base_list[@]}"; do
@@ -498,12 +514,15 @@ apply_original_rollback_env() {
 			key="${KEY_OF[$svc]:-}"
 			if [[ -n "$key" ]] && ! docker image inspect "clanka/$svc:key-$key" >/dev/null 2>&1; then
 				var="$(tag_var "$svc")"
-				unset "$var" || return 1
+				if is_valid_shell_var "$var"; then
+					unset "$var" || return 1
+				fi
 			fi
 		done
 	fi
 	for svc in "$@"; do
 		var="$(tag_var "$svc")"
+		is_valid_shell_var "$var" || continue
 		if [[ -n "${ROLLBACK_ORIGINAL_TAG[$svc]:-}" ]]; then
 			export "$var=${ROLLBACK_ORIGINAL_TAG[$svc]}" || return 1
 		elif [[ -z "${!var:-}" ]]; then
@@ -946,7 +965,9 @@ export_image_tags() {
 		[[ -n "$svc" && -n "$key" ]] || continue
 		KEY_OF[$svc]=$key
 		var="$(tag_var "$svc")"
-		export "$var=key-$key"
+		if is_valid_shell_var "$var"; then
+			export "$var=key-$key"
+		fi
 	done <<<"$keys_out"
 }
 
@@ -1180,36 +1201,35 @@ main() {
 		# `COMPOSE_PROFILES=lights` for that command only, preserve both for
 		# source inventory, compatible targets, and abort recovery without
 		# masking unrelated profiles (e.g. `spotify`) from `.env`.
-		local voice_cids lights_cids core_cids core_cfg compose_sep
-		compose_sep="${COMPOSE_PATH_SEPARATOR:-:}"
-		if [[ -n "${COMPOSE_FILE:-}" ]]; then
-			ROLLBACK_SOURCE_COMPOSE_FILE="$COMPOSE_FILE"
-			ROLLBACK_RECOVERY_BASE_FILES="$COMPOSE_FILE"
-		else
-			ROLLBACK_SOURCE_COMPOSE_FILE=""
-			if [[ -f "$ROOT/docker-compose.voice.yml" ]]; then
-				voice_cids="$(project_service_cids voice)" ||
-					die "cannot inspect running voice container before rollback"
-				if [[ -n "$voice_cids" ]]; then
-					ROLLBACK_SOURCE_COMPOSE_FILE="$ROOT/docker-compose.yml${compose_sep}$ROOT/docker-compose.voice.yml"
-				else
-					core_cids="$(project_service_cids core)" ||
-						die "cannot inspect running core container before rollback"
-					if [[ -n "$core_cids" ]]; then
-						core_cfg="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "${core_cids%%$'\n'*}" 2>/dev/null || true)"
-						if [[ "$core_cfg" == *docker-compose.voice.yml* ]]; then
-							ROLLBACK_SOURCE_COMPOSE_FILE="$ROOT/docker-compose.yml${compose_sep}$ROOT/docker-compose.voice.yml"
-						fi
+		local voice_cids lights_cids core_cids core_cfg compose_sep root_env_json
+		root_env_json="$(probe_compose_env)"
+		ROLLBACK_SOURCE_COMPOSE_FILE="$(json_probe_env_key COMPOSE_FILE <<<"$root_env_json")" ||
+			die "cannot parse Compose environment JSON for COMPOSE_FILE"
+		compose_sep="$(json_probe_env_key COMPOSE_PATH_SEPARATOR <<<"$root_env_json")" ||
+			die "cannot parse Compose environment JSON for COMPOSE_PATH_SEPARATOR"
+		ROLLBACK_COMPOSE_PATH_SEPARATOR="${compose_sep:-:}"
+		if [[ -z "$ROLLBACK_SOURCE_COMPOSE_FILE" && -f "$ROOT/docker-compose.voice.yml" ]]; then
+			voice_cids="$(project_service_cids voice)" ||
+				die "cannot inspect running voice container before rollback"
+			if [[ -n "$voice_cids" ]]; then
+				ROLLBACK_SOURCE_COMPOSE_FILE="$ROOT/docker-compose.yml${ROLLBACK_COMPOSE_PATH_SEPARATOR}$ROOT/docker-compose.voice.yml"
+			else
+				core_cids="$(project_service_cids core)" ||
+					die "cannot inspect running core container before rollback"
+				if [[ -n "$core_cids" ]]; then
+					core_cfg="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "${core_cids%%$'\n'*}" 2>/dev/null || true)"
+					if [[ "$core_cfg" == *docker-compose.voice.yml* ]]; then
+						ROLLBACK_SOURCE_COMPOSE_FILE="$ROOT/docker-compose.yml${ROLLBACK_COMPOSE_PATH_SEPARATOR}$ROOT/docker-compose.voice.yml"
 					fi
 				fi
 			fi
-			if [[ -n "$ROLLBACK_SOURCE_COMPOSE_FILE" ]]; then
-				ROLLBACK_RECOVERY_BASE_FILES="$ROLLBACK_SOURCE_COMPOSE_FILE"
-				export COMPOSE_FILE="$ROLLBACK_SOURCE_COMPOSE_FILE"
-			else
-				ROLLBACK_RECOVERY_BASE_FILES="$(resolve_default_compose_files)" ||
-					die "cannot locate default Compose file before rollback"
-			fi
+		fi
+		if [[ -n "$ROLLBACK_SOURCE_COMPOSE_FILE" ]]; then
+			ROLLBACK_RECOVERY_BASE_FILES="$ROLLBACK_SOURCE_COMPOSE_FILE"
+			export COMPOSE_FILE="$ROLLBACK_SOURCE_COMPOSE_FILE"
+		else
+			ROLLBACK_RECOVERY_BASE_FILES="$(resolve_default_compose_files "$ROLLBACK_COMPOSE_PATH_SEPARATOR")" ||
+				die "cannot locate default Compose file before rollback"
 		fi
 		if ((ROLLBACK_CALLER_PROFILES_SET == 1)); then
 			ROLLBACK_EFFECTIVE_PROFILES="$ROLLBACK_CALLER_PROFILES"
@@ -1264,7 +1284,7 @@ main() {
 				capture_rollback_service_image "$dep_svc" "$running_cid"
 				if [[ -z "${ROLLBACK_ORIGINAL_TAG[$dep_svc]:-}" ]]; then
 					tag_env="$(tag_var "$dep_svc")"
-					if [[ -n "${!tag_env:-}" ]]; then
+					if is_valid_shell_var "$tag_env" && [[ -n "${!tag_env:-}" ]]; then
 						ROLLBACK_ORIGINAL_TAG[$dep_svc]="${!tag_env}"
 					fi
 				fi
@@ -1290,7 +1310,7 @@ main() {
 			fi
 			if [[ -z "${ROLLBACK_ORIGINAL_TAG[$dep_svc]:-}" ]]; then
 				tag_env="$(tag_var "$dep_svc")"
-				if [[ -n "${!tag_env:-}" ]]; then
+				if is_valid_shell_var "$tag_env" && [[ -n "${!tag_env:-}" ]]; then
 					ROLLBACK_ORIGINAL_TAG[$dep_svc]="${!tag_env}"
 				fi
 			fi
@@ -1303,7 +1323,7 @@ main() {
 		# generation voice rollback), and drop it cleanly when rolling back to
 		# a legacy commit whose tree predates the overlay.
 		if [[ -n "$ROLLBACK_SOURCE_COMPOSE_FILE" ]]; then
-			local sep="${COMPOSE_PATH_SEPARATOR:-:}" target_files="" f fpath
+			local sep="$ROLLBACK_COMPOSE_PATH_SEPARATOR" target_files="" f fpath
 			local -a src_file_list=()
 			IFS="$sep" read -r -a src_file_list <<<"$ROLLBACK_SOURCE_COMPOSE_FILE"
 			for f in "${src_file_list[@]}"; do

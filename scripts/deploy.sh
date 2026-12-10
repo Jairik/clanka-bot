@@ -28,6 +28,7 @@ HEALTH_TIMEOUT="${DEPLOY_HEALTH_TIMEOUT:-180}"
 POLL_INTERVAL="${DEPLOY_POLL_INTERVAL:-2}"
 # A crash-loop (`exited`/`dead`) is a real failure and is never within grace.
 COLD_START_GRACE="${DEPLOY_COLD_START_GRACE:-150}"
+AUDIO_OWNER_SCOPE="${DEPLOY_AUDIO_OWNER_SCOPE:-host}"
 # Where .github/workflows/images.yml publishes <service>:key-<key>. Empty
 # builds every image on this host, as before CI published them.
 REGISTRY="${DEPLOY_REGISTRY-ghcr.io/jairik/clanka-bot}"
@@ -88,17 +89,21 @@ EOF
 # A rollback checks out a detached commit before it can read that commit's
 # Compose file. While ROLLBACK_PENDING is 1 (through `up`, health and smoke),
 # the stopped staged audio containers stay preserved (`--remove-orphans=false`,
-# overriding any COMPOSE_REMOVE_ORPHANS=1). Before checkout, rollback captures
-# the original services, Compose profiles, running audio owners, and their
-# actual local image tags. On abort, the original Git ref and Compose inputs
-# are restored, any newly started legacy assistant is stopped first so two
-# owners never fight over Pulse/BlueZ, shared dependency services are restored
-# with `--pull never` and verified ready, and the original audio owners are
-# restarted (or reconciled back to their original images). Only after health
-# and a real (non-skipped) smoke pass are orphans pruned and ROLLBACK_PENDING
-# cleared.
+# overriding any COMPOSE_REMOVE_ORPHANS=1). Before checkout, rollback resolves
+# the active Compose project and source file set (including the voice staging
+# overlay when active), captures the original services, Compose profiles,
+# running audio owners, and each running container's immutable `.Image` ID. On
+# abort, the original Git ref, Compose files and profiles are restored, any
+# newly started legacy assistant in this project is stopped first so two owners
+# never fight over Pulse/BlueZ, shared dependency services are restored with
+# `--pull never` using an ephemeral override pinning the immutable image IDs
+# and verified ready, and the original audio owners are restarted or reconciled.
+# Only after health and a real (non-skipped) smoke pass are orphans pruned and
+# ROLLBACK_PENDING cleared.
+ROLLBACK_PROJECT=""
 ROLLBACK_ORIGINAL_REF=""
 ROLLBACK_ORIGINAL_SHA=""
+ROLLBACK_SOURCE_COMPOSE_FILE=""
 ROLLBACK_ORIGINAL_PROFILES_SET=0
 ROLLBACK_ORIGINAL_PROFILES=""
 ROLLBACK_ORIGINAL_GIT_SHA_SET=0
@@ -106,17 +111,55 @@ ROLLBACK_ORIGINAL_GIT_SHA=""
 ROLLBACK_PENDING=0
 ROLLBACK_UP_ATTEMPTED=0
 ROLLBACK_ASSISTANT_PREEXISTING=0
+ROLLBACK_RECOVERY_OVERRIDE=""
 ROLLBACK_ORIGINAL_DEPS=()
 ROLLBACK_ORIGINAL_RUNNING_OWNERS=()
 ROLLBACK_STOPPED_CONTAINERS=()
 declare -A ROLLBACK_ORIGINAL_TAG=()
+declare -A ROLLBACK_ORIGINAL_IMAGE_ID=()
+
+# Resolve the Compose project name that owns this checkout so inventory, stops,
+# and abort recovery touch only this project's containers (never a neighboring
+# Compose project on the same Docker host).
+resolve_rollback_project() {
+	if [[ -n "${COMPOSE_PROJECT_NAME:-}" ]]; then
+		ROLLBACK_PROJECT="$COMPOSE_PROJECT_NAME"
+		return 0
+	fi
+	local json name=""
+	if json="$(docker compose config --format json 2>/dev/null)"; then
+		name="$(python3 -I -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("name") or "")
+except Exception:
+    pass' <<<"$json" 2>/dev/null || true)"
+	fi
+	if [[ -n "$name" ]]; then
+		ROLLBACK_PROJECT="$name"
+	else
+		ROLLBACK_PROJECT="$(basename "$ROOT" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
+	fi
+	[[ -n "$ROLLBACK_PROJECT" ]] || die "cannot determine Compose project name before rollback"
+}
+
+# Running container IDs for $svc scoped strictly to $ROLLBACK_PROJECT.
+project_service_cids() {
+	local svc=$1
+	docker ps -q \
+		--filter "label=com.docker.compose.project=$ROLLBACK_PROJECT" \
+		--filter "label=com.docker.compose.service=$svc" 2>/dev/null
+}
 
 # Fail closed when the probe fails: assume the assistant is (or may be) running
 # and leave the stopped owners stopped rather than start a competing audio
 # owner.
 assistant_container_present() {
 	local out
-	if ! out="$(docker ps -q --filter label=com.docker.compose.service=assistant 2>/dev/null)"; then
+	if [[ -n "$ROLLBACK_PROJECT" ]]; then
+		if ! out="$(project_service_cids assistant)"; then
+			return 0
+		fi
+	elif ! out="$(docker ps -q --filter label=com.docker.compose.service=assistant 2>/dev/null)"; then
 		return 0
 	fi
 	[[ -n "$out" ]]
@@ -177,10 +220,39 @@ wait_for_recovered_services() {
 	done
 }
 
-# Restore the original Compose profiles, GIT_SHA, and actual local image tags
-# captured before rollback so recovery reuses what was running with --pull never.
+# Write a temporary Compose override pinning the exact immutable `.Image` IDs
+# captured before rollback so a rebuilt/moved mutable tag (such as :dev) cannot
+# substitute different image contents on abort recovery.
+prepare_recovery_override() {
+	local svc has_pins=0
+	if [[ -n "$ROLLBACK_RECOVERY_OVERRIDE" ]]; then
+		rm -f -- "$ROLLBACK_RECOVERY_OVERRIDE" 2>/dev/null || true
+		ROLLBACK_RECOVERY_OVERRIDE=""
+	fi
+	for svc in "$@"; do
+		if [[ -n "${ROLLBACK_ORIGINAL_IMAGE_ID[$svc]:-}" ]]; then
+			has_pins=1
+			break
+		fi
+	done
+	((has_pins == 1)) || return 0
+	ROLLBACK_RECOVERY_OVERRIDE="$(mktemp "${TMPDIR:-/tmp}/clanka-rollback-override.XXXXXX.yml")" || return 1
+	{
+		printf 'services:\n'
+		for svc in "$@"; do
+			if [[ -n "${ROLLBACK_ORIGINAL_IMAGE_ID[$svc]:-}" ]]; then
+				printf '  %s:\n' "$svc"
+				printf '    image: "%s"\n' "${ROLLBACK_ORIGINAL_IMAGE_ID[$svc]}"
+			fi
+		done
+	} >"$ROLLBACK_RECOVERY_OVERRIDE"
+}
+
+# Restore the original Compose files, profiles, GIT_SHA, and captured image
+# pins/tags before rollback recovery so Compose replays the exact source stack
+# with --pull never.
 apply_original_rollback_env() {
-	local var svc key
+	local var svc key base_files
 	if ((ROLLBACK_ORIGINAL_PROFILES_SET == 1)); then
 		export COMPOSE_PROFILES="$ROLLBACK_ORIGINAL_PROFILES"
 	else
@@ -218,14 +290,28 @@ apply_original_rollback_env() {
 			fi
 		fi
 	done
+	if prepare_recovery_override "$@"; then
+		if [[ -n "$ROLLBACK_RECOVERY_OVERRIDE" ]]; then
+			base_files="${ROLLBACK_SOURCE_COMPOSE_FILE:-$ROOT/docker-compose.yml}"
+			export COMPOSE_FILE="${base_files}:${ROLLBACK_RECOVERY_OVERRIDE}"
+		elif [[ -n "$ROLLBACK_SOURCE_COMPOSE_FILE" ]]; then
+			export COMPOSE_FILE="$ROLLBACK_SOURCE_COMPOSE_FILE"
+		else
+			unset COMPOSE_FILE
+		fi
+	elif [[ -n "$ROLLBACK_SOURCE_COMPOSE_FILE" ]]; then
+		export COMPOSE_FILE="$ROLLBACK_SOURCE_COMPOSE_FILE"
+	else
+		unset COMPOSE_FILE
+	fi
 }
 
 # Reapply the original generation's shared dependency services (model services,
 # core, web-search) onto their original networks (e.g. voice-models) using their
-# actual local images and verify readiness before bringing audio owners back.
+# pinned immutable image IDs and verify readiness before bringing audio owners back.
 restore_staged_dependencies() {
 	((ROLLBACK_UP_ATTEMPTED == 1 && ${#ROLLBACK_ORIGINAL_DEPS[@]} > 0)) || return 0
-	apply_original_rollback_env "${ROLLBACK_ORIGINAL_DEPS[@]}" "${ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]}"
+	apply_original_rollback_env "${ROLLBACK_ORIGINAL_DEPS[@]}"
 	if ! docker compose up -d --no-build --pull never --remove-orphans=false --no-deps "${ROLLBACK_ORIGINAL_DEPS[@]}" >/dev/null 2>&1; then
 		warn "could not restore original dependency services (${ROLLBACK_ORIGINAL_DEPS[*]}) after the aborted rollback"
 		return 1
@@ -240,10 +326,11 @@ restore_staged_dependencies() {
 restart_rollback_stopped_containers() {
 	local id assistant_ids assistant_clear=1 deps_ok=1
 	if ((ROLLBACK_UP_ATTEMPTED == 1 && ROLLBACK_ASSISTANT_PREEXISTING == 0)); then
-		# Any assistant container running now was started by this aborted
-		# rollback. Stop it even when no staged audio owner was running, and
-		# fail closed before restarting staged owners if stopping it fails.
-		if ! assistant_ids="$(docker ps -q --filter label=com.docker.compose.service=assistant 2>/dev/null)"; then
+		# Any assistant container running now in THIS project was started by
+		# this aborted rollback. Stop it even when no staged audio owner was
+		# running, and fail closed before restarting staged owners if stopping
+		# it fails.
+		if ! assistant_ids="$(project_service_cids assistant)"; then
 			warn "cannot inspect the legacy assistant; not restarting the audio owners the aborted rollback stopped"
 			assistant_clear=0
 		elif [[ -n "$assistant_ids" ]]; then
@@ -290,9 +377,9 @@ restart_rollback_stopped_containers() {
 	# Same-generation voice rollback (where the target also selected voice and
 	# provisional `up` may have replaced voice/lights with the rejected target
 	# image): reconcile the previously running audio owners back to their
-	# original images and verify readiness.
+	# pinned original images and verify readiness.
 	if ((ROLLBACK_UP_ATTEMPTED == 1 && ${#ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]} > 0)); then
-		apply_original_rollback_env "${ROLLBACK_ORIGINAL_DEPS[@]}" "${ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]}"
+		apply_original_rollback_env "${ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]}"
 		if ! docker compose up -d --no-build --pull never --remove-orphans=false --no-deps "${ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]}" >/dev/null 2>&1; then
 			warn "could not reconcile original audio owners (${ROLLBACK_ORIGINAL_RUNNING_OWNERS[*]}) after the aborted rollback"
 			return 0
@@ -305,13 +392,16 @@ restart_rollback_stopped_containers() {
 
 restore_rollback_head() {
 	local status=$?
-	if ((status == 0 || ROLLBACK_PENDING != 1)) || [[ -z "$ROLLBACK_ORIGINAL_REF" ]]; then
-		return 0
+	if ((status != 0 && ROLLBACK_PENDING == 1)) && [[ -n "$ROLLBACK_ORIGINAL_REF" ]]; then
+		if git checkout --quiet "$ROLLBACK_ORIGINAL_REF" 2>/dev/null; then
+			restart_rollback_stopped_containers
+		else
+			warn "could not restore $ROLLBACK_ORIGINAL_REF after the aborted rollback"
+		fi
 	fi
-	if git checkout --quiet "$ROLLBACK_ORIGINAL_REF" 2>/dev/null; then
-		restart_rollback_stopped_containers
-	else
-		warn "could not restore $ROLLBACK_ORIGINAL_REF after the aborted rollback"
+	if [[ -n "$ROLLBACK_RECOVERY_OVERRIDE" ]]; then
+		rm -f -- "$ROLLBACK_RECOVERY_OVERRIDE" 2>/dev/null || true
+		ROLLBACK_RECOVERY_OVERRIDE=""
 	fi
 }
 trap restore_rollback_head EXIT
@@ -532,8 +622,14 @@ tag_var() {
 ensure_one_audio_owner() {
 	local active running
 	active="$(docker compose config --services 2>/dev/null)" || die "cannot resolve audio owners from Compose"
-	running="$(docker ps --filter label=com.docker.compose.service --format '{{.Label "com.docker.compose.service"}}')" ||
-		die "cannot inspect running audio owners"
+	if [[ "$AUDIO_OWNER_SCOPE" == "project" ]]; then
+		[[ -n "$ROLLBACK_PROJECT" ]] || resolve_rollback_project
+		running="$(docker ps --filter "label=com.docker.compose.project=$ROLLBACK_PROJECT" --filter label=com.docker.compose.service --format '{{.Label "com.docker.compose.service"}}')" ||
+			die "cannot inspect running audio owners"
+	else
+		running="$(docker ps --filter label=com.docker.compose.service --format '{{.Label "com.docker.compose.service"}}')" ||
+			die "cannot inspect running audio owners"
+	fi
 	if grep -qx assistant <<<"$active" && grep -qx voice <<<"$active"; then
 		die "assistant and voice are both active; stop one audio owner (use docker-compose.voice.yml for voice staging)"
 	fi
@@ -636,20 +732,32 @@ prepare_images() {
 
 # A rollback to the legacy assistant generation must not start it beside a
 # staged voice bridge or lights service: both own Pulse/BlueZ, and `up
-# --remove-orphans` would otherwise fight over the devices. Stop the staged
-# containers first when the target Compose file defines the legacy assistant
-# and does not itself select voice. Every id is recorded before the stop so an
-# aborted rollback can start it again (see restore_rollback_head).
+# --remove-orphans` would otherwise fight over the devices. First refuse if a
+# DIFFERENT Compose project owns voice or lights (never stop another project's
+# containers), then stop only THIS project's staged containers when the target
+# Compose file defines assistant and does not select voice. Every id is
+# recorded before the stop so an aborted rollback can start it again.
 stop_staged_audio_owners() {
-	local active svc ids one
+	local active svc ids one projects proj
 	active="$(docker compose config --services 2>/dev/null)" ||
 		die "cannot resolve the rollback services"
 	grep -qx assistant <<<"$active" || return 0
 	if grep -qx voice <<<"$active"; then
 		return 0
 	fi
+	if [[ "$AUDIO_OWNER_SCOPE" == "host" ]]; then
+		for svc in voice lights; do
+			projects="$(docker ps --filter "label=com.docker.compose.service=$svc" \
+				--format '{{.Label "com.docker.compose.project"}}' 2>/dev/null)" ||
+				die "cannot inspect running $svc containers"
+			while IFS= read -r proj; do
+				[[ -n "$proj" && "$proj" != "$ROLLBACK_PROJECT" ]] &&
+					die "another Compose project ($proj) owns $svc; stop it before rolling back"
+			done <<<"$projects"
+		done
+	fi
 	for svc in voice lights; do
-		ids="$(docker ps -q --filter "label=com.docker.compose.service=$svc" 2>/dev/null)" ||
+		ids="$(project_service_cids "$svc")" ||
 			die "cannot inspect running $svc containers"
 		[[ -n "$ids" ]] || continue
 		log "stopping staged $svc before the rollback"
@@ -729,6 +837,10 @@ main() {
 		die "DEPLOY_POLL_INTERVAL must be a number of seconds"
 	[[ "$COLD_START_GRACE" =~ ^[0-9]+$ ]] ||
 		die "DEPLOY_COLD_START_GRACE must be a whole number of seconds"
+	case "$AUDIO_OWNER_SCOPE" in
+	host | project) ;;
+	*) die "DEPLOY_AUDIO_OWNER_SCOPE must be 'host' or 'project', got '$AUDIO_OWNER_SCOPE'" ;;
+	esac
 
 	# Preflight the host Pulse socket before any build/start. A missing socket
 	# only warns: a failed deploy leaves the old stack, but a deaf assistant is
@@ -786,10 +898,40 @@ main() {
 			ROLLBACK_ORIGINAL_GIT_SHA_SET=0
 			ROLLBACK_ORIGINAL_GIT_SHA=""
 		fi
+		resolve_rollback_project
+		# Detect the active source Compose file set before checkout. When voice
+		# staging started with docker-compose.voice.yml (without COMPOSE_FILE
+		# exported to deploy.sh), preserve the overlay for source inventory,
+		# same-generation targets, and abort recovery.
+		local voice_cids core_cids core_cfg
+		if [[ -n "${COMPOSE_FILE:-}" ]]; then
+			ROLLBACK_SOURCE_COMPOSE_FILE="$COMPOSE_FILE"
+		else
+			ROLLBACK_SOURCE_COMPOSE_FILE=""
+			if [[ -f "$ROOT/docker-compose.voice.yml" ]]; then
+				voice_cids="$(project_service_cids voice)" ||
+					die "cannot inspect running voice container before rollback"
+				if [[ -n "$voice_cids" ]]; then
+					ROLLBACK_SOURCE_COMPOSE_FILE="$ROOT/docker-compose.yml:$ROOT/docker-compose.voice.yml"
+				else
+					core_cids="$(project_service_cids core)" ||
+						die "cannot inspect running core container before rollback"
+					if [[ -n "$core_cids" ]]; then
+						core_cfg="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "${core_cids%%$'\n'*}" 2>/dev/null || true)"
+						if [[ "$core_cfg" == *docker-compose.voice.yml* ]]; then
+							ROLLBACK_SOURCE_COMPOSE_FILE="$ROOT/docker-compose.yml:$ROOT/docker-compose.voice.yml"
+						fi
+					fi
+				fi
+			fi
+			if [[ -n "$ROLLBACK_SOURCE_COMPOSE_FILE" ]]; then
+				export COMPOSE_FILE="$ROLLBACK_SOURCE_COMPOSE_FILE"
+			fi
+		fi
 		# Require a valid pre-rollback service inventory before checking out
 		# or stopping any audio owner so an unreadable Compose config cannot
 		# bypass dependency recovery on abort.
-		local orig_services dep_svc running_cids running_cid running_img tag_env
+		local orig_services dep_svc running_cids running_cid running_img_id running_img tag_env
 		orig_services="$(docker compose config --services 2>/dev/null)" ||
 			die "cannot resolve current services before rollback"
 		[[ -n "$orig_services" ]] ||
@@ -797,23 +939,38 @@ main() {
 		ROLLBACK_ORIGINAL_DEPS=()
 		ROLLBACK_ORIGINAL_RUNNING_OWNERS=()
 		ROLLBACK_ORIGINAL_TAG=()
+		ROLLBACK_ORIGINAL_IMAGE_ID=()
 		for dep_svc in wakeword stt tts core web-search; do
 			if grep -qx "$dep_svc" <<<"$orig_services"; then
 				ROLLBACK_ORIGINAL_DEPS+=("$dep_svc")
 			fi
 		done
 		for dep_svc in "${ROLLBACK_ORIGINAL_DEPS[@]}" voice lights; do
-			running_cids="$(docker ps -q --filter "label=com.docker.compose.service=$dep_svc" 2>/dev/null)" ||
+			running_cids="$(project_service_cids "$dep_svc")" ||
 				die "cannot inspect running $dep_svc container before rollback"
 			running_cid="${running_cids%%$'\n'*}"
 			if [[ -n "$running_cid" ]]; then
 				if [[ "$dep_svc" == "voice" || "$dep_svc" == "lights" ]]; then
 					ROLLBACK_ORIGINAL_RUNNING_OWNERS+=("$dep_svc")
 				fi
+				# Capture the running container's immutable `.Image` ID so a
+				# rebuilt/moved mutable tag (like :dev) cannot substitute
+				# different image contents during abort recovery.
+				running_img_id="$(docker inspect -f '{{.Image}}' "$running_cid" 2>/dev/null)" ||
+					die "cannot inspect running image ID for $dep_svc before rollback"
+				[[ -n "$running_img_id" ]] ||
+					die "empty running image ID for $dep_svc before rollback"
+				if [[ "$running_img_id" == sha256:* ]]; then
+					docker image inspect "$running_img_id" >/dev/null 2>&1 ||
+						die "running image ID $running_img_id for $dep_svc is not available locally for rollback recovery"
+					ROLLBACK_ORIGINAL_IMAGE_ID[$dep_svc]="$running_img_id"
+				fi
 				running_img="$(docker inspect -f '{{.Config.Image}}' "$running_cid" 2>/dev/null || true)"
 				if [[ "$running_img" == *:* && "$running_img" != *" "* ]]; then
-					docker image inspect "$running_img" >/dev/null 2>&1 ||
-						die "running image $running_img for $dep_svc is not available locally for rollback recovery"
+					if [[ -z "${ROLLBACK_ORIGINAL_IMAGE_ID[$dep_svc]:-}" ]]; then
+						docker image inspect "$running_img" >/dev/null 2>&1 ||
+							die "running image $running_img for $dep_svc is not available locally for rollback recovery"
+					fi
 					ROLLBACK_ORIGINAL_TAG[$dep_svc]="${running_img##*:}"
 				fi
 			fi
@@ -827,6 +984,32 @@ main() {
 		git checkout --quiet --detach "$requested" ||
 			die "could not check out $requested"
 		ROLLBACK_PENDING=1
+		# Resolve target Compose files independently of the source commit: keep
+		# docker-compose.voice.yml when the target revision has it (same-
+		# generation voice rollback), and drop it cleanly when rolling back to
+		# a legacy commit whose tree predates the overlay.
+		if [[ -n "$ROLLBACK_SOURCE_COMPOSE_FILE" ]]; then
+			local sep="${COMPOSE_PATH_SEPARATOR:-:}" target_files="" f fpath
+			local -a src_file_list=()
+			IFS="$sep" read -r -a src_file_list <<<"$ROLLBACK_SOURCE_COMPOSE_FILE"
+			for f in "${src_file_list[@]}"; do
+				[[ -n "$f" ]] || continue
+				if [[ "$f" == /* ]]; then
+					fpath="$f"
+				else
+					fpath="$ROOT/$f"
+				fi
+				if [[ -f "$fpath" ]]; then
+					target_files="${target_files:+${target_files}${sep}}$f"
+				elif [[ "$(basename "$fpath")" == "docker-compose.voice.yml" ]]; then
+					continue
+				else
+					die "Compose file not found at $requested: $f"
+				fi
+			done
+			[[ -n "$target_files" ]] || die "no valid Compose file resolved at $requested"
+			export COMPOSE_FILE="$target_files"
+		fi
 		full_sha="$(git rev-parse HEAD)"
 		sha="$(git rev-parse --short HEAD)"
 		export GIT_SHA="$sha"
@@ -865,10 +1048,10 @@ main() {
 
 		# The newer generation's staged audio owners must release Pulse/BlueZ
 		# before the legacy assistant starts. Probe whether assistant is already
-		# running first, and fail closed before stopping anything if the probe
-		# fails so an indeterminate preflight can never suppress abort recovery.
+		# running in THIS project first, and fail closed before stopping
+		# anything if the probe fails.
 		local preexisting_assistant=""
-		if ! preexisting_assistant="$(docker ps -q --filter label=com.docker.compose.service=assistant 2>/dev/null)"; then
+		if ! preexisting_assistant="$(project_service_cids assistant)"; then
 			die "cannot inspect running assistant containers before rollback"
 		fi
 		if [[ -n "$preexisting_assistant" ]]; then

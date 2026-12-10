@@ -71,6 +71,14 @@ cleanup() {
 	if [[ -n "${XGEN_REPO:-}" && -d "${XGEN_REPO:-}" && -n "${XGEN_PROJECT:-}" ]]; then
 		docker compose --project-name "$XGEN_PROJECT" -f "$XGEN_REPO/docker-compose.yml" \
 			--profile '*' down --remove-orphans -v >/dev/null 2>&1 || true
+		if [[ -f "$XGEN_REPO/docker-compose.voice.yml" ]]; then
+			docker compose --project-name "$XGEN_PROJECT" -f "$XGEN_REPO/docker-compose.yml" \
+				-f "$XGEN_REPO/docker-compose.voice.yml" --profile '*' down --remove-orphans -v >/dev/null 2>&1 || true
+		fi
+	fi
+	if [[ -n "${XGEN_FOREIGN_DIR:-}" && -d "${XGEN_FOREIGN_DIR:-}" && -n "${XGEN_FOREIGN_PROJECT:-}" ]]; then
+		docker compose --project-name "$XGEN_FOREIGN_PROJECT" -f "$XGEN_FOREIGN_DIR/docker-compose.yml" \
+			--profile '*' down --remove-orphans -v >/dev/null 2>&1 || true
 	fi
 	compose --profile '*' down --remove-orphans >/dev/null 2>&1 || true
 	docker volume rm "${PROJECT}_hermes-home" "${PROJECT}_hermes-workspace" \
@@ -429,17 +437,25 @@ PY
 pass "voice container serves container-loopback /busy via docker exec with zero host ports on internal networks"
 
 # 7. Real cross-generation rollback abort rehearsal: run the real deploy.sh
-# from a staged voice generation toward a legacy generation whose smoke
-# silently skips, under COMPOSE_REMOVE_ORPHANS=1, with only a local staged tag
-# (no :<staged-sha> images). Prove abort restores Git HEAD, stops the newly
-# started legacy assistant, reattaches wakeword onto voice-models using the
-# captured local tag with --pull never, and brings back the preserved voice
-# container connected to wakeword.
+# (bare, without COMPOSE_FILE set) from a staged voice generation started with
+# the documented two-file overlay (docker-compose.yml + docker-compose.voice.yml)
+# toward a legacy generation (no overlay, silent-skip smoke), under
+# COMPOSE_REMOVE_ORPHANS=1, with a neighboring foreign Compose project running
+# its own wakeword AND with the mutable local wakeword tag moved to a DIFFERENT
+# image after startup. Prove abort:
+#   - refuses the silent smoke skip,
+#   - survives COMPOSE_REMOVE_ORPHANS=1 and stops the newly started assistant,
+#   - restores wakeword onto voice-models using the original immutable .Image ID
+#     (NOT the moved mutable tag!),
+#   - recovers the preserved voice container connected to wakeword and /busy,
+#   - leaves the neighboring foreign project's container untouched and running.
 compose --profile '*' down --remove-orphans >/dev/null 2>&1 || true
 XGEN_PROJECT="${PROJECT}-xgen"
+XGEN_FOREIGN_PROJECT="${PROJECT}-xgen-foreign"
 XGEN_REPO="$WORK/xgen-repo"
+XGEN_FOREIGN_DIR="$WORK/xgen-foreign"
 XGEN_DEV_TAG="t06-xgen-${RANDOM}"
-mkdir -p "$XGEN_REPO/scripts"
+mkdir -p "$XGEN_REPO/scripts" "$XGEN_FOREIGN_DIR"
 git -C "$XGEN_REPO" init -q -b main
 git -C "$XGEN_REPO" config user.email "t06-rehearsal@example.invalid"
 git -C "$XGEN_REPO" config user.name "T-06 Rehearsal"
@@ -447,8 +463,8 @@ cp "$ROOT/scripts/deploy.sh" "$XGEN_REPO/scripts/deploy.sh"
 cp "$ROOT/scripts/prune-images.sh" "$XGEN_REPO/scripts/prune-images.sh"
 chmod +x "$XGEN_REPO/scripts/deploy.sh" "$XGEN_REPO/scripts/prune-images.sh"
 
-# Commit 1: legacy generation (wakeword on default only, assistant on default,
-# baseline smoke.sh silent skip when ASSISTANT_DASHBOARD_OWNER is unset).
+# Commit 1: true legacy generation (single docker-compose.yml, NO voice overlay,
+# wakeword on default only, assistant on default, baseline silent-skip smoke).
 cat >"$XGEN_REPO/docker-compose.yml" <<'YAML'
 services:
   assistant:
@@ -481,14 +497,22 @@ docker tag "$VOICE_IMAGE" "clanka/assistant:$XGEN_LEGACY_SHA"
 docker tag "$VOICE_IMAGE" "clanka/wakeword:$XGEN_LEGACY_SHA"
 docker tag "$VOICE_IMAGE" "clanka/wakeword:$XGEN_DEV_TAG"
 docker tag "$VOICE_IMAGE" "clanka/voice:$XGEN_DEV_TAG"
+XGEN_ORIG_WAKE_IMG_ID="$(docker image inspect -f '{{.Id}}' "$VOICE_IMAGE")"
+XGEN_MOVED_IMG_ID="$(docker image inspect -f '{{.Id}}' "$IMAGE")"
+[[ "$XGEN_ORIG_WAKE_IMG_ID" != "$XGEN_MOVED_IMG_ID" ]] ||
+	fail "expected distinct image IDs for voice and core to prove mutable-tag pinning"
 
-# Commit 2: staged Hermes generation (wakeword on default + voice-models,
-# real voice bridge on internal voice-models).
+# Commit 2: staged Hermes generation with the documented two-file overlay
+# (base docker-compose.yml keeps assistant default and voice profiled;
+# docker-compose.voice.yml moves assistant to legacy and activates voice).
 cat >"$XGEN_REPO/docker-compose.yml" <<YAML
 networks:
   voice-models:
     internal: true
 services:
+  assistant:
+    image: clanka/assistant:\${CLANKA_TAG_ASSISTANT:-\${GIT_SHA:-dev}}
+    entrypoint: ["sh", "-c", "sleep 600"]
   wakeword:
     image: clanka/wakeword:\${CLANKA_TAG_WAKEWORD:-\${GIT_SHA:-dev}}
     entrypoint: ["sh", "-c", "sleep 600"]
@@ -513,27 +537,94 @@ services:
       VOICE_MCP_TOKEN: "t06-voice-mcp-token-at-least-16-bytes"
       VOICE_HERMES_API_KEY: "$API_KEY"
 YAML
+cat >"$XGEN_REPO/docker-compose.voice.yml" <<'YAML'
+services:
+  assistant:
+    profiles: ["legacy"]
+  voice:
+    profiles: !reset []
+YAML
 cat >"$XGEN_REPO/scripts/smoke.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "smoke: ok"
 EOF
 chmod +x "$XGEN_REPO/scripts/smoke.sh"
 git -C "$XGEN_REPO" add -A
-git -C "$XGEN_REPO" commit -qm "staged generation"
+git -C "$XGEN_REPO" commit -qm "staged generation with voice overlay"
 XGEN_STAGED_SHA="$(git -C "$XGEN_REPO" rev-parse HEAD)"
 
+# Start a neighboring foreign Compose project with both a wakeword container
+# (using a different image) and a voice container to prove default host-wide
+# rollback refuses without stopping any foreign or local container.
+cat >"$XGEN_FOREIGN_DIR/docker-compose.yml" <<YAML
+services:
+  wakeword:
+    image: $IMAGE
+    entrypoint: ["sh", "-c", "sleep 600"]
+  voice:
+    image: $VOICE_IMAGE
+    entrypoint: ["sh", "-c", "sleep 600"]
+YAML
+COMPOSE_PROJECT_NAME="$XGEN_FOREIGN_PROJECT" docker compose -f "$XGEN_FOREIGN_DIR/docker-compose.yml" \
+	up -d --no-build wakeword voice >/dev/null ||
+	fail "could not start neighboring foreign project containers"
+XGEN_FOREIGN_CID="$(COMPOSE_PROJECT_NAME="$XGEN_FOREIGN_PROJECT" docker compose -f "$XGEN_FOREIGN_DIR/docker-compose.yml" ps -q wakeword | head -n 1)"
+XGEN_FOREIGN_VOICE_CID="$(COMPOSE_PROJECT_NAME="$XGEN_FOREIGN_PROJECT" docker compose -f "$XGEN_FOREIGN_DIR/docker-compose.yml" ps -q voice | head -n 1)"
+[[ -n "$XGEN_FOREIGN_CID" && -n "$XGEN_FOREIGN_VOICE_CID" ]] || fail "neighboring foreign container IDs missing"
+
+# Start Commit 2 via the documented two-file staging overlay.
 COMPOSE_PROJECT_NAME="$XGEN_PROJECT" CLANKA_TAG_WAKEWORD="$XGEN_DEV_TAG" CLANKA_TAG_VOICE="$XGEN_DEV_TAG" \
-	docker compose -f "$XGEN_REPO/docker-compose.yml" --profile voice up -d --no-build wakeword voice >/dev/null ||
+	docker compose -f "$XGEN_REPO/docker-compose.yml" -f "$XGEN_REPO/docker-compose.voice.yml" \
+	up -d --no-build wakeword voice >/dev/null ||
 	fail "could not start disposable staged cross-generation stack"
-XGEN_VOICE_BEFORE="$(COMPOSE_PROJECT_NAME="$XGEN_PROJECT" docker compose -f "$XGEN_REPO/docker-compose.yml" --profile voice ps -q voice | head -n 1)"
+XGEN_VOICE_BEFORE="$(COMPOSE_PROJECT_NAME="$XGEN_PROJECT" docker compose -f "$XGEN_REPO/docker-compose.yml" -f "$XGEN_REPO/docker-compose.voice.yml" ps -q voice | head -n 1)"
 [[ -n "$XGEN_VOICE_BEFORE" ]] || fail "cross-generation staged voice container missing"
 
+# 7a. Default host-wide rollback must refuse when a foreign project owns voice,
+# leaving both the foreign voice container and our own voice container running.
 if (
 	cd "$XGEN_REPO"
-	unset COMPOSE_PROFILES
-	COMPOSE_FILE="$XGEN_REPO/docker-compose.yml" \
-		COMPOSE_PROJECT_NAME="$XGEN_PROJECT" \
+	unset COMPOSE_FILE COMPOSE_PROFILES DEPLOY_AUDIO_OWNER_SCOPE
+	COMPOSE_PROJECT_NAME="$XGEN_PROJECT" \
+		DEPLOY_HEALTH_TIMEOUT=30 \
+		DEPLOY_POLL_INTERVAL=0.5 \
+		bash scripts/deploy.sh "$XGEN_LEGACY_SHA"
+) >"$WORK/xgen-foreign-refuse.log" 2>&1; then
+	cat "$WORK/xgen-foreign-refuse.log" >&2
+	fail "rollback unexpectedly succeeded while a foreign project owned voice"
+fi
+grep -qF "another Compose project" "$WORK/xgen-foreign-refuse.log" || {
+	cat "$WORK/xgen-foreign-refuse.log" >&2
+	fail "rollback did not explain the foreign audio owner refusal"
+}
+[[ "$(docker inspect -f '{{.State.Running}}' "$XGEN_FOREIGN_VOICE_CID")" == "true" ]] ||
+	fail "rollback stopped a foreign project's voice container"
+[[ "$(docker inspect -f '{{.State.Running}}' "$XGEN_VOICE_BEFORE")" == "true" ]] ||
+	fail "rollback stopped local voice before refusing on foreign audio owner"
+[[ "$(git -C "$XGEN_REPO" rev-parse HEAD)" == "$XGEN_STAGED_SHA" ]] ||
+	fail "foreign-owner refusal did not restore Git HEAD"
+docker rm -fv "$XGEN_FOREIGN_VOICE_CID" >/dev/null 2>&1 || true
+
+# Move the mutable wakeword tag to a DIFFERENT image after startup to prove
+# abort recovery pins the running container's immutable .Image ID, not the tag.
+docker tag "$IMAGE" "clanka/wakeword:$XGEN_DEV_TAG"
+
+# 7b. Invoke bare deploy.sh WITHOUT COMPOSE_FILE so deploy.sh must auto-detect
+# the active two-file staging overlay, drop it for legacy Commit 1, and replay
+# it with the pinned immutable image IDs on abort. On a clean host this uses
+# the default host-wide audio-owner scope; if an unrelated pre-existing dev
+# container holds voice on this shared host, scope the rehearsal check to the
+# disposable project so we never disturb the unrelated container.
+XGEN_SCOPE="host"
+if [[ -n "$(docker ps --filter "label=com.docker.compose.service=voice" --format '{{.Label "com.docker.compose.project"}}' | grep -vxF "$XGEN_PROJECT" || true)" ]]; then
+	XGEN_SCOPE="project"
+fi
+if (
+	cd "$XGEN_REPO"
+	unset COMPOSE_FILE COMPOSE_PROFILES
+	COMPOSE_PROJECT_NAME="$XGEN_PROJECT" \
 		COMPOSE_REMOVE_ORPHANS=1 \
+		DEPLOY_AUDIO_OWNER_SCOPE="$XGEN_SCOPE" \
 		DEPLOY_HEALTH_TIMEOUT=30 \
 		DEPLOY_POLL_INTERVAL=0.5 \
 		bash scripts/deploy.sh "$XGEN_LEGACY_SHA"
@@ -552,15 +643,15 @@ grep -qF "skipped without probing" "$WORK/xgen-rollback.log" || {
 XGEN_ASSISTANT_AFTER="$(docker ps -q --filter "label=com.docker.compose.project=$XGEN_PROJECT" --filter "label=com.docker.compose.service=assistant")"
 [[ -z "$XGEN_ASSISTANT_AFTER" ]] ||
 	fail "newly started legacy assistant was left running after aborted rollback"
-XGEN_VOICE_AFTER="$(COMPOSE_PROJECT_NAME="$XGEN_PROJECT" docker compose -f "$XGEN_REPO/docker-compose.yml" --profile voice ps -q voice | head -n 1)"
+XGEN_VOICE_AFTER="$(COMPOSE_PROJECT_NAME="$XGEN_PROJECT" docker compose -f "$XGEN_REPO/docker-compose.yml" -f "$XGEN_REPO/docker-compose.voice.yml" ps -q voice | head -n 1)"
 [[ "$XGEN_VOICE_AFTER" == "$XGEN_VOICE_BEFORE" ]] ||
 	fail "preserved voice container did not survive COMPOSE_REMOVE_ORPHANS=1 and restart (before=$XGEN_VOICE_BEFORE after=$XGEN_VOICE_AFTER)"
 [[ "$(docker inspect -f '{{.State.Running}}' "$XGEN_VOICE_AFTER")" == "true" ]] ||
 	fail "recovered voice container is not running"
-XGEN_WAKE_AFTER="$(COMPOSE_PROJECT_NAME="$XGEN_PROJECT" docker compose -f "$XGEN_REPO/docker-compose.yml" ps -q wakeword | head -n 1)"
+XGEN_WAKE_AFTER="$(COMPOSE_PROJECT_NAME="$XGEN_PROJECT" docker compose -f "$XGEN_REPO/docker-compose.yml" -f "$XGEN_REPO/docker-compose.voice.yml" ps -q wakeword | head -n 1)"
 [[ -n "$XGEN_WAKE_AFTER" ]] || fail "recovered wakeword container missing"
-[[ "$(docker inspect -f '{{.Config.Image}}' "$XGEN_WAKE_AFTER")" == "clanka/wakeword:$XGEN_DEV_TAG" ]] ||
-	fail "recovered wakeword did not reuse captured local tag (got $(docker inspect -f '{{.Config.Image}}' "$XGEN_WAKE_AFTER"))"
+[[ "$(docker inspect -f '{{.Image}}' "$XGEN_WAKE_AFTER")" == "$XGEN_ORIG_WAKE_IMG_ID" ]] ||
+	fail "recovered wakeword did not restore immutable .Image ID (got $(docker inspect -f '{{.Image}}' "$XGEN_WAKE_AFTER"), want $XGEN_ORIG_WAKE_IMG_ID)"
 python3 - "$XGEN_WAKE_AFTER" "${XGEN_PROJECT}_voice-models" <<'PY' || fail "recovered wakeword is not reattached to voice-models"
 import json, subprocess, sys
 data = json.loads(subprocess.check_output(["docker", "inspect", sys.argv[1]], text=True))[0]
@@ -577,7 +668,10 @@ for _ in $(seq 1 30); do
 	sleep 1
 done
 [[ -n "$xgen_busy" ]] || fail "recovered voice /busy did not answer after aborted rollback"
-docker compose --project-name "$XGEN_PROJECT" -f "$XGEN_REPO/docker-compose.yml" --profile '*' down --remove-orphans -v >/dev/null 2>&1 || true
-pass "real cross-generation rollback abort refused silent smoke skip, survived COMPOSE_REMOVE_ORPHANS=1, stopped assistant, restored wakeword onto voice-models with captured local tag, and recovered voice"
+[[ "$(docker inspect -f '{{.State.Running}}' "$XGEN_FOREIGN_CID")" == "true" ]] ||
+	fail "neighboring foreign project container was disturbed by rollback"
+docker compose --project-name "$XGEN_PROJECT" -f "$XGEN_REPO/docker-compose.yml" -f "$XGEN_REPO/docker-compose.voice.yml" --profile '*' down --remove-orphans -v >/dev/null 2>&1 || true
+docker compose --project-name "$XGEN_FOREIGN_PROJECT" -f "$XGEN_FOREIGN_DIR/docker-compose.yml" --profile '*' down --remove-orphans -v >/dev/null 2>&1 || true
+pass "real cross-generation rollback abort auto-detected voice overlay, refused silent smoke skip, survived COMPOSE_REMOVE_ORPHANS=1, stopped assistant, restored wakeword with immutable .Image ID despite moved tag, recovered voice, and left neighboring project untouched"
 
 pass "all disposable T-06 rehearsal checks passed in project $PROJECT"

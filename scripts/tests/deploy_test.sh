@@ -122,8 +122,16 @@ compose)
 		if [[ " $* " == *" --no-deps "* ]]; then
 			{
 				printf 'up-args=%s\n' "$*"
-				env | grep -E '^(GIT_SHA|COMPOSE_PROFILES|CLANKA_TAG_[A-Z0-9_]+)=' | sort || true
+				env | grep -E '^(GIT_SHA|COMPOSE_FILE|COMPOSE_PROFILES|CLANKA_TAG_[A-Z0-9_]+)=' | sort || true
 			} >>"$dir/recovery-up-env"
+			if [[ -n "${COMPOSE_FILE:-}" ]]; then
+				IFS=':' read -r -a cf_parts <<<"$COMPOSE_FILE"
+				for cf in "${cf_parts[@]}"; do
+					if [[ "$cf" == *clanka-rollback-override* && -f "$cf" ]]; then
+						cat "$cf" >>"$dir/recovery-override-snapshot"
+					fi
+				done
+			fi
 		fi
 		if [[ -f "$dir/remove-orphans-deletes-staged" ]]; then
 			if [[ " $* " == *" --remove-orphans "* ]] ||
@@ -150,12 +158,32 @@ compose)
 	;;
 inspect)
 	for last; do :; done
+	if [[ " $* " == *"{{.Image}}"* ]]; then
+		if [[ -f "$dir/image-id-inspect-fails" ]]; then
+			echo "Error response from daemon: no such container" >&2
+			exit 1
+		fi
+		if [[ -f "$dir/container-image-ids/$last" ]]; then
+			cat "$dir/container-image-ids/$last"
+			exit 0
+		fi
+		echo "healthy"
+		exit 0
+	fi
 	if [[ " $* " == *"{{.Config.Image}}"* ]]; then
 		if [[ -f "$dir/container-images/$last" ]]; then
 			cat "$dir/container-images/$last"
 			exit 0
 		fi
 		echo "healthy"
+		exit 0
+	fi
+	if [[ " $* " == *"com.docker.compose.project.config_files"* ]]; then
+		if [[ -f "$dir/container-config-files/$last" ]]; then
+			cat "$dir/container-config-files/$last"
+			exit 0
+		fi
+		echo ""
 		exit 0
 	fi
 	# Per-cid call counter so a fixture can flip a service's status after the
@@ -225,28 +253,54 @@ ps)
 		echo "Cannot connect to the Docker daemon" >&2
 		exit 1
 	fi
-	# Host-wide audio-owner probe. `--format` asks for service names,
-	# `-q` asks for ids, and a label filter selects one service.
+	# Audio-owner / service probe. Supports project + service label filters,
+	# `-q`, and `--format` for either service or project labels.
 	svc=""
+	proj=""
 	ids=0
-	format=0
+	fmt=""
 	for arg in "$@"; do
 		case "$arg" in
 		label=com.docker.compose.service=*) svc="${arg##*=}" ;;
+		label=com.docker.compose.project=*) proj="${arg##*=}" ;;
 		-q) ids=1 ;;
-		--format | --format=*) format=1 ;;
+		*com.docker.compose.project*) fmt="project" ;;
+		*com.docker.compose.service*) fmt="service" ;;
 		esac
 	done
+	own_proj="${COMPOSE_PROJECT_NAME:-$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')}"
 	if [[ -n "$svc" ]]; then
-		if grep -qxF "$svc" "$dir/running" 2>/dev/null; then
-			if [[ "$ids" -eq 1 ]]; then
-				echo "cid-$svc"
-			else
-				echo "$svc"
+		if [[ -z "$proj" || "$proj" == "$own_proj" ]]; then
+			if grep -qxF "$svc" "$dir/running" 2>/dev/null; then
+				if [[ "$ids" -eq 1 ]]; then
+					echo "cid-$svc"
+				elif [[ "$fmt" == "project" ]]; then
+					echo "$own_proj"
+				else
+					echo "$svc"
+				fi
 			fi
+		fi
+		if [[ -f "$dir/foreign-running" ]]; then
+			while IFS=: read -r fproj fsvc; do
+				[[ "$fsvc" == "$svc" ]] || continue
+				[[ -z "$proj" || "$proj" == "$fproj" ]] || continue
+				if [[ "$ids" -eq 1 ]]; then
+					echo "cid-foreign-$fproj-$fsvc"
+				elif [[ "$fmt" == "project" ]]; then
+					echo "$fproj"
+				else
+					echo "$fsvc"
+				fi
+			done <"$dir/foreign-running"
 		fi
 	else
 		cat "$dir/running" 2>/dev/null || true
+		if [[ -f "$dir/foreign-running" ]]; then
+			while IFS=: read -r fproj fsvc; do
+				[[ -n "$fsvc" ]] && echo "$fsvc"
+			done <"$dir/foreign-running"
+		fi
 	fi
 	;;
 stop)
@@ -1076,29 +1130,91 @@ EOF
 	before=$(git -C "$repo" rev-parse HEAD)
 	short=$(git -C "$repo" rev-parse --short "$first")
 	new_scenario
-	# Both revisions select voice (no assistant), so stop_staged_audio_owners
-	# does not stop voice; provisional up replaces voice with the target image.
-	set_services voice wakeword stt tts core web-search
-	printf 'clanka/voice:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\nclanka/web-search:%s\n' \
-		"$short" "$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
-	printf 'voice\nwakeword\nstt\ntts\ncore\n' >"$SCENARIO/running"
-	mkdir -p "$SCENARIO/container-images"
+	# Both revisions select voice and lights (with docker-compose.voice.yml
+	# present on both commits and COMPOSE_PROFILES=lights set), so
+	# stop_staged_audio_owners does not stop them; provisional up replaces both
+	# with target images and abort must reconcile both + profiles + immutable IDs.
+	touch "$repo/docker-compose.voice.yml"
+	git -C "$repo" add docker-compose.voice.yml
+	git -C "$repo" commit -qm "add voice overlay to first"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo three >"$repo/third.txt"
+	git -C "$repo" add third.txt
+	git -C "$repo" commit -qm "second voice commit"
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	set_services voice lights wakeword stt tts core web-search
+	printf 'clanka/voice:%s\nclanka/lights:%s\nclanka/wakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\nclanka/web-search:%s\n' \
+		"$short" "$short" "$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\nwakeword\nstt\ntts\ncore\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-images" "$SCENARIO/container-image-ids"
 	printf 'clanka/voice:dev\n' >"$SCENARIO/container-images/cid-voice"
+	printf 'clanka/lights:dev\n' >"$SCENARIO/container-images/cid-lights"
 	printf 'clanka/wakeword:dev\n' >"$SCENARIO/container-images/cid-wakeword"
 	printf 'clanka/stt:dev\n' >"$SCENARIO/container-images/cid-stt"
 	printf 'clanka/tts:dev\n' >"$SCENARIO/container-images/cid-tts"
 	printf 'clanka/core:dev\n' >"$SCENARIO/container-images/cid-core"
-	run_deploy "$repo" "$first"
+	printf 'sha256:1111111111111111111111111111111111111111111111111111111111111111\n' >"$SCENARIO/container-image-ids/cid-voice"
+	printf 'sha256:2222222222222222222222222222222222222222222222222222222222222222\n' >"$SCENARIO/container-image-ids/cid-lights"
+	printf 'sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >"$SCENARIO/container-image-ids/cid-wakeword"
+	COMPOSE_PROFILES=lights run_deploy "$repo" "$first"
 	assert_nonzero "failed voice-to-voice rollback aborts"
-	assert_calls_contains "dependencies restore before reconciling voice" \
+	assert_calls_contains "dependencies restore before reconciling voice and lights" \
 		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search"
-	assert_calls_contains "rejected voice image is reconciled back to original tag" \
-		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps voice"
-	assert_calls_order "dependencies restore before voice reconciles" \
+	assert_calls_contains "rejected voice and lights images reconcile back together" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps voice lights"
+	assert_calls_order "dependencies restore before voice and lights reconcile" \
 		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword stt tts core web-search" \
-		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps voice"
-	grep -qF 'CLANKA_TAG_VOICE=dev' "$SCENARIO/recovery-up-env" && pass || fail "voice reconciliation must use captured :dev tag"
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps voice lights"
+	grep -qF 'COMPOSE_PROFILES=lights' "$SCENARIO/recovery-up-env" && pass || fail "abort recovery must restore COMPOSE_PROFILES=lights"
+	grep -qF 'docker-compose.voice.yml' "$SCENARIO/recovery-up-env" && pass || fail "abort recovery must preserve docker-compose.voice.yml overlay"
+	grep -qF 'sha256:1111111111111111111111111111111111111111111111111111111111111111' "$SCENARIO/recovery-override-snapshot" && pass || fail "voice recovery must pin immutable .Image ID"
+	grep -qF 'sha256:2222222222222222222222222222222222222222222222222222222222222222' "$SCENARIO/recovery-override-snapshot" && pass || fail "lights recovery must pin immutable .Image ID"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted voice-to-voice rollback must restore original commit"; fi
+}
+
+test_rollback_refuses_foreign_project_audio_owner_without_stopping_it() {
+	local repo first before short
+	repo=$(new_repo)
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant wakeword
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\n' >"$SCENARIO/running"
+	printf 'otherproj:voice\notherproj:wakeword\n' >"$SCENARIO/foreign-running"
+	run_deploy "$repo" "$first"
+	assert_nonzero "rollback refuses when another Compose project owns voice"
+	assert_out_contains "foreign project refusal names the other project" "another Compose project (otherproj) owns voice"
+	assert_calls_not_contains "rollback never stops a foreign project's voice container" "cid-foreign-otherproj-voice"
+	assert_calls_not_contains "rollback refuses before stopping even local voice" "stopped voice"
+	assert_calls_not_contains "rollback never inspects foreign wakeword image" "cid-foreign-otherproj-wakeword"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "foreign-owner refusal must restore HEAD"; fi
+}
+
+test_rollback_fails_before_checkout_when_running_image_id_cannot_be_captured() {
+	local repo first before short
+	repo=$(new_repo)
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant wakeword
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+	printf 'wakeword\nvoice\n' >"$SCENARIO/running"
+	: >"$SCENARIO/image-id-inspect-fails"
+	run_deploy "$repo" "$first"
+	assert_nonzero "rollback fails closed when running image ID cannot be inspected"
+	assert_out_contains "image ID inspect failure is explained" "cannot inspect running image ID"
+	assert_calls_not_contains "no audio owner is stopped when image ID capture fails" "stopped voice"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "image ID capture failure must leave HEAD untouched"; fi
 }
 
 test_rollback_refuses_silent_smoke_skip_without_explicit_opt_out() {
@@ -1693,6 +1809,8 @@ run_test test_rollback_restores_dependencies_even_when_no_staged_owner_was_stopp
 run_test test_rollback_abort_reuses_captured_dev_tags_with_pull_never
 run_test test_rollback_fails_closed_when_original_service_inventory_fails
 run_test test_rollback_between_two_voice_revisions_reconciles_voice_image_on_abort
+run_test test_rollback_refuses_foreign_project_audio_owner_without_stopping_it
+run_test test_rollback_fails_before_checkout_when_running_image_id_cannot_be_captured
 run_test test_rollback_refuses_silent_smoke_skip_without_explicit_opt_out
 run_test test_rollback_dependency_list_matches_real_voice_compose_services
 run_test test_reports_timeout_with_diagnostics

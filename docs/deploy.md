@@ -146,23 +146,26 @@ scripts/deploy.sh <sha>      # or: make rollback SHA=<sha>
    stack still has the staged `voice` bridge or `lights` service running,
    those containers are stopped before the single-audio-owner check, so the
    legacy `assistant` starts with no competing Pulse/BlueZ owner.
-4. Captures the current services, Compose profiles, running audio owners, and
-   actual local image tags (failing closed if the inventory or preflight probe
-   fails), then runs a provisional
-   `docker compose up -d --no-build --remove-orphans=false` so the target
-   SHA-tagged images are reused while stopped staged containers stay preserved
-   through `wait_for_health` and `scripts/smoke.sh`. A skipped smoke turn (such
-   as a legacy commit with `ASSISTANT_DASHBOARD_OWNER` unset) fails closed
-   unless `DEPLOY_SMOKE=0` is passed explicitly. Only after health and smoke
-   pass does rollback prune obsolete orphans with
+4. Scopes inventory, stops, and abort cleanup to the active Compose project
+   (refusing before stopping anything if another Compose project owns `voice`
+   or `lights`), detects and preserves `docker-compose.voice.yml` for source
+   inventory and same-generation rollbacks while dropping it cleanly for legacy
+   targets without the overlay, and captures each running container's immutable
+   `.Image` ID. Runs a provisional
+   `docker compose up -d --no-build --remove-orphans=false` so target SHA-tagged
+   images are reused while stopped staged containers stay preserved through
+   `wait_for_health` and `scripts/smoke.sh`. A skipped smoke turn (such as a
+   legacy commit with `ASSISTANT_DASHBOARD_OWNER` unset) fails closed unless
+   `DEPLOY_SMOKE=0` is passed explicitly. Only after health and smoke pass does
+   rollback prune obsolete orphans with
    `docker compose up -d --no-build --remove-orphans`, advance the ledger, and
    run best-effort image pruning. If the provisional `up`, health wait, or smoke
-   fails, the exit handler restores the original Git ref and Compose inputs,
-   stops any newly started competing `assistant`, reapplies the original
-   generation's shared dependency services (`wakeword`, `stt`, `tts`, `core`,
-   `web-search`) using their captured local images with `--pull never` and
-   verifies them ready, and then restarts or reconciles the original audio
-   owners.
+   fails, the exit handler restores the original Git ref, Compose files, and
+   profiles, stops any newly started competing `assistant` in this project,
+   reapplies the original generation's shared dependency services (`wakeword`,
+   `stt`, `tts`, `core`, `web-search`) using an ephemeral override pinning their
+   immutable `.Image` IDs with `--pull never` and verifies them ready, and then
+   restarts or reconciles the original audio owners.
 
 The next plain `make deploy` switches back to the tracked branch and pulls;
 that branch must not have unpushed commits, or the deploy refuses to build

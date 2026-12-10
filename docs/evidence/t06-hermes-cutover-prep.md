@@ -199,6 +199,14 @@ touched.
   strip `lights` (exporting `COMPOSE_PROFILES` even when empty so `.env` cannot
   re-enable `lights`). All 3 fixes and unit + live rehearsal tests were
   implemented and verified.
+- **Final independent review round 8 (`codex/gpt-6.2-sol@high`)** at `521bec2`
+  confirmed legacy `embed` recovery and full SHA-256 pin enforcement, and
+  flagged 2 final edge cases in `scripts/deploy.sh`: recording originally
+  stopped `lights` (and `voice`) in `ROLLBACK_ORIGINAL_STOPPED_DEPS` so abort
+  stops it if provisional `up` started it, and trimming whitespace around
+  comma-separated `COMPOSE_PROFILES` entries (e.g. `"spotify, lights"`) in the
+  profile helpers and `enable_receiver`. Both fixes and regression tests were
+  implemented and verified.
 
 ## Remaining gates for T-06b
 

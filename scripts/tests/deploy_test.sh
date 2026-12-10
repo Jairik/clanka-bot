@@ -71,22 +71,23 @@ compose)
 				exit 1
 			fi
 			# config --services honours effective COMPOSE_PROFILES (process
-			# env overrides compose-environment/.env, matching Compose):
-			# a service in inactive-services is inactive, a lights-profile
-			# service requires `lights` (or --profile '*'), and a
-			# spotify-profile service requires `spotify` (or --profile '*').
+			# env overrides compose-environment/.env, with trimmed entries
+			# matching Compose): a service in inactive-services is inactive, a
+			# lights-profile service requires `lights` (or --profile '*'), and
+			# a spotify-profile service requires `spotify` (or --profile '*').
 			eff_profiles="${COMPOSE_PROFILES-}"
 			if [[ ! -v COMPOSE_PROFILES && -f "$dir/compose-environment" ]]; then
 				eff_profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$dir/compose-environment" | tail -n 1)"
 			fi
+			eff_norm="$(printf '%s' "$eff_profiles" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | paste -sd, -)"
 			if [[ -f "$dir/inactive-services" ]]; then
 				grep -vxF -f "$dir/inactive-services" "$dir/services"
 			else
 				svc_out="$(cat "$dir/services")"
-				if [[ -f "$dir/lights-profile-service" && "$profile_all" -eq 0 ]] && [[ ",${eff_profiles}," != *,lights,* ]]; then
+				if [[ -f "$dir/lights-profile-service" && "$profile_all" -eq 0 ]] && [[ ",${eff_norm}," != *,lights,* ]]; then
 					svc_out="$(grep -vxF "lights" <<<"$svc_out" || true)"
 				fi
-				if [[ -f "$dir/spotify-profile-service" && "$profile_all" -eq 0 ]] && [[ ",${eff_profiles}," != *,spotify,* ]]; then
+				if [[ -f "$dir/spotify-profile-service" && "$profile_all" -eq 0 ]] && [[ ",${eff_norm}," != *,spotify,* ]]; then
 					svc_out="$(grep -vxF "soloist" <<<"$svc_out" || true)"
 				fi
 				printf '%s\n' "$svc_out"
@@ -99,7 +100,8 @@ compose)
 			if [[ ! -v COMPOSE_PROFILES && -f "$dir/compose-environment" ]]; then
 				eff_profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$dir/compose-environment" | tail -n 1)"
 			fi
-			if [[ -f "$dir/spotify-images" ]] && [[ ",${eff_profiles}," != *,spotify,* ]]; then
+			eff_norm="$(printf '%s' "$eff_profiles" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | paste -sd, -)"
+			if [[ -f "$dir/spotify-images" ]] && [[ ",${eff_norm}," != *,spotify,* ]]; then
 				grep -vxF -f "$dir/spotify-images" "$dir/images"
 			else
 				cat "$dir/images"
@@ -1465,6 +1467,39 @@ EOF
 	assert_out_contains "missing pin for stt fails closed without partial override" "is not available locally; refusing unpinned rollback recovery"
 	assert_calls_not_contains "partial override never calls recovery compose up" "--no-deps wakeword stt"
 	assert_calls_not_contains "voice does not restart when pinned dependency recovery refused" "started voice"
+
+	# 4. Same-generation rollback where optional `lights` dependency of `core`
+	# was originally stopped: provisional up starts `lights`, smoke fails, and
+	# abort must stop newly started `lights` and never pass it to recovery up.
+	touch "$repo/docker-compose.voice.yml"
+	git -C "$repo" add docker-compose.voice.yml
+	git -C "$repo" commit -qm "add voice overlay for stopped-lights abort"
+	local vfirst
+	vfirst=$(git -C "$repo" rev-parse HEAD)
+	echo three >"$repo/third.txt"
+	git -C "$repo" add third.txt
+	git -C "$repo" commit -qm "second voice commit for stopped-lights abort"
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$vfirst")
+	new_scenario
+	set_services voice lights wakeword core
+	: >"$SCENARIO/lights-profile-service"
+	printf 'clanka/voice:%s\nclanka/lights:%s\nclanka/wakeword:%s\nclanka/core:%s\n' \
+		"$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	# voice, wakeword, core are running; lights is originally STOPPED.
+	printf 'voice\nwakeword\ncore\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-image-ids"
+	printf 'sha256:1111111111111111111111111111111111111111111111111111111111111111\n' >"$SCENARIO/container-image-ids/cid-voice"
+	printf 'sha256:2222222222222222222222222222222222222222222222222222222222222222\n' >"$SCENARIO/container-image-ids/cid-wakeword"
+	printf 'sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >"$SCENARIO/container-image-ids/cid-core"
+	printf 'lights\n' >"$SCENARIO/up-starts-services"
+	COMPOSE_PROFILES=lights run_deploy "$repo" "$vfirst"
+	assert_nonzero "same-generation rollback with failing smoke aborts"
+	assert_calls_contains "originally stopped lights started by provisional up is stopped on abort" "stopped lights"
+	assert_calls_contains "abort reconciles only originally running voice" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps voice"
+	assert_calls_not_contains "abort never reconciles originally stopped lights" "--no-deps voice lights"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted same-generation rollback must restore HEAD"; fi
 }
 
 test_legacy_to_legacy_rollback_abort_restores_embed_before_assistant() {
@@ -1642,6 +1677,39 @@ EOF
 	assert_env_contains "legacy target stripped lights and kept spotify" "COMPOSE_PROFILES=spotify"
 	grep -qF 'COMPOSE_PROFILES=spotify,lights' "$SCENARIO/recovery-up-env" &&
 		pass || fail "abort recovery must restore COMPOSE_PROFILES=spotify,lights"
+
+	# Case F: spaced Compose profile syntax ("spotify, lights") in both shell
+	# env and .env must still match and strip `lights` cleanly on a legacy
+	# target that selects assistant (so assistant+lights never collide).
+	git -C "$repo" checkout -q main
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant lights soloist wakeword
+	: >"$SCENARIO/lights-profile-service"
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'clanka/assistant:%s\nclanka/soloist:%s\nclanka/wakeword:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\nwakeword\n' >"$SCENARIO/running"
+	COMPOSE_PROFILES="spotify, lights" run_deploy "$repo" "$first"
+	assert_status 0 "legacy rollback with spaced shell COMPOSE_PROFILES='spotify, lights' strips lights"
+	assert_env_contains "spaced shell profile list normalizes to spotify without lights" "COMPOSE_PROFILES=spotify"
+	assert_calls_not_contains "spaced shell profile list does not activate lights beside assistant" "docker compose ps -a -q lights"
+	assert_calls_contains "spaced shell profile list preserves spotify (soloist)" "docker compose ps -a -q soloist"
+
+	git -C "$repo" checkout -q main
+	new_scenario
+	set_services assistant lights soloist wakeword
+	: >"$SCENARIO/lights-profile-service"
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'COMPOSE_PROFILES=spotify, lights\n' >"$SCENARIO/compose-environment"
+	printf 'clanka/assistant:%s\nclanka/soloist:%s\nclanka/wakeword:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\nwakeword\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_status 0 "legacy rollback with spaced .env COMPOSE_PROFILES='spotify, lights' strips lights"
+	assert_env_contains "spaced .env profile list normalizes to spotify without lights" "COMPOSE_PROFILES=spotify"
+	assert_calls_not_contains "spaced .env profile list does not activate lights beside assistant" "docker compose ps -a -q lights"
+	assert_calls_contains "spaced .env profile list preserves spotify (soloist)" "docker compose ps -a -q soloist"
 	git -C "$repo" checkout -q main
 }
 

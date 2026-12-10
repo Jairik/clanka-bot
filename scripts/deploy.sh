@@ -133,12 +133,17 @@ is_immutable_image_id() {
 	[[ "${1:-}" =~ ^sha256:[0-9a-f]{64}$ ]]
 }
 
-# Comma-separated Compose profile list helpers that preserve unrelated profiles.
+# Comma-separated Compose profile list helpers that trim whitespace (matching
+# Docker Compose's profile parsing) and preserve unrelated profiles.
 profiles_has() {
 	local list=$1 needle=$2 item
 	local -a items=()
+	needle="${needle#"${needle%%[![:space:]]*}"}"
+	needle="${needle%"${needle##*[![:space:]]}"}"
 	IFS=',' read -r -a items <<<"$list"
 	for item in "${items[@]}"; do
+		item="${item#"${item%%[![:space:]]*}"}"
+		item="${item%"${item##*[![:space:]]}"}"
 		[[ "$item" == "$needle" ]] && return 0
 	done
 	return 1
@@ -147,12 +152,18 @@ profiles_has() {
 profiles_add() {
 	local list=$1 add=$2 item out=""
 	local -a items=()
+	add="${add#"${add%%[![:space:]]*}"}"
+	add="${add%"${add##*[![:space:]]}"}"
 	IFS=',' read -r -a items <<<"$list"
 	for item in "${items[@]}"; do
+		item="${item#"${item%%[![:space:]]*}"}"
+		item="${item%"${item##*[![:space:]]}"}"
 		[[ -n "$item" ]] || continue
-		out="${out:+${out},}${item}"
+		if ! profiles_has "$out" "$item"; then
+			out="${out:+${out},}${item}"
+		fi
 	done
-	if ! profiles_has "$out" "$add"; then
+	if [[ -n "$add" ]] && ! profiles_has "$out" "$add"; then
 		out="${out:+${out},}${add}"
 	fi
 	printf '%s\n' "$out"
@@ -161,10 +172,16 @@ profiles_add() {
 profiles_remove() {
 	local list=$1 drop=$2 item out=""
 	local -a items=()
+	drop="${drop#"${drop%%[![:space:]]*}"}"
+	drop="${drop%"${drop##*[![:space:]]}"}"
 	IFS=',' read -r -a items <<<"$list"
 	for item in "${items[@]}"; do
+		item="${item#"${item%%[![:space:]]*}"}"
+		item="${item%"${item##*[![:space:]]}"}"
 		[[ -n "$item" && "$item" != "$drop" ]] || continue
-		out="${out:+${out},}${item}"
+		if ! profiles_has "$out" "$item"; then
+			out="${out:+${out},}${item}"
+		fi
 	done
 	printf '%s\n' "$out"
 }
@@ -748,11 +765,9 @@ ensure_receiver() {
 enable_receiver() {
 	local profiles="${COMPOSE_PROFILES-}"
 	if [[ ! -v COMPOSE_PROFILES ]]; then
-		profiles="$(docker compose config --environment 2>/dev/null | sed -n 's/^COMPOSE_PROFILES=//p' || true)"
+		profiles="$(docker compose config --environment 2>/dev/null | sed -n 's/^COMPOSE_PROFILES=//p' | tail -n 1 || true)"
 	fi
-	if [[ ",$profiles," != *,spotify,* ]]; then
-		profiles="${profiles:+$profiles,}spotify"
-	fi
+	profiles="$(profiles_add "$profiles" spotify)"
 	export COMPOSE_PROFILES="$profiles"
 	ensure_receiver
 }
@@ -1162,6 +1177,8 @@ main() {
 					ROLLBACK_ORIGINAL_RUNNING_OWNERS+=("$dep_svc")
 				fi
 				capture_rollback_service_image "$dep_svc" "$running_cid"
+			elif [[ "$dep_svc" != "assistant" ]]; then
+				ROLLBACK_ORIGINAL_STOPPED_DEPS+=("$dep_svc")
 			fi
 			if [[ -z "${ROLLBACK_ORIGINAL_TAG[$dep_svc]:-}" ]]; then
 				tag_env="$(tag_var "$dep_svc")"

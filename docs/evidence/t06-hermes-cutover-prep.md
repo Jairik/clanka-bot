@@ -217,6 +217,16 @@ touched.
   `up`) so services such as `dashboard-web` and `soloist` preserve both
   original running state and pinned immutable `.Image` IDs across rollback
   abort. Both fixes and unit + parity tests were implemented and verified.
+- **Final independent review round 10 (`codex/gpt-6.2-sol@high`)** at `294e0a8`
+  verified multiline shell/`.env` profile helpers and full 12-service source
+  scanning, and flagged 2 final edge cases in `scripts/deploy.sh`: resolving
+  effective `COMPOSE_PROFILES` through structured Compose JSON interpolation
+  (`docker compose --project-directory "$ROOT" -f - config --format json`) so
+  unrelated multiline variables containing `COMPOSE_PROFILES=` cannot shadow the
+  real value, and refusing rollback before stopping containers or running
+  provisional `up` when a target-only service absent from the source Compose
+  configuration is already running. Both fixes and unit + live Compose tests
+  were implemented and verified.
 
 ## Remaining gates for T-06b
 

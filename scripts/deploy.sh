@@ -187,45 +187,36 @@ profiles_remove() {
 	printf '%s\n' "$out"
 }
 
-# Extract the complete (possibly multiline) COMPOSE_PROFILES value from
-# `docker compose config --environment` output. Continuation lines of a
-# multiline value do not start a new KEY= assignment.
-extract_compose_profiles_from_env() {
-	python3 -I -c '
-import re, sys
-lines = sys.stdin.read().splitlines()
-key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-found = None
-i = 0
-while i < len(lines):
-    line = lines[i]
-    if line.startswith("COMPOSE_PROFILES="):
-        parts = [line[len("COMPOSE_PROFILES="):]]
-        i += 1
-        while i < len(lines) and not key_re.match(lines[i]):
-            parts.append(lines[i])
-            i += 1
-        found = "\n".join(parts)
-        continue
-    i += 1
-if found is not None:
-    sys.stdout.write(found)
-'
-}
-
-# Resolve Compose's effective COMPOSE_PROFILES when unset in the shell
-# (honouring .env / COMPOSE_ENV_FILES via `docker compose config --environment`,
-# including multiline values).
+# Resolve Compose's effective COMPOSE_PROFILES through structured Compose JSON
+# interpolation (honouring process env, .env, COMPOSE_ENV_FILES, multiline
+# values, and ignoring unrelated multiline variables whose body contains
+# `COMPOSE_PROFILES=`).
 resolve_compose_env_profiles() {
-	local env_out val
-	if ! env_out="$(docker compose config --environment 2>/dev/null)"; then
-		die "cannot resolve Compose environment before rollback"
+	local json val
+	if ! json="$(docker compose --project-directory "$ROOT" -f - config --format json 2>/dev/null <<'YAML'
+services:
+  _clanka_env_probe:
+    image: scratch
+    environment:
+      COMPOSE_PROFILES: "${COMPOSE_PROFILES:-}"
+YAML
+	)"; then
+		die "cannot resolve Compose environment"
 	fi
-	val="$(extract_compose_profiles_from_env <<<"$env_out")"
-	if [[ -z "$val" && -z "$env_out" && ! -v COMPOSE_ENV_FILES && -f "$ROOT/.env" ]] && declare -F dotenv_value >/dev/null 2>&1; then
-		val="$(dotenv_value "$ROOT/.env" COMPOSE_PROFILES)" ||
-			die "cannot parse $ROOT/.env for COMPOSE_PROFILES"
-	fi
+	val="$(python3 -I -c '
+import json, sys
+try:
+    cfg = json.load(sys.stdin)
+    svc = (cfg.get("services") or {}).get("_clanka_env_probe") or {}
+    env = svc.get("environment") or {}
+    val = env.get("COMPOSE_PROFILES")
+    if isinstance(val, str):
+        sys.stdout.write(val)
+    else:
+        sys.exit(2)
+except Exception:
+    sys.exit(1)
+' <<<"$json")" || die "cannot parse Compose environment JSON for COMPOSE_PROFILES"
 	printf '%s\n' "$val"
 }
 
@@ -799,15 +790,11 @@ ensure_receiver() {
 }
 
 # Enabling the receiver must preserve profiles selected in the shell or .env
-# (including multiline values).
+# (resolved through structured Compose JSON interpolation).
 enable_receiver() {
-	local profiles="${COMPOSE_PROFILES-}" env_out=""
+	local profiles="${COMPOSE_PROFILES-}"
 	if [[ ! -v COMPOSE_PROFILES ]]; then
-		env_out="$(docker compose config --environment 2>/dev/null || true)"
-		profiles="$(extract_compose_profiles_from_env <<<"$env_out")"
-		if [[ -z "$profiles" && -z "$env_out" && ! -v COMPOSE_ENV_FILES && -f "$ROOT/.env" ]] && declare -F dotenv_value >/dev/null 2>&1; then
-			profiles="$(dotenv_value "$ROOT/.env" COMPOSE_PROFILES 2>/dev/null || true)"
-		fi
+		profiles="$(resolve_compose_env_profiles)"
 	fi
 	profiles="$(profiles_add "$profiles" spotify)"
 	export COMPOSE_PROFILES="$profiles"
@@ -1338,6 +1325,33 @@ main() {
 		done <<<"$(docker compose config --images)"
 		((missing == 0)) || die "rollback images are missing for $sha"
 
+		# Verify every target active service is provably recoverable BEFORE
+		# stopping any container or running provisional `up`:
+		# - Any target service absent from the source Compose configuration
+		#   (target-only) that is already running in THIS project cannot be
+		#   restored from the source stack if provisional `up` replaces it ->
+		#   refuse immediately before touching containers.
+		# - Any target-only service that is NOT running is recorded in
+		#   ROLLBACK_ORIGINAL_STOPPED_DEPS so abort stops it if provisional
+		#   `up` starts it.
+		local target_active_services target_svc target_cids
+		target_active_services="$(docker compose config --services 2>/dev/null)" ||
+			die "cannot resolve target services before rollback"
+		while IFS= read -r target_svc; do
+			[[ -n "$target_svc" ]] || continue
+			if grep -qx "$target_svc" <<<"$orig_all_services"; then
+				continue
+			fi
+			target_cids="$(project_service_cids "$target_svc")" ||
+				die "cannot inspect running $target_svc container before rollback"
+			if [[ -n "$target_cids" ]]; then
+				die "refusing rollback: target-only service $target_svc is already running in $ROLLBACK_PROJECT and cannot be restored from the source Compose configuration; stop it first"
+			fi
+			if [[ "$target_svc" != "assistant" ]] &&
+				! array_contains "$target_svc" "${ROLLBACK_ORIGINAL_STOPPED_DEPS[@]}"; then
+				ROLLBACK_ORIGINAL_STOPPED_DEPS+=("$target_svc")
+			fi
+		done <<<"$target_active_services"
 		# The newer generation's staged audio owners must release Pulse/BlueZ
 		# before the legacy assistant starts. Probe whether assistant is already
 		# running in THIS project first, and fail closed before stopping
@@ -1353,25 +1367,6 @@ main() {
 		fi
 		stop_staged_audio_owners
 		ensure_one_audio_owner
-		# Also record any target-only active service (e.g. a legacy service not
-		# defined in the source Compose files) that is NOT running before
-		# provisional `up`, so abort stops it if provisional `up` starts it.
-		local target_active_services target_svc target_cids
-		target_active_services="$(docker compose config --services 2>/dev/null)" ||
-			die "cannot resolve target services before rollback up"
-		while IFS= read -r target_svc; do
-			[[ -n "$target_svc" && "$target_svc" != "assistant" ]] || continue
-			if array_contains "$target_svc" "${ROLLBACK_ORIGINAL_DEPS[@]}" ||
-				array_contains "$target_svc" "${ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]}" ||
-				array_contains "$target_svc" "${ROLLBACK_ORIGINAL_STOPPED_DEPS[@]}"; then
-				continue
-			fi
-			target_cids="$(project_service_cids "$target_svc")" ||
-				die "cannot inspect running $target_svc container before rollback"
-			if [[ -z "$target_cids" ]]; then
-				ROLLBACK_ORIGINAL_STOPPED_DEPS+=("$target_svc")
-			fi
-		done <<<"$target_active_services"
 		# Pass --remove-orphans=false explicitly (overriding any
 		# COMPOSE_REMOVE_ORPHANS=1 in the environment) until health and smoke
 		# both pass so the stopped staged containers stay intact and

@@ -51,11 +51,15 @@ cmd="${1:-}"
 shift || true
 case "$cmd" in
 compose)
-	# Global flags before the subcommand (image-keys.py passes --profile).
+	# Global flags before the subcommand (image-keys.py passes --profile;
+	# resolve_compose_env_profiles passes --project-directory and -f -).
 	profile_all=0
-	while [[ "${1:-}" == --profile || "${1:-}" == --env-file ]]; do
+	probe_stdin=0
+	while [[ "${1:-}" == --profile || "${1:-}" == --env-file || "${1:-}" == --project-directory || "${1:-}" == -f ]]; do
 		if [[ "${1:-}" == --profile && "${2:-}" == "*" ]]; then
 			profile_all=1
+		elif [[ "${1:-}" == -f && "${2:-}" == "-" ]]; then
+			probe_stdin=1
 		fi
 		shift 2
 	done
@@ -100,7 +104,12 @@ sys.stdout.write(found)
 			if [[ -f "$dir/inactive-services" ]]; then
 				grep -vxF -f "$dir/inactive-services" "$dir/services"
 			else
-				svc_out="$(cat "$dir/services")"
+				head_sha="$(git rev-parse --short HEAD 2>/dev/null || true)"
+				if [[ -n "$head_sha" && -f "$dir/services-at-$head_sha" ]]; then
+					svc_out="$(cat "$dir/services-at-$head_sha")"
+				else
+					svc_out="$(cat "$dir/services")"
+				fi
 				if [[ -f "$dir/lights-profile-service" && "$profile_all" -eq 0 ]] && [[ ",${eff_norm}," != *,lights,* ]]; then
 					svc_out="$(grep -vxF "lights" <<<"$svc_out" || true)"
 				fi
@@ -142,7 +151,38 @@ sys.stdout.write(found)
 			fi
 			;;
 		--environment) cat "$dir/compose-environment" 2>/dev/null || true ;;
-		--format) cat "$dir/config.json" 2>/dev/null || echo '{"services":{}}' ;;
+		--format)
+			if [[ "$probe_stdin" -eq 1 ]]; then
+				python3 -I - "$dir" <<'PY'
+import json, os, re, sys
+d = sys.argv[1]
+if "COMPOSE_PROFILES" in os.environ:
+    val = os.environ["COMPOSE_PROFILES"]
+elif os.path.isfile(os.path.join(d, "compose-profiles-env")):
+    val = open(os.path.join(d, "compose-profiles-env"), encoding="utf-8").read()
+elif os.path.isfile(os.path.join(d, "compose-environment")):
+    lines = open(os.path.join(d, "compose-environment"), encoding="utf-8").read().splitlines()
+    key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+    val = ""
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith("COMPOSE_PROFILES="):
+            parts = [lines[i][len("COMPOSE_PROFILES="):]]
+            i += 1
+            while i < len(lines) and not key_re.match(lines[i]):
+                parts.append(lines[i])
+                i += 1
+            val = "\n".join(parts)
+            continue
+        i += 1
+else:
+    val = ""
+print(json.dumps({"services": {"_clanka_env_probe": {"environment": {"COMPOSE_PROFILES": val}}}}))
+PY
+			else
+				cat "$dir/config.json" 2>/dev/null || echo '{"services":{}}'
+			fi
+			;;
 		*) echo "services: {}" ;;
 		esac
 		;;
@@ -1575,6 +1615,44 @@ EOF
 	assert_calls_contains "abort restores only originally running dashboard-web" \
 		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps dashboard-web"
 	assert_calls_not_contains "abort never passes originally stopped soloist to recovery up" "--no-deps dashboard-web soloist"
+
+	# 6. Running target-only service absent from the source Compose config must
+	# be refused BEFORE stopping any audio owner or running provisional up.
+	git -C "$repo" checkout -q main
+	local before_short
+	before_short=$(git -C "$repo" rev-parse --short HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant dashboard-web wakeword
+	# Source commit lacks dashboard-web; target commit defines dashboard-web.
+	printf 'voice\nwakeword\n' >"$SCENARIO/services-at-$before_short"
+	printf 'assistant\ndashboard-web\nwakeword\n' >"$SCENARIO/services-at-$short"
+	printf 'clanka/assistant:%s\nclanka/dashboard-web:%s\nclanka/wakeword:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nwakeword\ndashboard-web\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_nonzero "running target-only service absent from source config refuses rollback"
+	assert_out_contains "target-only running service refusal is explained" "target-only service dashboard-web is already running"
+	assert_calls_not_contains "target-only refusal happens before stopping voice" "stopped voice"
+	assert_calls_not_contains "target-only refusal happens before compose up" "docker compose up"
+	if [[ "$(git -C "$repo" rev-parse --short HEAD)" == "$before_short" ]]; then pass; else fail "target-only refusal must restore HEAD"; fi
+
+	# When the target-only service is NOT running beforehand, rollback runs and
+	# abort stops it cleanly if provisional up started it.
+	new_scenario
+	set_services assistant dashboard-web wakeword
+	printf 'voice\nwakeword\n' >"$SCENARIO/services-at-$before_short"
+	printf 'assistant\ndashboard-web\nwakeword\n' >"$SCENARIO/services-at-$short"
+	printf 'clanka/assistant:%s\nclanka/dashboard-web:%s\nclanka/wakeword:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nwakeword\n' >"$SCENARIO/running"
+	printf 'assistant\ndashboard-web\n' >"$SCENARIO/up-starts-services"
+	run_deploy "$repo" "$first"
+	assert_nonzero "aborted rollback with target-only stopped dashboard-web exits non-zero"
+	assert_calls_contains "abort stops target-only dashboard-web started by provisional up" "stopped dashboard-web"
+	assert_calls_contains "abort restores originally running wakeword" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword"
+	assert_calls_contains "abort restarts preserved voice" "started voice"
 }
 
 test_legacy_to_legacy_rollback_abort_restores_embed_before_assistant() {
@@ -1832,6 +1910,32 @@ EOF
 	run_deploy "$repo" "$first"
 	assert_status 0 "receiver setup preserves all profiles from multiline .env"
 	assert_env_contains "receiver setup keeps later lines when adding spotify" "COMPOSE_PROFILES=hermes,alpha,spotify"
+
+	# Case H: real Docker Compose structured JSON interpolation ignores an
+	# unrelated multiline Z_NOTE variable whose body contains a spoofed
+	# `COMPOSE_PROFILES=legacy` line while preserving multiline
+	# `COMPOSE_PROFILES="spotify,\n lights"`.
+	if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+		local probe_dir resolved_profiles
+		probe_dir="$(mktemp -d "$TMP/compose-probe.XXXXXX")"
+		printf 'COMPOSE_PROFILES="spotify,\n lights"\nZ_NOTE="hello\nCOMPOSE_PROFILES=legacy"\n' >"$probe_dir/.env"
+		resolved_profiles="$(
+			env -u COMPOSE_PROFILES -u COMPOSE_FILE -u COMPOSE_ENV_FILES \
+				docker compose --project-directory "$probe_dir" -f - config --format json 2>/dev/null <<'YAML' | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["services"]["_clanka_env_probe"]["environment"]["COMPOSE_PROFILES"])'
+services:
+  _clanka_env_probe:
+    image: scratch
+    environment:
+      COMPOSE_PROFILES: "${COMPOSE_PROFILES:-}"
+YAML
+		)"
+		if [[ "$resolved_profiles" == $'spotify,\n lights' ]]; then
+			pass
+		else
+			fail "real Compose structured probe got '$resolved_profiles' instead of multiline spotify+lights"
+		fi
+		rm -rf "$probe_dir"
+	fi
 	git -C "$repo" checkout -q main
 }
 

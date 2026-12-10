@@ -54,12 +54,15 @@ services whose image or config changed; the rest keep running.
 A branch with commits that are not on its upstream is refused: only pushed
 commits are deployed.
 
-With a SHA: check that commit out, verify its clanka/<service>:<sha> images
-already exist locally and start the stack with --no-build. This is the
-rollback path; it never computes or restores content-key tags. If a rollback
-precondition fails before the container transition, the original checkout is
-restored. Running staged voice/lights containers are stopped before a rollback
-to the legacy assistant generation, and the prune runs after the health wait.
+With a SHA: check that commit out, resolve the receiver profile, verify every
+image it will run (including the spotify image) already exists locally and
+start the stack with --no-build. This is the rollback path; it never computes
+or restores content-key tags. If the rollback aborts before `docker compose up`
+succeeds, the original checkout is restored and any staged voice/lights
+containers it stopped are started again, unless the legacy assistant is
+running (two audio owners must not fight for Pulse/BlueZ). Running staged
+voice/lights containers are stopped before a rollback to the legacy assistant
+generation, and the prune runs after the health wait.
 
 --check-audio-owner: run only the single-audio-owner/BlueZ preflight (used by
 Makefile `up`/`spotify-up`) and exit 0 when the running stack has exactly one
@@ -83,18 +86,53 @@ EOF
 }
 
 # A rollback checks out a detached commit before it can read that commit's
-# Compose file. When a precondition then fails (missing image, audio-owner
-# conflict), put the original branch or commit back instead of leaving the
-# checkout detached. Cleared just before the container transition, after which
-# a failed deploy intentionally stays on the attempted commit.
+# Compose file. When it aborts (missing image, receiver setup failure,
+# audio-owner conflict, a failed `docker compose up`) put the original branch
+# or commit back and, only when the legacy assistant did not start, restart the
+# staged audio owners that stop_staged_audio_owners stopped. ROLLBACK_PENDING is
+# cleared only after `up` succeeds, so a failed transition rolls the whole
+# handoff back instead of leaving the working audio stack stopped.
 ROLLBACK_ORIGINAL_REF=""
 ROLLBACK_PENDING=0
+ROLLBACK_STOPPED_CONTAINERS=()
+
+# Fail closed when the probe fails: assume the assistant is (or may be) running
+# and leave the stopped owners stopped rather than start a competing audio
+# owner.
+assistant_container_present() {
+	local out
+	if ! out="$(docker ps -q --filter label=com.docker.compose.service=assistant 2>/dev/null)"; then
+		return 0
+	fi
+	[[ -n "$out" ]]
+}
+
+restart_rollback_stopped_containers() {
+	local id
+	((${#ROLLBACK_STOPPED_CONTAINERS[@]} > 0)) || return 0
+	if assistant_container_present; then
+		warn "the legacy assistant is running; not restarting the audio owners the aborted rollback stopped (two owners must not fight for Pulse/BlueZ)"
+		return 0
+	fi
+	for id in "${ROLLBACK_STOPPED_CONTAINERS[@]}"; do
+		if docker start "$id" >/dev/null 2>&1; then
+			warn "restarted $id after the aborted rollback"
+		else
+			warn "could not restart $id after the aborted rollback"
+		fi
+	done
+	ROLLBACK_STOPPED_CONTAINERS=()
+}
 
 restore_rollback_head() {
 	local status=$?
-	if ((status != 0 && ROLLBACK_PENDING == 1)) && [[ -n "$ROLLBACK_ORIGINAL_REF" ]]; then
-		git checkout --quiet "$ROLLBACK_ORIGINAL_REF" 2>/dev/null ||
-			warn "could not restore $ROLLBACK_ORIGINAL_REF after the aborted rollback"
+	if ((status == 0 || ROLLBACK_PENDING != 1)) || [[ -z "$ROLLBACK_ORIGINAL_REF" ]]; then
+		return 0
+	fi
+	if git checkout --quiet "$ROLLBACK_ORIGINAL_REF" 2>/dev/null; then
+		restart_rollback_stopped_containers
+	else
+		warn "could not restore $ROLLBACK_ORIGINAL_REF after the aborted rollback"
 	fi
 }
 trap restore_rollback_head EXIT
@@ -421,9 +459,10 @@ prepare_images() {
 # staged voice bridge or lights service: both own Pulse/BlueZ, and `up
 # --remove-orphans` would otherwise fight over the devices. Stop the staged
 # containers first when the target Compose file defines the legacy assistant
-# and does not itself select voice.
+# and does not itself select voice. Every id is recorded before the stop so an
+# aborted rollback can start it again (see restore_rollback_head).
 stop_staged_audio_owners() {
-	local active svc ids
+	local active svc ids one
 	active="$(docker compose config --services 2>/dev/null)" ||
 		die "cannot resolve the rollback services"
 	grep -qx assistant <<<"$active" || return 0
@@ -435,6 +474,9 @@ stop_staged_audio_owners() {
 			die "cannot inspect running $svc containers"
 		[[ -n "$ids" ]] || continue
 		log "stopping staged $svc before the rollback"
+		while IFS= read -r one; do
+			[[ -n "$one" ]] && ROLLBACK_STOPPED_CONTAINERS+=("$one")
+		done <<<"$ids"
 		# shellcheck disable=SC2086  # one container id per line
 		docker stop $ids >/dev/null || die "could not stop staged $svc"
 	done
@@ -556,6 +598,16 @@ main() {
 		done < <(compgen -e)
 		log "reusing the images deployed for $sha"
 
+		# Resolve the receiver profile and validate its prerequisites BEFORE
+		# the image check and before anything is stopped. The spotify profile
+		# (enabled when a receiver key is present) adds the spotify rollback
+		# image, so that image must be validated too, and a receiver setup
+		# failure must abort before the working audio stack is touched. The
+		# setup only provisions host files; it starts no container.
+		if receiver_key_present; then
+			enable_receiver
+		fi
+
 		# Fail before touching containers when a rollback image is absent.
 		image=""
 		missing=0
@@ -571,19 +623,16 @@ main() {
 		# The newer generation's staged audio owners must release Pulse/BlueZ
 		# before the legacy assistant starts.
 		stop_staged_audio_owners
-
-		if receiver_key_present; then
-			enable_receiver
-		fi
 		ensure_one_audio_owner
-		# Past this point the container transition is attempted; a failure
-		# leaves the checkout on the attempted commit (the watcher behavior).
-		ROLLBACK_PENDING=0
+		# ROLLBACK_PENDING stays set through `up`: an aborted transition that
+		# did not start the legacy assistant restores the checkout and starts
+		# the audio owners it stopped.
 		if ! docker compose up -d --no-build --remove-orphans; then
 			printf -- '--- docker compose ps ---\n' >&2
 			docker compose ps >&2 || true
 			die "docker compose up failed"
 		fi
+		ROLLBACK_PENDING=0
 	else
 		ensure_on_branch
 		if [[ -n "${DEPLOY_EXPECTED_SHA:-}" ]]; then

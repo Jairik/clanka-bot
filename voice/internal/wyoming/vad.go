@@ -49,7 +49,8 @@ func (c *Client) OpenVAD(ctx context.Context, format Format) (*VADStream, error)
 		s.Close()
 		return nil, err
 	}
-	ev, err := readEvent(s.reader, s.readTimeout)
+	s.armReadDeadline()
+	ev, err := readEvent(s.reader, 0)
 	if err != nil {
 		s.Close()
 		return nil, s.mapError(err)
@@ -79,7 +80,8 @@ func (s *VADStream) Score(pcm []byte) (float64, error) {
 	if err := writeEvent(s.conn, s.timeout, "audio-chunk", AudioStartData(s.format.Rate, s.format.Width, s.format.Channels), pcm); err != nil {
 		return 0, s.mapError(err)
 	}
-	ev, err := readEvent(s.reader, s.readTimeout)
+	s.armReadDeadline()
+	ev, err := readEvent(s.reader, 0)
 	if err != nil {
 		return 0, s.mapError(err)
 	}
@@ -112,8 +114,29 @@ func (s *VADStream) mapError(err error) error {
 	if ctxErr := s.ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
+	if isTimeout(err) && s.readTimeout > 0 {
+		return fmt.Errorf("wyoming: vad: no response within %s: %w", s.readTimeout, err)
+	}
 	if isClosed(err) {
 		return fmt.Errorf("wyoming: vad stream closed: %w", err)
 	}
 	return fmt.Errorf("wyoming: vad: %w", err)
+}
+
+// armReadDeadline arms the deadline for the next event. readEvent cannot arm it
+// here: it only sets a deadline when the reader itself is a net.Conn, and the
+// VAD stream reads through a *bufio.Reader. A silent peer would otherwise block
+// the handshake or Score forever, so the stream sets the deadline on its
+// connection. The read-idle timeout and the caller's context deadline both
+// bound the wait; with neither, the deadline is cleared and only Close or
+// cancellation can unblock the read.
+func (s *VADStream) armReadDeadline() {
+	var deadline time.Time
+	if s.readTimeout > 0 {
+		deadline = time.Now().Add(s.readTimeout)
+	}
+	if ctxDeadline, ok := s.ctx.Deadline(); ok && (deadline.IsZero() || ctxDeadline.Before(deadline)) {
+		deadline = ctxDeadline
+	}
+	_ = s.conn.SetReadDeadline(deadline)
 }

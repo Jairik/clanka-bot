@@ -91,6 +91,9 @@ func run(cfg config.Config, logger *slog.Logger) error {
 		musicEvents = streams
 		musicProbe = streams
 		ducker = music.NewDucker(streams, cfg.DuckPercent, logger)
+		// A failed restore retries in the background; Close ends that retry at
+		// shutdown after the final Reset below has had its chance.
+		defer ducker.Close()
 		// A crash can leave a Pulse stream input at the ducked level; restore
 		// it once before any speech starts.
 		resetCtx, resetCancel := context.WithTimeout(ctx, 2*time.Second)

@@ -30,6 +30,30 @@ func (s *fakeStreams) SetPercent(_ context.Context, percent int) error {
 	return nil
 }
 
+// calls is how many times a level was attempted, including failures.
+func (s *fakeStreams) calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.setting)
+}
+
+// history is every level that was actually applied.
+func (s *fakeStreams) history() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int(nil), s.levels...)
+}
+
+// last is the most recent applied level.
+func (s *fakeStreams) last() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.levels) == 0 {
+		return -1
+	}
+	return s.levels[len(s.levels)-1]
+}
+
 func TestDuckIsRefcountedAndRestores(t *testing.T) {
 	streams := &fakeStreams{}
 	d := NewDucker(streams, 25, nil)
@@ -85,6 +109,7 @@ func TestResetRestoresAfterACrash(t *testing.T) {
 func TestDuckFailureStillReturnsRestore(t *testing.T) {
 	streams := &fakeStreams{fail: true}
 	d := NewDucker(streams, 25, nil)
+	defer d.Close()
 	restore, err := d.Duck(context.Background())
 	if err == nil {
 		t.Fatal("expected the fake pactl failure")
@@ -269,6 +294,7 @@ func TestReapplyDoesNothingWithoutAHolder(t *testing.T) {
 func TestPulseEventRetriesAFailedFinalRestore(t *testing.T) {
 	streams := &fakeStreams{}
 	d := NewDucker(streams, 25, nil)
+	defer d.Close()
 	events := &fakeEvents{ch: make(chan struct{}, 4)}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -303,5 +329,92 @@ func TestPulseEventRetriesAFailedFinalRestore(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("watcher did not stop")
+	}
+}
+
+// A final restore failure must come back on its own. The stream stays open and
+// no Pulse event ever fires, so only the background retry can undo the duck.
+func TestFailedFinalRestoreRetriesInTheBackground(t *testing.T) {
+	streams := &fakeStreams{}
+	d := NewDucker(streams, 25, nil)
+	// Long enough that the immediate "still ducked" check below cannot race the
+	// first retry, short enough for a fast test.
+	d.retryInterval = 20 * time.Millisecond
+	d.retryAttempts = 4
+	defer d.Close()
+
+	restore, err := d.Duck(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	streams.mu.Lock()
+	streams.failNext = 1
+	streams.mu.Unlock()
+
+	// The release fails, so the track is still ducked.
+	restore()
+	if got := streams.last(); got != 25 {
+		t.Fatalf("level after a failed restore = %d, want the ducked 25", got)
+	}
+
+	// The backend recovers with no Pulse event and no new turn.
+	waitLevel(t, streams, 100)
+}
+
+// A new holder cancels a pending restore retry, so the retry cannot restore
+// full volume over the new duck.
+func TestNewHoldCancelsTheRestoreRetry(t *testing.T) {
+	streams := &fakeStreams{}
+	d := NewDucker(streams, 25, nil)
+	d.retryInterval = 40 * time.Millisecond
+	d.retryAttempts = 4
+	defer d.Close()
+
+	restore, err := d.Duck(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	streams.mu.Lock()
+	streams.failNext = 1
+	streams.mu.Unlock()
+	restore()
+
+	next, err := d.Duck(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Several retry intervals pass while the new holder is active.
+	time.Sleep(150 * time.Millisecond)
+	for _, level := range streams.history() {
+		if level == 100 {
+			t.Fatalf("levels = %v; a superseded restore retry must not unduck", streams.history())
+		}
+	}
+
+	next()
+	waitLevel(t, streams, 100)
+}
+
+// Close ends the retry goroutine, so a ducker shutting down stops touching the
+// stream.
+func TestCloseStopsTheRestoreRetry(t *testing.T) {
+	streams := &fakeStreams{fail: true}
+	d := NewDucker(streams, 25, nil)
+	d.retryInterval = time.Millisecond
+	d.retryAttempts = 1 << 20
+
+	restore, err := d.Duck(context.Background())
+	if err == nil {
+		t.Fatal("expected the synthetic pactl failure")
+	}
+	restore()
+
+	// Let the retry run a few times, then close while it is still failing.
+	time.Sleep(20 * time.Millisecond)
+	d.Close()
+	after := streams.calls()
+	time.Sleep(30 * time.Millisecond)
+	if got := streams.calls(); got != after {
+		t.Fatalf("retry touched the stream %d more times after Close", got-after)
 	}
 }

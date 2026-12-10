@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 )
@@ -189,5 +191,106 @@ func TestVADPayloadIsPCM(t *testing.T) {
 	pcm := []byte{0x34, 0x12}
 	if binary.LittleEndian.Uint16(pcm) != 0x1234 {
 		t.Fatal("test fixture is not little-endian")
+	}
+}
+
+// silentVADPeer accepts VAD sessions and then stops answering, the shape of a
+// wedged Wyoming VAD service. ready controls whether the handshake is answered.
+type silentVADPeer struct {
+	ln    net.Listener
+	ready bool
+}
+
+func newSilentVADPeer(t *testing.T, ready bool) *silentVADPeer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := &silentVADPeer{ln: ln, ready: ready}
+	t.Cleanup(func() { _ = ln.Close() })
+	go peer.serve()
+	return peer
+}
+
+func (p *silentVADPeer) serve() {
+	for {
+		conn, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		go p.handle(conn)
+	}
+}
+
+func (p *silentVADPeer) handle(conn net.Conn) {
+	defer conn.Close()
+	reader := bufio.NewReader(conn)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		var ev testEvent
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			return
+		}
+		if ev.PayloadLength > 0 {
+			_, _ = io.CopyN(io.Discard, reader, int64(ev.PayloadLength))
+		}
+		if p.ready && ev.Type == "vad-start" {
+			writeWire(conn, "vad-ready", nil, nil)
+		}
+	}
+}
+
+func TestOpenVADTimesOutOnASilentPeer(t *testing.T) {
+	peer := newSilentVADPeer(t, false)
+	client := NewClient(peer.ln.Addr().String())
+	// Only the read-idle timeout is short; the dial keeps its default so a slow
+	// loopback connect under -race cannot fail the test for the wrong reason.
+	client.readTimeout = 15 * time.Millisecond
+
+	started := time.Now()
+	_, err := client.OpenVAD(context.Background(), Format{Rate: 16000, Width: 2, Channels: 1})
+	elapsed := time.Since(started)
+	if err == nil {
+		t.Fatal("OpenVAD returned on a silent peer; the handshake read has no deadline")
+	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("err = %v, want an expired deadline", err)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("OpenVAD blocked for %s, want a prompt timeout", elapsed)
+	}
+}
+
+func TestScoreTimesOutOnASilentPeer(t *testing.T) {
+	peer := newSilentVADPeer(t, true)
+	client := NewClient(peer.ln.Addr().String())
+	client.readTimeout = 15 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	vad, err := client.OpenVAD(ctx, Format{Rate: 16000, Width: 2, Channels: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vad.Close()
+
+	started := time.Now()
+	_, err = vad.Score([]byte{1, 2, 3, 4})
+	elapsed := time.Since(started)
+	if err == nil {
+		t.Fatal("Score returned on a silent peer; the score read has no deadline")
+	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("err = %v, want an expired deadline", err)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("Score blocked for %s, want a prompt timeout", elapsed)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("ctx was canceled (%v); the read deadline must end the score", ctx.Err())
 	}
 }

@@ -720,18 +720,21 @@ The script resolves the Compose project (or takes `--project`), holds the same
 deploy flock as `scripts/deploy.sh`, stops `core` around the snapshot unless
 `--no-stop` is passed, mounts the source volume read-only, verifies the archive
 lists cleanly, and restarts `core`. A backup refuses when any container on the
-host, including one from another Compose project, still has the target volume
-mounted. A restore also refuses while `core` runs and while any host container
-still mounts the volume.
+host, including one from another Compose project, holds a read-write mount of
+the target volume (even with `--no-stop`); a read-only reader such as Pocket
+TTS on `assistant-voices:ro` is allowed. A restore refuses while `core` runs
+and while any host container still mounts the volume, read-only included.
 
-The restore swap is atomic. The archive is extracted beside `/data`, every
-existing entry is parked in a sibling directory, and the staged tree is moved
-in; if extraction, ownership or either move phase fails, the parked originals
-are moved back before the container exits non-zero. A successful restore
-replaces the whole volume, so stale files that were not in the archive are
-removed. Ownership follows the volume generation: Hermes volumes are
-`10000:10000` with `/data/.env` mode 0600, while legacy `assistant-data`,
-`assistant-voices` and `assistant-samples` volumes use
+The restore swap is atomic. The archive is extracted into a unique staging
+directory beside `/data`, every existing entry is parked in a unique sibling
+directory, and the staged tree is moved in; if extraction, ownership or either
+move phase fails, the parked originals are moved back before the container
+exits non-zero. A leftover `.clanka-prev.*` directory from an interrupted
+restore fails a retry closed instead of being deleted, so the parked originals
+stay recoverable. A successful restore replaces the whole volume, so stale
+files that were not in the archive are removed. Ownership follows the volume
+generation: Hermes volumes are `10000:10000` with `/data/.env` mode 0600, while
+legacy `assistant-data`, `assistant-voices` and `assistant-samples` volumes use
 `ASSISTANT_UID:ASSISTANT_GID` (default `1000:1000`, read from the environment
 or `$ROOT/.env`) and keep `/data/assistant.db` mode 0600. Legacy volumes are
 optional read-only backup inputs and are never mutated by a backup.

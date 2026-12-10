@@ -830,6 +830,27 @@ test_voice_busy_port_is_read_from_the_env_file() {
 	assert_out_contains "the .env deferral names the reason" "audio owner is busy (music); deferring $short"
 }
 
+test_process_environment_port_wins_over_the_env_file() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	printf 'CLANKA_VOICE_BUSY_PORT=9876\n' >"$repo/.env"
+	WATCH_BUSY_URL="__UNSET__"
+	WATCH_VOICE_PORT=9998
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["speaking"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "an exported busy port wins without an error"
+	if grep -qF 'http://127.0.0.1:9998/busy' "$SCENARIO/exec-calls"; then
+		pass
+	else
+		fail "the process-environment port must win over .env, like Compose"
+	fi
+	assert_out_contains "the deferral still names the reason" "audio owner is busy (speaking); deferring $short"
+}
+
 test_legacy_busy_port_is_read_from_the_env_file() {
 	local repo short
 	repo=$(new_repo)
@@ -975,6 +996,7 @@ run_test test_voice_probe_unreachable_falls_back_to_assistant
 run_test test_both_busy_probes_unreachable_deploys
 run_test test_voice_busy_port_can_be_overridden
 run_test test_voice_busy_port_is_read_from_the_env_file
+run_test test_process_environment_port_wins_over_the_env_file
 run_test test_legacy_busy_port_is_read_from_the_env_file
 run_test test_explicit_empty_busy_url_disables_the_probe
 run_test test_busy_deferral_is_capped

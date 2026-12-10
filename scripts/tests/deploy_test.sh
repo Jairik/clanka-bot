@@ -68,7 +68,15 @@ compose)
 				cat "$dir/services"
 			fi
 			;;
-		--images) cat "$dir/images" ;;
+		--images)
+			# config --images honours the active profiles: a ref listed in
+			# spotify-images is defined but not active until spotify is.
+			if [[ -f "$dir/spotify-images" ]] && [[ ",${COMPOSE_PROFILES-}," != *,spotify,* ]]; then
+				grep -vxF -f "$dir/spotify-images" "$dir/images"
+			else
+				cat "$dir/images"
+			fi
+			;;
 		--environment) cat "$dir/compose-environment" 2>/dev/null || true ;;
 		--format) cat "$dir/config.json" 2>/dev/null || echo '{"services":{}}' ;;
 		*) echo "services: {}" ;;
@@ -148,8 +156,12 @@ image)
 	case "$sub" in
 	inspect)
 		if [[ -f "$dir/images-missing" ]]; then
-			echo "Error response from daemon: No such image" >&2
-			exit 1
+			# An empty file makes every image missing; a populated one names
+			# the only refs this host lacks.
+			if [[ ! -s "$dir/images-missing" ]] || grep -qxF -- "${1:-}" "$dir/images-missing"; then
+				echo "Error response from daemon: No such image" >&2
+				exit 1
+			fi
 		fi
 		# local-images, when present, lists the only refs on this host;
 		# `docker tag` adds to it.
@@ -217,6 +229,18 @@ stop)
 		esac
 	done
 	echo "stopped"
+	;;
+start)
+	for arg in "$@"; do
+		case "$arg" in
+		cid-*)
+			svc="${arg#cid-}"
+			echo "$svc" >>"$dir/running"
+			echo "started $svc" >>"$dir/calls"
+			;;
+		esac
+	done
+	echo "started"
 	;;
 tag)
 	[[ -f "$dir/local-images" ]] && printf '%s\n' "${2:-}" >>"$dir/local-images"
@@ -626,6 +650,114 @@ test_rollback_stops_staged_audio_owners_before_the_legacy_stack() {
 	assert_out_not_contains "the rollback never hits the audio-owner conflict" "stop the running audio owner"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$first" ]]; then pass; else fail "rollback stays on the requested commit"; fi
 	if [[ "$(cat "$repo/.git/deployed-sha" 2>/dev/null)" == "$first" ]]; then pass; else fail "rollback records its full SHA after the handoff"; fi
+}
+
+test_rollback_validates_the_spotify_image_before_stopping() {
+	local repo first before short
+	repo=$(new_repo)
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	# The receiver key (created by new_scenario) enables the spotify profile;
+	# the receiver is only part of the rollback service set once
+	# enable_receiver has run. Its image is the one missing from this host.
+	set_services assistant soloist
+	printf 'clanka/assistant:%s\nclanka/soloist:%s\n' "$short" "$short" >"$SCENARIO/images"
+	printf 'clanka/soloist:%s\n' "$short" >"$SCENARIO/spotify-images"
+	printf 'clanka/soloist:%s\n' "$short" >"$SCENARIO/images-missing"
+	set_health assistant healthy
+	set_health soloist healthy
+	printf 'voice\nlights\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_nonzero "a missing spotify rollback image fails the rollback"
+	assert_out_contains "the missing spotify image is named" "missing image clanka/soloist:$short"
+	assert_calls_not_contains "the staged voice bridge is not stopped before validation" "stopped voice"
+	assert_calls_not_contains "the staged lights service is not stopped before validation" "stopped lights"
+	assert_calls_not_contains "the rollback never reaches compose up" "docker compose up"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted rollback must restore the original commit"; fi
+	if [[ "$(git -C "$repo" rev-parse --abbrev-ref HEAD)" == "main" ]]; then pass; else fail "aborted rollback must restore the original branch"; fi
+}
+
+test_rollback_receiver_setup_failure_stops_before_the_audio_handoff() {
+	local repo first before
+	repo=$(new_repo)
+	cat >"$repo/scripts/soloist-setup.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic receiver setup failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/soloist-setup.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing receiver setup"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	new_scenario
+	set_services assistant soloist
+	printf 'clanka/assistant:%s\nclanka/soloist:%s\n' \
+		"$(git -C "$repo" rev-parse --short "$first")" "$(git -C "$repo" rev-parse --short "$first")" >"$SCENARIO/images"
+	printf 'voice\nlights\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_nonzero "a receiver setup failure aborts the rollback"
+	assert_out_contains "the receiver failure is reported" "could not prepare the Soloist receiver"
+	assert_calls_not_contains "no audio owner is stopped before receiver setup" "stopped voice"
+	assert_calls_not_contains "the rollback never reaches compose up" "docker compose up"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "receiver failure must restore the original commit"; fi
+}
+
+test_rollback_restarts_stopped_audio_owners_when_up_fails() {
+	local repo first before short
+	repo=$(new_repo)
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant
+	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\n' >"$SCENARIO/running"
+	: >"$SCENARIO/up-fails"
+	run_deploy "$repo" "$first"
+	assert_nonzero "a failed rollback transition exits non-zero"
+	assert_calls_contains "the staged voice bridge was stopped" "stopped voice"
+	assert_calls_contains "the stopped voice bridge is started again" "started voice"
+	assert_calls_contains "the stopped lights service is started again" "started lights"
+	assert_calls_order "the restart follows the stop" "stopped voice" "started voice"
+	assert_out_contains "the restart is reported" "restarted cid-voice after the aborted rollback"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "failed up must restore the original commit"; fi
+}
+
+test_rollback_does_not_restart_audio_owners_beside_a_running_assistant() {
+	local repo first before short
+	repo=$(new_repo)
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant
+	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/images"
+	# The legacy assistant is already running and is the surviving audio
+	# owner: restarting voice/lights would make two owners fight over Pulse.
+	printf 'assistant\nvoice\nlights\n' >"$SCENARIO/running"
+	: >"$SCENARIO/up-fails"
+	run_deploy "$repo" "$first"
+	assert_nonzero "a failed rollback transition exits non-zero"
+	assert_calls_contains "the staged voice bridge was stopped" "stopped voice"
+	assert_calls_not_contains "a running assistant keeps voice stopped" "started voice"
+	assert_calls_not_contains "a running assistant keeps lights stopped" "started lights"
+	assert_out_contains "the guard is explained" "not restarting the audio owners"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "failed up must restore the original commit"; fi
 }
 
 test_reports_timeout_with_diagnostics() {
@@ -1141,6 +1273,10 @@ run_test test_receiver_preserves_selected_profiles
 run_test test_make_up_runs_optional_setup_without_key
 run_test test_rollback_removes_orphans_from_a_newer_service_set
 run_test test_rollback_stops_staged_audio_owners_before_the_legacy_stack
+run_test test_rollback_validates_the_spotify_image_before_stopping
+run_test test_rollback_receiver_setup_failure_stops_before_the_audio_handoff
+run_test test_rollback_restarts_stopped_audio_owners_when_up_fails
+run_test test_rollback_does_not_restart_audio_owners_beside_a_running_assistant
 run_test test_reports_timeout_with_diagnostics
 run_test test_reports_unhealthy_service
 run_test test_cold_start_grace_then_healthy

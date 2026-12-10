@@ -115,6 +115,21 @@ assert_no_restore_leftovers() {
 	fi
 }
 
+assert_restore_cmd_contains() {
+	local desc=$1 needle=$2
+	if grep -qF -- "$needle" "$SCENARIO/restore-cmd" 2>/dev/null; then pass; else fail "$desc: restore script lacks '$needle'"; fi
+}
+
+assert_restore_cmd_not_contains() {
+	local desc=$1 needle=$2
+	if grep -qF -- "$needle" "$SCENARIO/restore-cmd" 2>/dev/null; then fail "$desc: restore script unexpectedly contains '$needle'"; else pass; fi
+}
+
+tree_state() {
+	local dir=$1
+	find "$dir" -type f -exec sha256sum {} + 2>/dev/null | sort
+}
+
 assert_archive_contains() {
 	local desc=$1 path=$2 needle=$3
 	if grep -qF -- "$needle" < <(tar -tzf "$path" 2>/dev/null); then pass; else fail "$desc: archive lacks '$needle'"; fi
@@ -196,9 +211,29 @@ ps)
 		volume=*) vol="${arg#volume=}" ;;
 		esac
 	done
+	if [[ -n "$vol" && -f "$dir/mounts/$vol" ]]; then
+		cat "$dir/mounts/$vol"
+	fi
 	if [[ -n "$vol" && -f "$dir/foreign-writer-$vol" ]]; then
 		echo "foreign-container-$vol"
 	fi
+	;;
+inspect)
+	# Container mounts for the writer probe come from mount-json/<cid>.
+	# Everything else (core_image's -f '{{.Image}}' probe) keeps the generic
+	# passthrough this stub has always had.
+	target=""
+	for last; do :; done
+	target="${last:-}"
+	if [[ -f "$dir/mount-json/$target" ]]; then
+		if [[ -f "$dir/inspect-fails" ]]; then
+			echo "Error response from daemon: no such container" >&2
+			exit 1
+		fi
+		cat "$dir/mount-json/$target"
+		exit 0
+	fi
+	echo "stub docker inspect $*"
 	;;
 run)
 	vol=""
@@ -357,6 +392,18 @@ make_volume() {
 	local name=$1
 	mkdir -p "$SCENARIO/volumes/testproj_$name"
 	printf 'marker for %s\n' "$name" >"$SCENARIO/volumes/testproj_$name/marker.txt"
+}
+
+# Register a running container that mounts the volume. rw is true or false,
+# so the tests can tell a real writer from a healthy read-only reader (the
+# Pocket TTS case on assistant-voices:ro).
+add_mount() {
+	local volume=$1 cid=$2 rw=$3
+	mkdir -p "$SCENARIO/mounts" "$SCENARIO/mount-json"
+	printf '%s\n' "$cid" >>"$SCENARIO/mounts/$volume"
+	cat >"$SCENARIO/mount-json/$cid" <<JSON
+[{"Mounts":[{"Type":"volume","Name":"$volume","RW":$rw}]}]
+JSON
 }
 
 run_backup() {
@@ -551,6 +598,9 @@ test_restore_writes_the_volume_and_permissions() {
 	assert_calls_contains "restore forces the durable env mode" "chmod 0600"
 	assert_chown_contains "restore chowns to the hermes user" "chown -R 10000:10000"
 	assert_chown_not_contains "a hermes restore does not use the legacy owner" "1000:1000"
+	assert_restore_cmd_contains "restore stages through a unique mktemp directory" "mktemp -d /data/.clanka-restore.XXXXXX"
+	assert_restore_cmd_contains "restore parks through a unique mktemp directory" "mktemp -d /data/.clanka-prev.XXXXXX"
+	assert_restore_cmd_not_contains "restore never names staging by PID" ".clanka-restore.\$\$"
 	assert_no_restore_leftovers "a successful restore cleans its staging directories" "$SCENARIO/volumes/testproj_hermes-home"
 	assert_out_not_contains "restore does not print the secret" "$SECRET"
 }
@@ -756,6 +806,98 @@ test_include_legacy_stops_and_restarts_running_assistant() {
 	assert_calls_order "assistant restarts after assistant-data snapshot" "run vol=testproj_assistant-data" "compose start assistant"
 }
 
+test_read_only_mount_does_not_block_legacy_backup() {
+	local out
+	new_scenario
+	make_volume hermes-home
+	make_volume assistant-voices
+	# Healthy Pocket TTS mounts assistant-voices read-only; that reader must
+	# not abort the documented --include-legacy backup.
+	add_mount testproj_assistant-voices cid-tts false
+	out="$TMP/ro-legacy.tar.gz"
+	run_backup --project testproj --out "$out" --include-legacy
+	assert_status 0 "a read-only volume reader does not block the backup"
+	assert_calls_contains "assistant-voices is still snapshotted" "run vol=testproj_assistant-voices"
+	assert_out_not_contains "the read-only mount is not reported as a writer" "mounted read-write"
+}
+
+test_read_write_mount_blocks_backup_even_with_no_stop() {
+	local out
+	new_scenario
+	make_volume hermes-home
+	add_mount testproj_hermes-home cid-writer true
+	out="$TMP/rw-no-stop.tar.gz"
+	run_backup --project testproj --out "$out" --no-stop
+	assert_nonzero "a live read-write writer fails the backup with --no-stop"
+	assert_out_contains "the refusal names the read-write mount" "mounted read-write"
+	assert_calls_not_contains "no snapshot runs while a writer holds the volume" "run vol=testproj_hermes-home"
+	[[ ! -e "$out" ]] && pass || fail "a refused backup must not leave an archive"
+}
+
+test_uninspectable_writer_fails_closed() {
+	local out
+	new_scenario
+	make_volume hermes-home
+	add_mount testproj_hermes-home cid-mystery true
+	: >"$SCENARIO/inspect-fails"
+	out="$TMP/uninspectable.tar.gz"
+	run_backup --project testproj --out "$out" --no-stop
+	assert_nonzero "a failed docker inspect fails the backup"
+	assert_out_contains "the inspect failure is explained" "cannot inspect container"
+	assert_calls_not_contains "an uninspectable container never yields a snapshot" "run vol=testproj_hermes-home"
+}
+
+test_read_only_mount_blocks_restore() {
+	local out
+	new_scenario
+	make_volume hermes-home
+	out="$TMP/ro-restore.tar.gz"
+	run_backup --project testproj --out "$out"
+	assert_status 0 "source backup succeeds"
+	rm -f "$SCENARIO/core-running"
+	# A restore swaps files underneath the mount, so even a read-only reader
+	# must be stopped first.
+	add_mount testproj_hermes-home cid-reader false
+	run_backup --project testproj --restore "$out" --volume hermes-home
+	assert_nonzero "a read-only mount still refuses the restore"
+	assert_out_contains "the mounted reader is explained" "is mounted by a running container"
+	assert_calls_not_contains "no restore container runs beside the reader" "tar -xzf - -C"
+}
+
+test_restore_refuses_a_parked_previous_tree() {
+	local out volume_dir before after
+	new_scenario
+	make_volume hermes-home
+	volume_dir="$SCENARIO/volumes/testproj_hermes-home"
+	printf 'ORIGINAL=%s\n' "$SECRET" >"$volume_dir/.env"
+	out="$TMP/interrupted.tar.gz"
+	run_backup --project testproj --out "$out"
+	assert_status 0 "source backup succeeds"
+	rm -f "$SCENARIO/core-running"
+	# An interrupted restore parked the original entries here. A retry must
+	# refuse instead of deleting them while it swaps in the archive.
+	mkdir -p "$volume_dir/.clanka-prev.abc123"
+	printf 'ORIGINAL=%s\n' "$SECRET" >"$volume_dir/.clanka-prev.abc123/.env"
+	printf 'parked original\n' >"$volume_dir/.clanka-prev.abc123/keep.txt"
+	printf 'live state\n' >"$volume_dir/live.txt"
+	before="$(tree_state "$volume_dir")"
+	run_backup --project testproj --restore "$out" --volume hermes-home
+	after="$(tree_state "$volume_dir")"
+	assert_nonzero "a retry over a parked previous tree fails closed"
+	assert_out_contains "the refusal names the leftover" ".clanka-prev.abc123"
+	assert_out_contains "the refusal explains the interrupted restore" "interrupted restore"
+	[[ "$before" == "$after" ]] && pass || fail "the retry changed the volume despite the parked originals"
+	[[ -f "$volume_dir/.clanka-prev.abc123/keep.txt" ]] && pass || fail "the parked original file was deleted"
+	[[ "$(cat "$volume_dir/.clanka-prev.abc123/.env")" == "ORIGINAL=$SECRET" ]] && pass || fail "the parked .env was changed"
+	[[ "$(cat "$volume_dir/live.txt")" == "live state" ]] && pass || fail "the live tree was overwritten"
+	[[ ! -e "$SCENARIO/restored" ]] && pass || fail "a refused restore must not report success"
+	if grep -q . < <(find "$volume_dir" -maxdepth 1 -name '.clanka-restore.*' -print -quit); then
+		fail "a refused restore left a staging directory behind"
+	else
+		pass
+	fi
+}
+
 test_restore_refuses_restarting_core() {
 	local out
 	new_scenario
@@ -800,6 +942,11 @@ run_test test_corrupt_snapshot_fails_without_an_archive
 run_test test_age_restore_requires_an_identity
 run_test test_corrupt_restore_leaves_existing_files_untouched
 run_test test_include_legacy_stops_and_restarts_running_assistant
+run_test test_read_only_mount_does_not_block_legacy_backup
+run_test test_read_write_mount_blocks_backup_even_with_no_stop
+run_test test_uninspectable_writer_fails_closed
+run_test test_read_only_mount_blocks_restore
+run_test test_restore_refuses_a_parked_previous_tree
 run_test test_restore_refuses_restarting_core
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

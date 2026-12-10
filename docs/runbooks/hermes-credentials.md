@@ -38,8 +38,8 @@ stop window. Do not start a second gateway to cover it.
 
 ```sh
 # Run from the checkout. Stops/starts core and writes a 0600 archive.
-AGE_RECIPIENT="$AGE_RECIPIENT" OUT="$HOME/clanka-backups/hermes-home-$(date +%Y%m%d-%H%M%S).tar.gz.age" \
-  bash scripts/backup.sh
+AGE_RECIPIENT="$AGE_RECIPIENT" bash scripts/backup.sh \
+  --out "$HOME/clanka-backups/hermes-home-$(date +%Y%m%d-%H%M%S).tar.gz.age"
 # Add the legacy data/voice/wake volumes read-only:
 bash scripts/backup.sh --include-legacy --out "$HOME/clanka-backups/hermes-home-$(date +%Y%m%d-%H%M%S).tar.gz"
 # Keep the host inputs, which live outside the named volume, separate:

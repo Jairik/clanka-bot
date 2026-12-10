@@ -8,13 +8,21 @@
 #
 #   dotenv_value FILE KEY
 #
-# Print the value Compose would see for KEY in FILE:
+# Print the file's assignment for KEY, resolved the way Compose resolves it:
 #   - an optional `export ` prefix and whitespace around `=`
 #   - single-quoted values are literal, double-quoted values process escapes
 #   - an unquoted `#` after whitespace starts an inline comment
-#   - ${VAR}, ${VAR:-default}, ${VAR-default} and $VAR interpolate against keys
-#     defined earlier in the file and then the process environment
+#   - `$$` is a literal `$` and is never re-interpolated
+#   - ${VAR}, ${VAR:-default}, ${VAR-default} and $VAR interpolate against the
+#     process environment first and then keys defined earlier in the file; an
+#     exported variable wins over an earlier assignment, exactly as it does in
+#     `docker compose config`
 #   - the last assignment wins; a missing key prints nothing
+#
+# The function returns the value written in FILE. Compose also lets a variable
+# already present in the process environment win over the file for the key
+# itself, so callers that need Compose's final value must prefer the process
+# environment (the deploy scripts do: ${KEY:-$(dotenv_value ...)}).
 #
 # Values are only written to stdout for the caller; nothing is echoed.
 dotenv_value() {
@@ -97,6 +105,12 @@ def interpolate(value, lookup):
             out.append(ch)
             i += 1
             continue
+        # Compose's `$$` escape is a literal `$`; the following text (for
+        # example the DEF in "abc$$DEF") is not interpolated again.
+        if value[i + 1] == "$":
+            out.append("$")
+            i += 2
+            continue
         if value[i + 1] == "{":
             end = value.find("}", i + 2)
             if end < 0:
@@ -130,6 +144,17 @@ def interpolate(value, lookup):
 
 
 values = {}
+
+
+def lookup(key):
+    # Compose interpolates against the process environment first: an exported
+    # variable wins over an earlier assignment in the file. Only when it is
+    # unset does an earlier file assignment fill in.
+    if key in os.environ:
+        return os.environ[key]
+    return values.get(key)
+
+
 result = ""
 with open(path, "r", encoding="utf-8", errors="replace") as handle:
     for line in handle:
@@ -142,15 +167,9 @@ with open(path, "r", encoding="utf-8", errors="replace") as handle:
         if stripped.startswith("'"):
             value = single_quoted(stripped)
         elif stripped.startswith('"'):
-            value = interpolate(
-                double_quoted(stripped),
-                lambda key: values.get(key, os.environ.get(key)),
-            )
+            value = interpolate(double_quoted(stripped), lookup)
         else:
-            value = interpolate(
-                unquoted(stripped),
-                lambda key: values.get(key, os.environ.get(key)),
-            )
+            value = interpolate(unquoted(stripped), lookup)
         values[name] = value
         if name == target:
             result = value

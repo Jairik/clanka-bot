@@ -18,17 +18,17 @@ volume definitions remain in place.
 | `go -C voice test -race -count=1 ./...` | Passed: all 13 voice packages (0 failures), including `internal/busy`, lineage recovery, barge-in capture decoupling, early-SSE fallback, and ducker retry. |
 | `go -C voice vet ./...` & `-tags integration ./tests/integration` | Passed with no output. |
 | `bash scripts/check-compose.sh` | `check: OK (12 service(s), 0 warning(s))`. |
-| `shellcheck -S warning` on 7 scripts incl. `scripts/lib/dotenv.sh` | Passed (exit 0; pre-existing `SC2337` warnings resolved). |
+| `shellcheck -S warning` on 8 scripts incl. `scripts/lib/dotenv.sh` & `t06_rehearsal_test.sh` | Passed (exit 0; pre-existing `SC2337` warnings resolved). |
 | `bash scripts/tests/check_compose_test.sh` | 167 passed, 0 failed (enforces zero host ports on `voice` and explicit container-loopback `VOICE_BUSY_ADDR`). |
-| `bash scripts/tests/smoke_test.sh` | 63 passed, 0 failed (shared Compose-compatible `scripts/lib/dotenv.sh` parser). |
-| `bash scripts/tests/deploy_test.sh` | 173 passed, 0 failed (rollback HEAD/branch restore, staged audio handoff, exited-service health failure, SHA-only rollback without `key-*` mutation). |
-| `bash scripts/tests/deploy_watch_test.sh` | 166 passed, 0 failed (probes running `voice` container `/busy` via `docker exec`, falls back to legacy `:8080/busy`, shared `.env` parser). |
+| `bash scripts/tests/smoke_test.sh` | 66 passed, 0 failed (shared Compose-compatible `scripts/lib/dotenv.sh` parser with `$$` escaping and process-env precedence). |
+| `bash scripts/tests/deploy_test.sh` | 198 passed, 0 failed (profile/receiver resolution and image validation before stopping staged audio owners, rollback HEAD + audio-owner recovery, exited-service health failure, SHA-only rollback). |
+| `bash scripts/tests/deploy_watch_test.sh` | 169 passed, 0 failed (probes running `voice` container `/busy` via `docker exec`, falls back to legacy `:8080/busy`, shared `.env` parser). |
 | `bash scripts/tests/doctor_test.sh` | All 115 tests passed (shared `.env` parser, unreadable Funnel warning, per-stanza `8443 -> 9120` Serve matching). |
-| `bash scripts/tests/backup_test.sh` | 114 passed, 0 failed (two-phase `.clanka-restore.$$`/`.clanka-prev.$$` atomic swap + rollback, deploy flock, host-wide live volume writer refusal, generation-aware ownership). |
+| `bash scripts/tests/backup_test.sh` | 141 passed, 0 failed (unique `mktemp` staging, refusal on leftover `.clanka-prev.*`, RW-only backup writer inspection allowing `:ro` readers even without `--no-stop`, restore refusing all mounts, deploy flock, generation-aware ownership). |
 | `bash scripts/tests/voice_staging_test.sh` | Voice staging handoff, rollback, and failure checks passed. |
 | `bash scripts/tests/prune_images_test.sh` | 123 passed, 0 failed. |
 | `bash scripts/tests/check_dockerignore_test.sh` | 48 passed, 0 failed, 0 skipped. |
-| `python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v` | 70 tests passed (both with and without `yaml`/`ruamel` blocked). |
+| `python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v` | 84 tests passed (both with and without `yaml`/`ruamel` blocked, including 22-key live `docker compose config --environment` parity in `test_dotenv.py`). |
 | `python3 -m unittest discover -s core/tests -p 'test_*.py' -v` | 17 tests passed, including pinned `dotenv_values` + Hermes loader round-trip inside `clanka/core:dev` (not skipped). |
 | `python3 -m unittest discover -s mcp/lights/tests -p 'test_*.py' -v` | 18 tests passed (serialized BLE color/brightness, JSON-RPC 2.0 version check, idle-disconnect cancellation). |
 | `docker compose config -q` & `docker-compose.voice.yml` overlay | Passed with no output (CI validates both). |
@@ -158,12 +158,21 @@ touched.
     rollback mutating `key-*` tags with current `.env` keys; `.env` parsing
     disagreements across `smoke.sh`, `doctor.sh`, and `deploy-watch.sh`.
 - All 14 defects were fixed with regression tests in two disjoint worker passes,
-  reproduced locally, and verified by a fresh independent verifier
-  (`PASS+NOTES`, all suites green, zero leaked Docker resources). Non-blocking
-  notes recorded: `scripts/lib/dotenv.sh` diverges from Compose on literal `$$`
-  escaping (`pre$$post`), ducker retry happens on the next Pulse event rather
-  than on a timer, host-wide audio-owner preflight is by design for the single
-  Pi host, and `rmdir "$stage"` failure after swap fails closed.
+  reproduced locally, verified (`PASS+NOTES`), and committed at `72797a5`.
+- **Final independent review round 1 (`codex/gpt-6.2-sol@high`)** at `72797a5`
+  returned `CHANGES_REQUESTED` with 7 concrete defects plus 1 doc note:
+  interrupted-restore PID-1 `.clanka-prev.$$` collision, `--include-legacy`
+  aborting on Pocket TTS's `:ro` mount (and `--no-stop` bypassing RW checks),
+  rollback stopping staged audio owners before profile/image validation without
+  restarting them on abort, silent VAD peer wedging on `*bufio.Reader` without
+  `net.Conn` deadlines, post-earcon speech clipping during slow STT/VAD open,
+  `dotenv.sh` `$$` escaping and process-env precedence divergence from Compose,
+  stuck duck without background retry, and `OUT=` vs `--out` in the credentials
+  runbook.
+- All 7 defects + the doc note were fixed in two disjoint worktree passes,
+  reproduced locally (plus fixing the `t06_rehearsal_test.sh` `SC2337` pipe
+  race and `docker rm -fv` anonymous-volume cleanup), and independently verified
+  `PASS+NOTES` (`final-review-fixes-verifier-1`).
 
 ## Remaining gates for T-06b
 

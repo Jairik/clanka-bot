@@ -22,6 +22,10 @@ type Detection struct {
 	Name string
 }
 
+// echoGuard is how long after an earcon ends its room tail can still reach the
+// microphone. Frames captured inside the guard are dropped before STT.
+const echoGuard = 120 * time.Millisecond
+
 // Source opens a continuous PCM stream from the microphone.
 type Source interface {
 	Open(ctx context.Context) (io.ReadCloser, error)
@@ -292,10 +296,16 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 	}
 	// The earcon plays before capture so its tail is not transcribed. It also
 	// gives the user an immediate acknowledgement that the wake fired.
+	var earconEnd time.Time
 	if len(l.cfg.Chime) > 0 && l.deps.Player != nil {
 		cueCtx, cueCancel := context.WithTimeout(sessCtx, 3*time.Second)
 		result, err := l.deps.Player.PlayCue(cueCtx, l.cfg.Chime, l.cfg.ChimeFormat)
 		cueCancel()
+		// The sink drains before Close returns, so this is when the earcon left
+		// the speaker. The echo guard is anchored here, not after the STT and
+		// VAD handshakes below: those take time, and anchoring after them would
+		// discard the speech that starts right after the earcon.
+		earconEnd = time.Now()
 		if err != nil && ctx.Err() == nil {
 			l.deps.Logger.Warn("voice: wake earcon", "error", err.Error())
 		}
@@ -303,16 +313,26 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 			l.deps.Logger.Info("voice: wake to earcon", "wake_to_earcon_ms", onset.Sub(wakeAt).Milliseconds())
 		}
 	} else {
+		// Without an earcon there is no tail to guard against, so capture is
+		// open from the wake itself.
+		earconEnd = wakeAt
 		l.deps.Logger.Info("voice: wake to earcon", "wake_to_earcon_ms", time.Since(wakeAt).Milliseconds())
 	}
+	// Drop the frames captured during the earcon and its room tail. The guard
+	// is a capture-time check on the earcon's end, so a slow handshake below
+	// cannot lengthen it.
+	captureAfter := earconEnd.Add(echoGuard)
+
+	// OpenSTT waits a refusal deadline and OpenVAD waits for a handshake. The
+	// frames spoken after the echo guard arrive during that window, so hold
+	// them in a bounded buffer instead of letting the capture channel drop
+	// them, then feed them to the endpointer and STT below.
+	window := openCaptureWindow(l.frames, captureAfter, captureBufferFrameCount(l.cfg.FrameBytes, l.cfg.Endpoint.Rate))
+	defer window.Close()
 
 	stt, err := l.deps.STT.Open(sessCtx)
 	if err != nil {
-		if errors.Is(err, wyoming.ErrBusy) {
-			l.deps.Logger.Warn("voice: speech recognition busy")
-			return false, "", nil
-		}
-		return false, "", err
+		return l.sttRefusal(err)
 	}
 	defer stt.Close()
 
@@ -333,46 +353,70 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 		return false, "", err
 	}
 
-	// Drop frames captured during the earcon. The sink's Close drains before
-	// returning, so after it returns the room tail is still arriving; the
-	// capture time check plus a short guard keeps the earcon out of STT.
-	captureAfter := time.Now().Add(120 * time.Millisecond)
+	// The window held every frame spoken after the echo guard while the
+	// services opened. Replay them in capture order before the live frames so
+	// the start of the utterance reaches the endpointer and STT in one piece.
+	prefetched := window.Close()
 	prerollMax := PrerollFrameCount(l.cfg.FrameBytes, l.cfg.Endpoint.Rate)
 	var preroll [][]byte
 	sttStarted := false
-	for ended := false; !ended; {
+	// process runs one frame through the endpointer and, once speech is heard,
+	// through STT. It reports whether the utterance ended.
+	process := func(fr micFrame) (bool, error) {
+		if fr.at.Before(captureAfter) {
+			return false, nil
+		}
+		ended := endpointer.Add(fr.pcm)
+		if sttStarted {
+			if err := stt.Write(fr.pcm); err != nil {
+				return false, err
+			}
+			return ended, nil
+		}
+		preroll = append(preroll, append([]byte(nil), fr.pcm...))
+		if endpointer.SpeechHeard() {
+			for _, p := range preroll {
+				if err := stt.Write(p); err != nil {
+					return false, err
+				}
+			}
+			preroll = nil
+			sttStarted = true
+		} else if len(preroll) > prerollMax {
+			preroll = preroll[1:]
+		}
+		return ended, nil
+	}
+
+	ended := false
+	for _, fr := range prefetched {
+		if ctx.Err() != nil {
+			return false, "", ctx.Err()
+		}
+		var err error
+		if ended, err = process(fr); err != nil {
+			return false, "", err
+		}
+		if ended {
+			break
+		}
+		select {
+		case refused := <-stt.Refused():
+			return l.sttRefusal(refused)
+		default:
+		}
+	}
+	for !ended {
 		select {
 		case <-ctx.Done():
 			return false, "", ctx.Err()
 		case fr := <-l.frames:
-			if fr.at.Before(captureAfter) {
-				continue
+			var err error
+			if ended, err = process(fr); err != nil {
+				return false, "", err
 			}
-			ended = endpointer.Add(fr.pcm)
-			if sttStarted {
-				if err := stt.Write(fr.pcm); err != nil {
-					return false, "", err
-				}
-				continue
-			}
-			preroll = append(preroll, append([]byte(nil), fr.pcm...))
-			if endpointer.SpeechHeard() {
-				for _, p := range preroll {
-					if err := stt.Write(p); err != nil {
-						return false, "", err
-					}
-				}
-				preroll = nil
-				sttStarted = true
-			} else if len(preroll) > prerollMax {
-				preroll = preroll[1:]
-			}
-		case err := <-stt.Refused():
-			if errors.Is(err, wyoming.ErrBusy) {
-				l.deps.Logger.Warn("voice: speech recognition busy")
-				return false, "", nil
-			}
-			return false, "", err
+		case refused := <-stt.Refused():
+			return l.sttRefusal(refused)
 		}
 	}
 
@@ -382,11 +426,7 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 	}
 	transcript, err := stt.Finish()
 	if err != nil {
-		if errors.Is(err, wyoming.ErrBusy) {
-			l.deps.Logger.Warn("voice: speech recognition busy")
-			return false, "", nil
-		}
-		return false, "", err
+		return l.sttRefusal(err)
 	}
 	transcript = strings.TrimSpace(transcript)
 	if transcript == "" {
@@ -465,6 +505,16 @@ func (l *Loop) session(ctx context.Context, wakeWord string) (bool, string, erro
 			return true, detection.Name, nil
 		}
 	}
+}
+
+// sttRefusal maps a streaming refusal to the turn's outcome: a busy service is
+// a quiet turn, any other refusal fails the turn.
+func (l *Loop) sttRefusal(err error) (bool, string, error) {
+	if errors.Is(err, wyoming.ErrBusy) {
+		l.deps.Logger.Warn("voice: speech recognition busy")
+		return false, "", nil
+	}
+	return false, "", err
 }
 
 // detachReply records a reply whose completion must be joined before the next
@@ -572,6 +622,91 @@ func PrerollFrameCount(frameBytes, rate int) int {
 		n = 1
 	}
 	return n
+}
+
+// captureBufferFrameCount bounds a capture window to one second of audio. That
+// covers a slow STT refusal probe and a VAD handshake without letting a wedged
+// service grow the buffer past a useful utterance start.
+func captureBufferFrameCount(frameBytes, rate int) int {
+	if rate <= 0 || frameBytes < 2 {
+		return 1
+	}
+	n := int(math.Ceil(float64(rate) / float64(frameBytes/2)))
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+// captureWindow owns the capture channel while the STT and VAD sessions open,
+// holding the frames spoken after the earcon's echo guard. The capture
+// goroutine stays free: the window reads the channel in its own goroutine and
+// never blocks on the buffer.
+type captureWindow struct {
+	frames chan micFrame
+	after  time.Time
+	max    int
+
+	stop chan struct{}
+	done chan struct{}
+	once sync.Once
+
+	mu    sync.Mutex
+	items []micFrame
+}
+
+// openCaptureWindow starts collecting frames captured at or after after. The
+// window is the only reader of frames until it is closed.
+func openCaptureWindow(frames chan micFrame, after time.Time, max int) *captureWindow {
+	if max < 1 {
+		max = 1
+	}
+	w := &captureWindow{
+		frames: frames,
+		after:  after,
+		max:    max,
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+	go w.run()
+	return w
+}
+
+func (w *captureWindow) run() {
+	defer close(w.done)
+	for {
+		select {
+		case <-w.stop:
+			return
+		case fr := <-w.frames:
+			if fr.at.Before(w.after) {
+				continue
+			}
+			w.mu.Lock()
+			w.items = append(w.items, fr)
+			if len(w.items) > w.max {
+				w.items = w.items[1:]
+			}
+			w.mu.Unlock()
+		}
+	}
+}
+
+// Close stops the window and returns the frames it preserved, oldest first. It
+// is nil-safe and idempotent: a second call returns no frames.
+func (w *captureWindow) Close() []micFrame {
+	if w == nil {
+		return nil
+	}
+	w.once.Do(func() {
+		close(w.stop)
+		<-w.done
+	})
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	frames := w.items
+	w.items = nil
+	return frames
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {

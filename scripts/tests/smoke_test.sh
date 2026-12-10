@@ -242,6 +242,26 @@ test_success_from_environment() {
 	assert_calls_contains "Webapp port comes from the environment" "127.0.0.1:19121/api/status"
 }
 
+test_process_environment_wins_over_env_file() {
+	new_scenario
+	cat >"$SCENARIO/.env" <<EOF
+CLANKA_CORE_API_KEY=$SECRET
+CLANKA_CORE_API_PORT=18647
+CLANKA_CORE_WEBAPP_PORT=19122
+CLANKA_CORE_WEBAPP_USERNAME=owner
+CLANKA_CORE_WEBAPP_PASSWORD=synthetic-password
+CLANKA_CORE_WEBAPP_SECRET=synthetic-session-secret
+EOF
+	# Compose lets an exported value win over the same key in .env; the smoke
+	# ports must resolve the same way or it probes a host the deploy never used.
+	run_smoke "$SCENARIO/.env" \
+		CLANKA_CORE_API_PORT=18648 \
+		CLANKA_CORE_WEBAPP_PORT=19123
+	assert_status 0 "an exported port wins over the env file"
+	assert_calls_contains "the process API port wins" "127.0.0.1:18648/health"
+	assert_calls_contains "the process Webapp port wins" "127.0.0.1:19123/api/status"
+}
+
 test_health_non_200_fails() {
 	new_scenario
 	echo 503 >"$SCENARIO/health_code"
@@ -424,6 +444,7 @@ run_test test_missing_key_fails
 run_test test_empty_legacy_owner_does_not_skip
 run_test test_success_from_env_file
 run_test test_success_from_environment
+run_test test_process_environment_wins_over_env_file
 run_test test_health_non_200_fails
 run_test test_unauthenticated_models_200_fails
 run_test test_authenticated_models_non_200_fails

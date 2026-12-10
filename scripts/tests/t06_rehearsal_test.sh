@@ -19,6 +19,7 @@ VOICE_IMAGE="${VOICE_IMAGE:-clanka/voice:dev}"
 PROJECT="t06-rehearsal-$$-$RANDOM"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/t06-rehearsal.XXXXXX")"
 COMPOSE=()
+RO_READER=""
 
 API_KEY="t06-core-api-key-$$-$RANDOM"
 PROVIDER_KEY="t06-provider-key-$$-$RANDOM"
@@ -64,6 +65,9 @@ fail() {
 }
 
 cleanup() {
+	if [[ -n "${RO_READER:-}" ]]; then
+		docker rm -fv "$RO_READER" >/dev/null 2>&1 || true
+	fi
 	compose --profile '*' down --remove-orphans >/dev/null 2>&1 || true
 	docker volume rm "${PROJECT}_hermes-home" "${PROJECT}_hermes-workspace" \
 		"${PROJECT}_assistant-data" "${PROJECT}_assistant-voices" \
@@ -116,7 +120,7 @@ wait_core() {
 			return 0
 		fi
 		cid="$(compose ps -q core 2>/dev/null || true)"
-		if [[ -n "$cid" ]] && ! docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/null | grep -qx true; then
+		if [[ -n "$cid" ]] && [[ "$(docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/null || true)" != "true" ]]; then
 			docker logs --tail 40 "$cid" >&2 || true
 			return 1
 		fi
@@ -257,8 +261,8 @@ CLANKA_TAG_CORE=dev bash "$ROOT/scripts/backup.sh" --project "$PROJECT" --out "$
 	fail "backup failed: $(cat "$WORK/backup.log")"
 [[ -f "$BACKUP_OUT" ]] || fail "backup archive was not created"
 [[ "$(stat -c '%a' "$BACKUP_OUT")" == "600" ]] || fail "backup archive is not mode 0600"
-tar -tzf "$BACKUP_OUT" >/dev/null || fail "backup archive does not list cleanly"
-tar -tzf "$BACKUP_OUT" | grep -qF './t06-rehearsal-marker.txt' ||
+BACKUP_LISTING="$(tar -tzf "$BACKUP_OUT")" || fail "backup archive does not list cleanly"
+grep -qF './t06-rehearsal-marker.txt' <<<"$BACKUP_LISTING" ||
 	fail "backup archive does not contain the marker"
 pass "backup wrote a 0600 archive that lists the marker"
 
@@ -295,9 +299,24 @@ docker run --rm --network none --user 0:0 -v "${PROJECT}_assistant-voices:/voice
 	fail "a read-only mount cannot see the synthetic voice state"
 pass "a read-only mount sees the synthetic assistant-voices state"
 
-CLANKA_TAG_CORE=dev bash "$ROOT/scripts/backup.sh" --project "$PROJECT" --no-stop --include-legacy \
+# Keep a healthy reader running on assistant-voices:ro through a backup that
+# does NOT use --no-stop. The RW-only writer probe must allow it (this is the
+# Pocket TTS case), while a read-write writer would still be refused. Core is
+# stopped first so hermes-home has no live writer of its own.
+compose stop core >/dev/null
+RO_READER="$(docker run -d --rm --network none --user 0:0 \
+	-v "${PROJECT}_assistant-voices:/voices:ro" --entrypoint sh "$IMAGE" -c 'sleep 600')" ||
+	fail "could not start a read-only voice reader"
+[[ "$(docker inspect -f '{{.State.Running}}' "$RO_READER")" == "true" ]] ||
+	fail "the read-only voice reader is not running"
+CLANKA_TAG_CORE=dev bash "$ROOT/scripts/backup.sh" --project "$PROJECT" --include-legacy \
 	--out "$WORK/hermes-home-with-legacy.tar.gz" >"$WORK/backup-legacy.log" 2>&1 ||
-	fail "legacy backup failed: $(cat "$WORK/backup-legacy.log")"
+	fail "legacy backup failed while a healthy read-only voice reader was mounted: $(cat "$WORK/backup-legacy.log")"
+[[ "$(docker inspect -f '{{.State.Running}}' "$RO_READER")" == "true" ]] ||
+	fail "the read-only voice reader did not stay running through the backup"
+docker rm -fv "$RO_READER" >/dev/null 2>&1 || true
+RO_READER=""
+pass "legacy backup succeeded without --no-stop beside a healthy read-only voice reader"
 for vol in assistant-data assistant-voices assistant-samples; do
 	archive="$(find "$WORK" -maxdepth 1 -name "${vol}-*.tar.gz" -print -quit)"
 	[[ -n "$archive" ]] || fail "the $vol archive was not created"

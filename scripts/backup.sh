@@ -22,11 +22,14 @@
 #   BACKUP_LOCK_FILE   deploy lock path (default the checkout's deploy.lock)
 #
 # Restores require `core` to be stopped in the target project and no container
-# anywhere on the host (even in another Compose project) to have the target
-# volume mounted. The restore is atomic: the archive is extracted beside /data,
-# existing entries are parked, the staged tree is swapped in, and any failure
-# rolls the parked originals back. A successful restore replaces the whole
-# volume, so stale files that are not in the archive are removed.
+# anywhere on the host (even in another Compose project, read-only or not) to
+# have the target volume mounted. The restore is atomic: the archive is
+# extracted beside /data, existing entries are parked, the staged tree is
+# swapped in, and any failure rolls the parked originals back. A successful
+# restore replaces the whole volume, so stale files that are not in the archive
+# are removed. A leftover /data/.clanka-prev.* from an interrupted restore
+# fails the retry closed instead of being deleted, so the parked originals stay
+# recoverable.
 #
 # Restored ownership follows the volume generation: Hermes volumes are
 # 10000:10000 with /data/.env mode 0600; legacy assistant volumes use
@@ -70,7 +73,8 @@ Backup (default):
                         reported by `docker compose config`)
   --out PATH            archive path (default backups/hermes-home-<UTC>.tar.gz;
                         add .age with encryption)
-  --no-stop             do not stop/start core around the snapshot
+  --no-stop             do not stop/start core around the snapshot; a live
+                        read-write mount of the volume still refuses
   --include-legacy      also snapshot the assistant-data, assistant-voices and
                         assistant-samples volumes read-only when they exist
   --age-recipient RCPT  encrypt with age (or set AGE_RECIPIENT)
@@ -229,12 +233,72 @@ service_active() {
 	[[ -n "$out" ]]
 }
 
-# Every container on the host that has this exact Docker volume mounted,
-# regardless of which Compose project owns it. A writer in another project can
-# corrupt a snapshot or a restore just as well as a local one.
-volume_writers() {
+# Every container on the host, regardless of which Compose project owns it,
+# with this exact Docker volume mounted and running (or restarting). Read-only
+# mounts are included: a restore swaps files underneath the mount, which is
+# unsafe even for a reader.
+volume_mounters() {
 	local volume=$1
 	docker ps --filter "volume=$volume" --filter status=running --filter status=restarting -q
+}
+
+# Print whether a container mounts $volume read-write, from `docker inspect`
+# JSON on stdin. Exit 0 for a read-write mount, 1 for read-only, and 2 when the
+# volume is not mounted or the JSON cannot be read (the caller fails closed).
+mount_is_read_write() {
+	local volume=$1
+	python3 -I -c '
+import json, sys
+
+volume = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+containers = data if isinstance(data, list) else [data]
+found = False
+for container in containers:
+    if not isinstance(container, dict):
+        sys.exit(2)
+    for mount in container.get("Mounts") or []:
+        if not isinstance(mount, dict):
+            continue
+        if mount.get("Type") == "volume" and mount.get("Name") == volume:
+            found = True
+            if mount.get("RW") is True:
+                sys.exit(0)
+sys.exit(1 if found else 2)
+' "$volume"
+}
+
+# The subset of mounted containers that can change the volume. A read-only
+# mount, such as a healthy Pocket TTS reading assistant-voices:ro, cannot
+# corrupt a snapshot and is not a writer. A failed inspect is a failed probe:
+# an uninspectable container is never assumed safe.
+volume_writers() {
+	local volume=$1 ids id json state
+	ids="$(volume_mounters "$volume")" || return 1
+	[[ -n "$ids" ]] || return 0
+	while IFS= read -r id; do
+		[[ -n "$id" ]] || continue
+		if ! json="$(docker inspect "$id" 2>/dev/null)"; then
+			printf 'backup: error: cannot inspect container %s; refusing to assume %s has no writer\n' \
+				"$id" "$volume" >&2
+			return 1
+		fi
+		state=0
+		mount_is_read_write "$volume" <<<"$json" || state=$?
+		case "$state" in
+		0) printf '%s\n' "$id" ;;
+		1) ;;
+		*)
+			printf 'backup: error: container %s does not report a volume mount for %s; refusing to assume it is stopped\n' \
+				"$id" "$volume" >&2
+			return 1
+			;;
+		esac
+	done <<<"$ids"
+	return 0
 }
 
 core_running() {
@@ -307,13 +371,13 @@ backup_volume() {
 	[[ -e "$out" ]] && die "refusing to overwrite existing archive: $out"
 
 	# A snapshot of a volume another container is writing is not a snapshot.
-	# --no-stop is the operator's assertion that the writer is already gone.
-	if [[ "$NO_STOP" -ne 1 ]]; then
-		writers="$(volume_writers "$volume")" ||
-			die "cannot inspect containers using $volume"
-		[[ -z "$writers" ]] ||
-			die "volume $volume is still mounted by a running container; stop it before backing up"
-	fi
+	# --no-stop only skips stopping core/assistant automatically; it never
+	# waives this probe, so a live read-write writer is refused either way. A
+	# read-only mount (a healthy tts reading assistant-voices:ro) is allowed.
+	writers="$(volume_writers "$volume")" ||
+		die "cannot inspect containers using $volume"
+	[[ -z "$writers" ]] ||
+		die "volume $volume is mounted read-write by a running container; stop it before backing up"
 
 	mkdir -p "$(dirname "$out")"
 	tmp="$(mktemp "$out.tmp.XXXXXX")"
@@ -428,15 +492,46 @@ restore_owner() {
 # existing entry, swaps the staged tree in, and rolls the parked originals back
 # if either phase fails. Only a fully successful swap deletes the parked tree,
 # so a restore can neither lose the old files nor leave stale files behind.
+#
+# The container runs this under `sh`, where the shell is PID 1 and $$ is always
+# 1: PID-based staging names collided between runs, and a retry after an
+# interrupted restore deleted the parked originals before extracting. Staging
+# names are therefore unique (mktemp) and any pre-existing .clanka-prev.* entry
+# fails the restore closed before anything under /data is touched.
 restore_script() {
 	local owner=$1 script
 	script="$(cat <<'EOSH'
 set -eu
-stage="/data/.clanka-restore.$$"
-prev="/data/.clanka-prev.$$"
-rm -rf "$stage" "$prev"
-mkdir -p "$stage"
-trap 'rm -rf "$stage"' EXIT
+stage=""
+prev=""
+cleanup() {
+	if [ -n "$stage" ]; then rm -rf "$stage"; fi
+	# rmdir only removes an empty directory: an interrupted swap keeps the
+	# parked originals (and the directory) for recovery.
+	if [ -n "$prev" ]; then rmdir "$prev" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+
+# A previous restore may have been interrupted after parking the original
+# files in /data/.clanka-prev.<id>. Retrying would delete that parked data
+# during the swap, so refuse before touching /data at all.
+leftover=""
+for entry in /data/.clanka-prev.*; do
+	[ -e "$entry" ] || [ -L "$entry" ] || continue
+	leftover="$entry"
+	break
+done
+if [ -n "$leftover" ]; then
+	printf 'restore: refusing to continue: %s holds the original files from an interrupted restore\n' "$leftover" >&2
+	printf 'restore: recover it (move its entries back into /data or delete it only after recovering them), then retry\n' >&2
+	exit 1
+fi
+command -v mktemp >/dev/null 2>&1 || {
+	printf 'restore: mktemp is required to stage the restored tree safely\n' >&2
+	exit 1
+}
+
+stage="$(mktemp -d /data/.clanka-restore.XXXXXX)"
 tar -xzf - -C "$stage"
 chown -R @OWNER@ "$stage"
 if [ -f "$stage/.env" ]; then chmod 0600 "$stage/.env"; fi
@@ -454,14 +549,16 @@ rollback() {
 			rm -rf -- "$entry"
 		done
 	fi
-	for entry in "$prev"/* "$prev"/.[!.]* "$prev"/..?*; do
-		[ -e "$entry" ] || [ -L "$entry" ] || continue
-		mv -- "$entry" "/data/${entry##*/}"
-	done
-	rmdir "$prev" 2>/dev/null || true
+	if [ -n "$prev" ]; then
+		for entry in "$prev"/* "$prev"/.[!.]* "$prev"/..?*; do
+			[ -e "$entry" ] || [ -L "$entry" ] || continue
+			mv -- "$entry" "/data/${entry##*/}"
+		done
+		rmdir "$prev" 2>/dev/null || true
+	fi
 }
 
-mkdir -p "$prev"
+prev="$(mktemp -d /data/.clanka-prev.XXXXXX)"
 swap_failed=0
 for entry in /data/* /data/.[!.]* /data/..?*; do
 	[ -e "$entry" ] || [ -L "$entry" ] || continue
@@ -530,10 +627,10 @@ restore_main() {
 		die "core is running in project $PROJECT_NAME; stop it before restoring"
 	fi
 
-	# Refuse when ANY container on the host has the volume mounted, even one
-	# from another Compose project: a live writer during the swap can corrupt
-	# both the old tree and the restored one.
-	writers="$(volume_writers "$volume")" ||
+	# Refuse when ANY container on the host has the volume mounted, even a
+	# read-only one from another Compose project: the swap replaces the files
+	# underneath it, which corrupts a live reader as surely as a live writer.
+	writers="$(volume_mounters "$volume")" ||
 		die "cannot inspect containers using $volume"
 	[[ -z "$writers" ]] ||
 		die "volume $volume is mounted by a running container; stop it before restoring"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -67,18 +68,30 @@ func (s *fakeSTTStream) Refused() <-chan error   { return s.refused }
 type fakePlayer struct {
 	mu         sync.Mutex
 	cue        int
+	cueEnd     time.Time
 	interrupts int
 	events     *[]string
 }
 
 func (p *fakePlayer) PlayCue(context.Context, []byte, audio.Format) (speech.Result, error) {
+	started := time.Now()
 	p.mu.Lock()
 	p.cue++
+	// The real sink drains before PlayCue returns, so the cue's wall-clock end
+	// is here, not at the call's start.
+	p.cueEnd = time.Now()
 	if p.events != nil {
 		*p.events = append(*p.events, "cue")
 	}
 	p.mu.Unlock()
-	return speech.Result{StartedAt: time.Now(), FirstAudio: time.Millisecond}, nil
+	return speech.Result{StartedAt: started, FirstAudio: time.Millisecond}, nil
+}
+
+// cueFinished is the wall-clock end of the most recent earcon.
+func (p *fakePlayer) cueFinished() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cueEnd
 }
 
 func (p *fakePlayer) Interrupt() {
@@ -638,5 +651,301 @@ func TestShutdownWaitsForADetachedReply(t *testing.T) {
 	case <-finished:
 	case <-time.After(time.Second):
 		t.Fatal("shutdown did not finish after the detached reply settled")
+	}
+}
+
+// gatedSTT blocks the Open call at blockIndex until the test opens its gate.
+// The other Open calls pass through, so a test can make exactly one handshake
+// slow and feed mic frames while it is in flight.
+type gatedSTT struct {
+	inner      *countingSTT
+	blockIndex int
+	opened     chan struct{}
+	gate       chan struct{}
+
+	mu    sync.Mutex
+	opens int
+}
+
+func newGatedSTT(inner *countingSTT, blockIndex int) *gatedSTT {
+	return &gatedSTT{
+		inner:      inner,
+		blockIndex: blockIndex,
+		opened:     make(chan struct{}),
+		gate:       make(chan struct{}),
+	}
+}
+
+func (s *gatedSTT) Open(ctx context.Context) (STTStream, error) {
+	s.mu.Lock()
+	index := s.opens
+	s.opens++
+	s.mu.Unlock()
+	if index == s.blockIndex {
+		close(s.opened)
+		select {
+		case <-s.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.inner.Open(ctx)
+}
+
+// gatedVAD blocks the VAD handshake at blockIndex until the test opens its gate.
+type gatedVAD struct {
+	blockIndex int
+	opened     chan struct{}
+	gate       chan struct{}
+
+	mu    sync.Mutex
+	opens int
+}
+
+func newGatedVAD(blockIndex int) *gatedVAD {
+	return &gatedVAD{blockIndex: blockIndex, opened: make(chan struct{}), gate: make(chan struct{})}
+}
+
+func (v *gatedVAD) Open(ctx context.Context) (VADSession, error) {
+	v.mu.Lock()
+	index := v.opens
+	v.opens++
+	v.mu.Unlock()
+	if index == v.blockIndex {
+		close(v.opened)
+		select {
+		case <-v.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return rmsVAD{}, nil
+}
+
+// rmsVAD answers like Silero does for the test fixtures: a frame with energy is
+// speech and a silent one is not.
+type rmsVAD struct{}
+
+func (rmsVAD) Score(pcm []byte) (float64, error) {
+	if rmsLevel(pcm) > 0 {
+		return 0.9, nil
+	}
+	return 0, nil
+}
+
+func (rmsVAD) Close() error { return nil }
+
+// timeoutVAD hands the endpointer a session whose scores fail like a silent
+// Wyoming VAD peer did before its reads had a deadline.
+type timeoutVAD struct{}
+
+func (timeoutVAD) Open(context.Context) (VADSession, error) { return timeoutVADSession{}, nil }
+
+type timeoutVADSession struct{}
+
+func (timeoutVADSession) Score([]byte) (float64, error) {
+	return 0, fmt.Errorf("wyoming: vad: no response: %w", os.ErrDeadlineExceeded)
+}
+
+func (timeoutVADSession) Close() error { return nil }
+
+func TestSessionFallsBackToRMSWhenVADTimesOut(t *testing.T) {
+	responder := &fakeResponder{}
+	loop := newTestLoop(&fakeSTT{transcript: "synthetic question"}, responder, &fakePlayer{}, &fakeDucker{})
+	loop.cfg.Endpoint.VAD = true
+	loop.deps.VAD = timeoutVAD{}
+
+	go func() {
+		feed(loop, speechFrames(3))
+		feed(loop, silenceFrames(8))
+	}()
+	if _, _, err := loop.session(context.Background(), "clanker"); err != nil {
+		t.Fatal(err)
+	}
+	calls := responder.transcripts()
+	if len(calls) != 1 || calls[0] != "synthetic question" {
+		t.Fatalf("responder calls = %v; a VAD timeout must fall back to RMS", calls)
+	}
+}
+
+func TestSessionKeepsSpeechSpokenWhileServicesOpen(t *testing.T) {
+	stt := &countingSTT{transcripts: []string{"prompt question"}}
+	gated := newGatedSTT(stt, 0)
+	vad := newGatedVAD(0)
+	player := &fakePlayer{}
+	responder := &fakeResponder{}
+	loop := newTestLoop(gated, responder, player, &fakeDucker{})
+	loop.cfg.Endpoint.VAD = true
+	loop.deps.VAD = vad
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := loop.session(context.Background(), "clanker")
+		done <- err
+	}()
+
+	select {
+	case <-gated.opened:
+	case <-time.After(time.Second):
+		t.Fatal("STT did not start opening")
+	}
+	cueEnd := player.cueFinished()
+	if cueEnd.IsZero() {
+		t.Fatal("the earcon did not play")
+	}
+
+	// The STT handshake is in flight. A frame inside the echo guard is still the
+	// earcon's room tail; the user starts speaking well after it.
+	loop.frames <- micFrame{pcm: speechFrames(1)[0], at: cueEnd.Add(40 * time.Millisecond)}
+	time.Sleep(220 * time.Millisecond)
+	for i := 0; i < 3; i++ {
+		loop.frames <- micFrame{pcm: speechFrames(1)[0], at: time.Now()}
+	}
+	close(gated.gate)
+
+	select {
+	case <-vad.opened:
+	case <-time.After(time.Second):
+		t.Fatal("VAD did not start opening")
+	}
+	// More speech arrives while the VAD handshake is still in flight.
+	time.Sleep(100 * time.Millisecond)
+	loop.frames <- micFrame{pcm: speechFrames(1)[0], at: time.Now()}
+	close(vad.gate)
+	// Exactly the five silence frames that fill the 50 ms endpoint window.
+	for i := 0; i < 5; i++ {
+		loop.frames <- micFrame{pcm: make([]byte, 320), at: time.Now().Add(200 * time.Millisecond)}
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("session did not finish")
+	}
+	calls := responder.transcripts()
+	if len(calls) != 1 || !strings.HasPrefix(calls[0], "prompt question:") {
+		t.Fatalf("responder calls = %v; speech spoken while the services opened was dropped", calls)
+	}
+	// Four prompt speech frames plus the five silence frames that fill the
+	// 50 ms endpoint window. The guard frame must not be among them.
+	if calls[0] != "prompt question:9" {
+		t.Fatalf("transcript = %q, want the four prompt frames and five silence frames", calls[0])
+	}
+}
+
+func TestBargeInKeepsTheReplacementSpokenWhileServicesOpen(t *testing.T) {
+	release := make(chan struct{})
+	responder := &fakeResponder{
+		started:         make(chan struct{}),
+		holdAfterCancel: true,
+		release:         release,
+	}
+	stt := &countingSTT{transcripts: []string{"first question", "second question"}}
+	gated := newGatedSTT(stt, 1)
+	vad := newGatedVAD(1)
+	player := &fakePlayer{}
+	loop := newTestLoop(gated, responder, player, &fakeDucker{})
+	loop.cfg.Endpoint.VAD = true
+	loop.deps.VAD = vad
+	// The watch stream fires on its first mic write, which happens while the
+	// reply is still playing.
+	loop.deps.Wake = firingWake{}
+
+	go func() {
+		feed(loop, speechFrames(3))
+		feed(loop, silenceFrames(5))
+	}()
+	firstDone := make(chan error, 1)
+	go func() {
+		_, _, err := loop.session(context.Background(), "clanker")
+		firstDone <- err
+	}()
+	select {
+	case <-responder.started:
+	case <-time.After(time.Second):
+		t.Fatal("first responder did not start")
+	}
+	loop.frames <- micFrame{pcm: make([]byte, 320), at: time.Now()}
+	select {
+	case err := <-firstDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("barge-in did not finish the first session")
+	}
+	for len(loop.frames) > 0 {
+		<-loop.frames
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, _, err := loop.session(context.Background(), "clanker")
+		secondDone <- err
+	}()
+	select {
+	case <-gated.opened:
+	case <-time.After(time.Second):
+		t.Fatal("replacement STT did not start opening")
+	}
+	if player.cueFinished().IsZero() {
+		t.Fatal("the barge-in earcon did not play")
+	}
+	// The replacement utterance starts right after the barge-in earcon, while
+	// the STT handshake is still in flight.
+	time.Sleep(220 * time.Millisecond)
+	for i := 0; i < 3; i++ {
+		loop.frames <- micFrame{pcm: speechFrames(1)[0], at: time.Now()}
+	}
+	close(gated.gate)
+	select {
+	case <-vad.opened:
+	case <-time.After(time.Second):
+		t.Fatal("replacement VAD did not start opening")
+	}
+	time.Sleep(100 * time.Millisecond)
+	loop.frames <- micFrame{pcm: speechFrames(1)[0], at: time.Now()}
+	close(vad.gate)
+	// Exactly the five silence frames that fill the 50 ms endpoint window: a
+	// sixth would be left for the reply phase and could fire the test's
+	// barge-in watcher.
+	for i := 0; i < 5; i++ {
+		loop.frames <- micFrame{pcm: make([]byte, 320), at: time.Now().Add(200 * time.Millisecond)}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		stream := stt.stream(1)
+		if stream != nil && hasFinished(stream) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the replacement utterance was not transcribed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := stt.stream(1).frameCount(); got != 9 {
+		t.Fatalf("replacement stream saw %d frames, want 9 (speech after the earcon must not be dropped)", got)
+	}
+	// The replacement is captured, but the next reply still waits for the held
+	// stop confirmation.
+	if calls := responder.transcripts(); len(calls) != 1 {
+		t.Fatalf("responder calls = %v; the next run must wait for the held stop", calls)
+	}
+	close(release)
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second session: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second session did not finish after the stop was released")
+	}
+	calls := responder.transcripts()
+	if len(calls) != 2 || !strings.HasPrefix(calls[0], "first question") || !strings.HasPrefix(calls[1], "second question") {
+		t.Fatalf("responder calls = %v", calls)
 	}
 }

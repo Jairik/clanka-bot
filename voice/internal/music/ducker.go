@@ -24,6 +24,14 @@ const (
 	// pactlTimeout bounds each Duck or restore, so a hung pactl cannot stall
 	// the wake path or a Ring.
 	pactlTimeout = time.Second
+
+	// defaultRestoreRetry is the first delay before a failed final restore is
+	// retried in the background, and restoreRetryMax caps the backoff.
+	defaultRestoreRetry = 2 * time.Second
+	restoreRetryMax     = 30 * time.Second
+	// restoreRetryAttempts bounds the background retries. A later Pulse event
+	// or a new turn still gets its own chance once the bound is spent.
+	restoreRetryAttempts = 8
 )
 
 // Streams sets the Pulse volume of every music stream. The real implementation
@@ -49,13 +57,27 @@ type Ducker struct {
 	percent int
 	logger  *slog.Logger
 
-	mu    sync.Mutex // guards depth and restorePending
+	// life is cancelled by Close, which also ends a background restore retry.
+	life   context.Context
+	cancel context.CancelFunc
+	// retryInterval and retryAttempts configure the background restore retry;
+	// tests shorten them. They are only read when a retry is scheduled.
+	retryInterval time.Duration
+	retryAttempts int
+
+	mu    sync.Mutex // guards depth, restorePending, closed and the retry
 	depth int
 	// restorePending records a final release whose restore failed. The next
-	// Pulse event retries it, so a transient pactl failure cannot leave music
-	// stuck at the ducked level. A new holder clears it: its duck supersedes
-	// the pending restore.
+	// Pulse event retries it, and a bounded background retry retries it
+	// without one, so a transient pactl failure cannot leave music stuck at the
+	// ducked level while the stream stays open. A new holder clears it: its
+	// duck supersedes the pending restore.
 	restorePending bool
+	closed         bool
+	// retryStop closes to end the active background retry; retryDone closes
+	// when that goroutine has exited. At most one retry runs at a time.
+	retryStop chan struct{}
+	retryDone chan struct{}
 
 	// opMu serializes the pactl work. Each run applies the level the depth
 	// implies when it gets the lock, so a restore and a new duck can never
@@ -72,7 +94,44 @@ func NewDucker(streams Streams, duckPercent int, logger *slog.Logger) *Ducker {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Ducker{streams: streams, percent: duckPercent, logger: logger, applied: -1}
+	life, cancel := context.WithCancel(context.Background())
+	return &Ducker{
+		streams:       streams,
+		percent:       duckPercent,
+		logger:        logger,
+		life:          life,
+		cancel:        cancel,
+		retryInterval: defaultRestoreRetry,
+		retryAttempts: restoreRetryAttempts,
+		applied:       -1,
+	}
+}
+
+// Close stops a pending background restore retry and waits for it to exit.
+// The final level is still the caller's job (the bridge calls Reset); a nil
+// Ducker is a no-op.
+func (d *Ducker) Close() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	d.closed = true
+	stop, done := d.retryStop, d.retryDone
+	d.retryStop, d.retryDone = nil, nil
+	d.mu.Unlock()
+	if d.cancel != nil {
+		d.cancel()
+	}
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 // Duck lowers the music and returns an idempotent restore. The restore is
@@ -85,6 +144,7 @@ func (d *Ducker) Duck(ctx context.Context) (func(), error) {
 	d.mu.Lock()
 	d.depth++
 	d.restorePending = false
+	d.stopRestoreRetryLocked()
 	d.mu.Unlock()
 
 	err := d.apply(ctx, false)
@@ -108,8 +168,12 @@ func (d *Ducker) Reapply(ctx context.Context) error {
 	d.mu.Lock()
 	ducked := d.depth > 0
 	pending := d.restorePending
+	closed := d.closed
 	want := d.percent
 	d.mu.Unlock()
+	if closed {
+		return nil
+	}
 	if !ducked {
 		if !pending {
 			return nil
@@ -128,11 +192,15 @@ func (d *Ducker) Reapply(ctx context.Context) error {
 		defer cancel()
 		if err := d.streams.SetPercent(ctx, normalPercent); err != nil {
 			d.applied = -1
+			d.mu.Lock()
+			d.scheduleRestoreRetryLocked()
+			d.mu.Unlock()
 			return err
 		}
 		d.applied = normalPercent
 		d.mu.Lock()
 		d.restorePending = false
+		d.stopRestoreRetryLocked()
 		d.mu.Unlock()
 		return nil
 	}
@@ -194,6 +262,7 @@ func (d *Ducker) Reset(ctx context.Context) error {
 	d.applied = normalPercent
 	d.mu.Lock()
 	d.restorePending = false
+	d.stopRestoreRetryLocked()
 	d.mu.Unlock()
 	return nil
 }
@@ -227,6 +296,7 @@ func (d *Ducker) apply(ctx context.Context, force bool) error {
 		// A live holder supersedes a restore that an earlier final release
 		// could not complete.
 		d.restorePending = false
+		d.stopRestoreRetryLocked()
 	}
 	d.mu.Unlock()
 	if want == d.applied && !force {
@@ -238,9 +308,11 @@ func (d *Ducker) apply(ctx context.Context, force bool) error {
 		d.applied = -1 // a partial failure leaves the real level unknown
 		if want == normalPercent {
 			// The last hold is gone but the stream is still ducked. Keep the
-			// pending flag so a Pulse event can retry the restore.
+			// pending flag and retry in the background, so the music comes back
+			// even when the stream stays open and no Pulse event follows.
 			d.mu.Lock()
 			d.restorePending = true
+			d.scheduleRestoreRetryLocked()
 			d.mu.Unlock()
 		}
 		return err
@@ -249,7 +321,97 @@ func (d *Ducker) apply(ctx context.Context, force bool) error {
 	if want == normalPercent {
 		d.mu.Lock()
 		d.restorePending = false
+		d.stopRestoreRetryLocked()
 		d.mu.Unlock()
 	}
 	return nil
+}
+
+// scheduleRestoreRetryLocked starts the bounded background retry for a final
+// restore that just failed. At most one retry runs. It stops on success, when a
+// new holder supersedes it, or when the ducker is closed. Requires d.mu.
+func (d *Ducker) scheduleRestoreRetryLocked() {
+	if d.closed || d.retryStop != nil {
+		return
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	d.retryStop, d.retryDone = stop, done
+	go d.restoreRetry(stop, done, d.retryInterval, d.retryAttempts)
+}
+
+// stopRestoreRetryLocked ends the background retry, if any. The retry goroutine
+// exits at its next select. Requires d.mu.
+func (d *Ducker) stopRestoreRetryLocked() {
+	if d.retryStop == nil {
+		return
+	}
+	close(d.retryStop)
+	d.retryStop, d.retryDone = nil, nil
+}
+
+// restoreRetry re-issues a failed final restore with exponential backoff. Every
+// attempt runs under opMu like any other level change, so a retry that wakes up
+// after a new holder cannot restore over an active duck.
+func (d *Ducker) restoreRetry(stop <-chan struct{}, done chan struct{}, interval time.Duration, attempts int) {
+	defer close(done)
+	defer func() {
+		d.mu.Lock()
+		if d.retryStop == stop {
+			d.retryStop, d.retryDone = nil, nil
+		}
+		d.mu.Unlock()
+	}()
+	if interval <= 0 {
+		interval = defaultRestoreRetry
+	}
+	delay := interval
+	for attempt := 0; attempt < attempts; attempt++ {
+		timer := time.NewTimer(delay)
+		select {
+		case <-stop:
+			timer.Stop()
+			return
+		case <-d.life.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if !d.retryRestoreOnce() {
+			return
+		}
+		if delay < restoreRetryMax {
+			delay *= 2
+			if delay > restoreRetryMax {
+				delay = restoreRetryMax
+			}
+		}
+	}
+	d.logger.Warn("music restore", "error", "background restore retry exhausted", "attempts", attempts)
+}
+
+// retryRestoreOnce re-issues the final restore while it is still pending. It
+// reports whether another attempt is warranted.
+func (d *Ducker) retryRestoreOnce() bool {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	d.mu.Lock()
+	pending := d.restorePending && d.depth == 0 && !d.closed
+	d.mu.Unlock()
+	if !pending {
+		return false
+	}
+	d.logger.Info("music restore", "reason", "retrying a failed final restore", "percent", normalPercent)
+	ctx, cancel := context.WithTimeout(d.life, pactlTimeout)
+	defer cancel()
+	if err := d.streams.SetPercent(ctx, normalPercent); err != nil {
+		d.applied = -1 // the real level is still unknown
+		return true
+	}
+	d.applied = normalPercent
+	d.mu.Lock()
+	d.restorePending = false
+	d.stopRestoreRetryLocked()
+	d.mu.Unlock()
+	return false
 }

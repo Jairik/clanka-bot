@@ -120,6 +120,29 @@ inspect)
 	fi
 	echo healthy
 	;;
+ps)
+	svc=""
+	fmt=""
+	for arg in "$@"; do
+		case "$arg" in
+		label=com.docker.compose.service=*) svc="${arg##*=}" ;;
+		*com.docker.compose.project*) fmt="project" ;;
+		*com.docker.compose.service*) fmt="service" ;;
+		esac
+	done
+	own_proj="${COMPOSE_PROJECT_NAME:-$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')}"
+	if [[ -n "$svc" ]]; then
+		if grep -qxF "$svc" "$dir/containers" 2>/dev/null; then
+			if [[ "$fmt" == "project" ]]; then
+				echo "$own_proj"
+			else
+				echo "$svc"
+			fi
+		fi
+	elif [[ "$fmt" == "service" ]]; then
+		cat "$dir/containers" 2>/dev/null || true
+	fi
+	;;
 *) echo "stub docker $cmd $*" ;;
 esac
 STUB

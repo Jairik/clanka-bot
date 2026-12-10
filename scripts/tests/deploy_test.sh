@@ -115,13 +115,17 @@ compose)
 		;;
 
 	up)
-		if [[ " $* " == *" --remove-orphans "* && -f "$dir/remove-orphans-deletes-staged" ]]; then
-			printf 'voice\nlights\n' >>"$dir/removed-containers"
+		if [[ -f "$dir/remove-orphans-deletes-staged" ]]; then
+			if [[ " $* " == *" --remove-orphans "* ]] ||
+				{ [[ "${COMPOSE_REMOVE_ORPHANS:-}" == "1" ]] && [[ " $* " != *" --remove-orphans=false "* ]]; }; then
+				printf 'voice\nlights\n' >>"$dir/removed-containers"
+			fi
 		fi
-		if [[ -f "$dir/up-starts-assistant" ]]; then
+		if [[ -f "$dir/up-starts-assistant" && " $* " != *" --no-deps "* ]]; then
 			echo "assistant" >>"$dir/running"
 		fi
-		if [[ -f "$dir/up-fails" ]]; then
+		if [[ -f "$dir/up-fails" ]] ||
+			{ [[ -f "$dir/recovery-up-fails" ]] && [[ " $* " == *" --no-deps "* ]]; }; then
 			echo "stub compose up failed" >&2
 			exit 1
 		fi
@@ -199,6 +203,10 @@ image)
 	esac
 	;;
 ps)
+	if [[ -f "$dir/ps-fails" ]]; then
+		echo "Cannot connect to the Docker daemon" >&2
+		exit 1
+	fi
 	# Host-wide audio-owner probe. `--format` asks for service names,
 	# `-q` asks for ids, and a label filter selects one service.
 	svc=""
@@ -790,7 +798,11 @@ test_rollback_preserves_staged_containers_and_stops_new_assistant_on_partial_up(
 	: >"$SCENARIO/up-fails"
 	run_deploy "$repo" "$first"
 	assert_nonzero "a partially applied rollback exits non-zero"
-	assert_calls_not_contains "rollback does not prune orphans before health and smoke" "docker compose up -d --no-build --remove-orphans"
+	if grep -qxF "docker compose up -d --no-build --remove-orphans" "$SCENARIO/calls"; then
+		fail "rollback does not prune orphans before health and smoke"
+	else
+		pass
+	fi
 	assert_calls_contains "the newly started assistant is stopped on abort" "stopped assistant"
 	assert_calls_contains "the preserved voice bridge restarts" "started voice"
 	assert_calls_contains "the preserved lights service restarts" "started lights"
@@ -824,12 +836,114 @@ EOF
 	: >"$SCENARIO/up-starts-assistant"
 	run_deploy "$repo" "$first"
 	assert_nonzero "a rollback whose smoke fails exits non-zero"
-	assert_calls_not_contains "failed smoke does not prune orphans" "docker compose up -d --no-build --remove-orphans"
+	if grep -qxF "docker compose up -d --no-build --remove-orphans" "$SCENARIO/calls"; then
+		fail "failed smoke does not prune orphans"
+	else
+		pass
+	fi
 	assert_calls_contains "the newly started assistant is stopped after smoke failure" "stopped assistant"
 	assert_calls_contains "the preserved voice bridge restarts after smoke failure" "started voice"
 	assert_calls_contains "the preserved lights service restarts after smoke failure" "started lights"
 	assert_calls_order "assistant stops before voice restarts" "stopped assistant" "started voice"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "failed smoke must restore the original commit"; fi
+}
+
+test_rollback_restores_staged_dependencies_before_restarting_voice() {
+	local repo first before short
+	repo=$(new_repo)
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant openwakeword stt tts core
+	printf 'clanka/assistant:%s\nclanka/openwakeword:%s\nclanka/stt:%s\nclanka/tts:%s\nclanka/core:%s\n' \
+		"$short" "$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\n' >"$SCENARIO/running"
+	: >"$SCENARIO/remove-orphans-deletes-staged"
+	: >"$SCENARIO/up-starts-assistant"
+	# Even with COMPOSE_REMOVE_ORPHANS=1 set, provisional up must pass
+	# --remove-orphans=false so staged containers survive through smoke.
+	COMPOSE_REMOVE_ORPHANS=1 run_deploy "$repo" "$first"
+	assert_nonzero "failed rollback smoke exits non-zero"
+	assert_calls_contains "provisional rollback up explicitly disables orphan removal" \
+		"docker compose up -d --no-build --remove-orphans=false"
+	assert_calls_contains "abort restores original dependency services with --no-deps" \
+		"docker compose up -d --no-build --remove-orphans=false --no-deps openwakeword stt tts core"
+	assert_calls_order "newly started assistant stops before dependency restore" \
+		"stopped assistant" \
+		"docker compose up -d --no-build --remove-orphans=false --no-deps openwakeword stt tts core"
+	assert_calls_order "dependency services restore before voice restarts" \
+		"docker compose up -d --no-build --remove-orphans=false --no-deps openwakeword stt tts core" \
+		"started voice"
+	assert_calls_contains "voice restarts after dependencies recover" "started voice"
+	assert_calls_contains "lights restarts after dependencies recover" "started lights"
+	assert_out_not_contains "COMPOSE_REMOVE_ORPHANS=1 did not delete staged containers" "could not restart"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted rollback must restore the original commit"; fi
+}
+
+test_rollback_does_not_restart_voice_if_dependency_recovery_fails() {
+	local repo first before short
+	repo=$(new_repo)
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic smoke failure" >&2
+exit 1
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm "failing smoke"
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant openwakeword stt tts
+	printf 'clanka/assistant:%s\nclanka/openwakeword:%s\nclanka/stt:%s\nclanka/tts:%s\n' \
+		"$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\n' >"$SCENARIO/running"
+	: >"$SCENARIO/up-starts-assistant"
+	: >"$SCENARIO/recovery-up-fails"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed rollback smoke exits non-zero"
+	assert_calls_contains "assistant is still stopped on abort" "stopped assistant"
+	assert_calls_not_contains "voice is not restarted onto disconnected dependencies" "started voice"
+	assert_out_contains "dependency recovery failure is reported" "staged dependencies did not recover"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted rollback still restores the original commit"; fi
+}
+
+test_rollback_fails_closed_before_stopping_when_assistant_preflight_fails() {
+	local repo first before short
+	repo=$(new_repo)
+	first=$(git -C "$repo" rev-parse HEAD)
+	echo two >"$repo/second.txt"
+	git -C "$repo" add -A
+	git -C "$repo" commit -qm second
+	before=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant
+	printf 'clanka/assistant:%s\n' "$short" >"$SCENARIO/images"
+	printf 'voice\nlights\n' >"$SCENARIO/running"
+	: >"$SCENARIO/ps-fails"
+	run_deploy "$repo" "$first"
+	assert_nonzero "an indeterminate assistant preflight aborts the rollback"
+	assert_out_contains "the preflight failure is named" "cannot inspect running assistant containers before rollback"
+	assert_calls_not_contains "no staged owner is stopped when preflight fails" "stopped voice"
+	assert_calls_not_contains "rollback never reaches compose up when preflight fails" "docker compose up"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "preflight failure must restore the original commit"; fi
 }
 
 test_reports_timeout_with_diagnostics() {
@@ -1351,6 +1465,9 @@ run_test test_rollback_restarts_stopped_audio_owners_when_up_fails
 run_test test_rollback_does_not_restart_audio_owners_beside_a_running_assistant
 run_test test_rollback_preserves_staged_containers_and_stops_new_assistant_on_partial_up
 run_test test_rollback_recovers_staged_audio_when_smoke_fails
+run_test test_rollback_restores_staged_dependencies_before_restarting_voice
+run_test test_rollback_does_not_restart_voice_if_dependency_recovery_fails
+run_test test_rollback_fails_closed_before_stopping_when_assistant_preflight_fails
 run_test test_reports_timeout_with_diagnostics
 run_test test_reports_unhealthy_service
 run_test test_cold_start_grace_then_healthy

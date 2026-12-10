@@ -87,14 +87,19 @@ EOF
 
 # A rollback checks out a detached commit before it can read that commit's
 # Compose file. While ROLLBACK_PENDING is 1 (through `up`, health and smoke),
-# the stopped staged audio containers stay preserved (no `--remove-orphans`
-# yet). On abort, any newly started legacy assistant is stopped first so two
-# owners never fight over Pulse/BlueZ, the original Git ref is restored, and
-# the preserved audio owners are started again. Only after health and smoke
-# pass are orphans pruned and ROLLBACK_PENDING cleared.
+# the stopped staged audio containers stay preserved (`--remove-orphans=false`,
+# overriding any COMPOSE_REMOVE_ORPHANS=1). On abort, the original Git ref is
+# restored, any newly started legacy assistant is stopped first so two owners
+# never fight over Pulse/BlueZ, any shared dependency services recreated onto
+# legacy networks are restored to the original Compose config and verified
+# ready, and the preserved audio owners are started again. Only after health
+# and smoke pass are orphans pruned and ROLLBACK_PENDING cleared.
 ROLLBACK_ORIGINAL_REF=""
+ROLLBACK_ORIGINAL_SHA=""
 ROLLBACK_PENDING=0
+ROLLBACK_UP_ATTEMPTED=0
 ROLLBACK_ASSISTANT_PREEXISTING=0
+ROLLBACK_ORIGINAL_DEPS=()
 ROLLBACK_STOPPED_CONTAINERS=()
 
 # Fail closed when the probe fails: assume the assistant is (or may be) running
@@ -106,6 +111,92 @@ assistant_container_present() {
 		return 0
 	fi
 	[[ -n "$out" ]]
+}
+
+# Wait for recovered staged dependency services to report healthy/running
+# without calling exit/die (safe inside the EXIT trap).
+wait_for_recovered_services() {
+	local deadline=$((SECONDS + HEALTH_TIMEOUT)) svc cids cid raw status started_at age
+	local -a failing pending
+	while :; do
+		failing=()
+		pending=()
+		for svc in "$@"; do
+			if ! cids="$(docker compose ps -a -q "$svc" 2>/dev/null)"; then
+				warn "could not inspect recovered service $svc"
+				return 1
+			fi
+			cid="$(head -n 1 <<<"$cids")"
+			if [[ -z "$cid" ]]; then
+				pending+=("$svc (no container)")
+				continue
+			fi
+			raw="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}} {{.State.StartedAt}}{{else}}{{.State.Status}} {{.State.StartedAt}}{{end}}' "$cid" 2>/dev/null || echo missing)"
+			status="${raw%% *}"
+			started_at="${raw#* }"
+			if [[ "$status" == "$started_at" ]]; then
+				started_at=""
+			fi
+			case "$status" in
+			healthy | running) ;;
+			exited | dead) failing+=("$svc ($status)") ;;
+			unhealthy)
+				if [[ -n "$started_at" ]]; then
+					age=$(( $(date +%s) - $(date -d "$started_at" +%s 2>/dev/null || echo 0) ))
+					if ((age < COLD_START_GRACE)); then
+						pending+=("$svc (unhealthy, within cold-start grace)")
+						continue
+					fi
+				fi
+				failing+=("$svc ($status)")
+				;;
+			*) pending+=("$svc (${status:-unknown})") ;;
+			esac
+		done
+		if ((${#failing[@]} == 0 && ${#pending[@]} == 0)); then
+			return 0
+		fi
+		if ((${#failing[@]} > 0)); then
+			warn "recovered dependency check failed: ${failing[*]}"
+			return 1
+		fi
+		if ((SECONDS >= deadline)); then
+			warn "recovered dependencies did not become ready within ${HEALTH_TIMEOUT}s: ${pending[*]}"
+			return 1
+		fi
+		sleep "$POLL_INTERVAL"
+	done
+}
+
+# Reapply the original generation's shared dependency services (model services,
+# core, searxng) onto their original networks (e.g. voice-models) and verify
+# readiness before bringing the preserved staged audio owners back.
+restore_staged_dependencies() {
+	local var svc key
+	((ROLLBACK_UP_ATTEMPTED == 1 && ${#ROLLBACK_ORIGINAL_DEPS[@]} > 0)) || return 0
+	[[ -n "$ROLLBACK_ORIGINAL_SHA" ]] && export GIT_SHA="$ROLLBACK_ORIGINAL_SHA"
+	while IFS= read -r var; do
+		[[ "$var" == CLANKA_TAG_* ]] && unset "$var"
+	done < <(compgen -e)
+	if [[ -f "$ROOT/scripts/image-keys.py" ]]; then
+		export_image_tags
+		for svc in "${ROLLBACK_ORIGINAL_DEPS[@]}"; do
+			key="${KEY_OF[$svc]:-}"
+			if [[ -n "$key" ]] && ! docker image inspect "clanka/$svc:key-$key" >/dev/null 2>&1; then
+				var="$(tag_var "$svc")"
+				unset "$var"
+			fi
+		done
+	fi
+	if ! docker compose up -d --no-build --remove-orphans=false --no-deps "${ROLLBACK_ORIGINAL_DEPS[@]}" >/dev/null 2>&1; then
+		warn "could not restore original dependency services (${ROLLBACK_ORIGINAL_DEPS[*]}) after the aborted rollback"
+		return 1
+	fi
+	if ! wait_for_recovered_services "${ROLLBACK_ORIGINAL_DEPS[@]}"; then
+		return 1
+	fi
+	warn "restored original dependency services (${ROLLBACK_ORIGINAL_DEPS[*]}) after the aborted rollback"
+	return 0
 }
 
 restart_rollback_stopped_containers() {
@@ -132,6 +223,10 @@ restart_rollback_stopped_containers() {
 			fi
 			warn "stopped the newly started legacy assistant after the aborted rollback"
 		fi
+	fi
+	if ! restore_staged_dependencies; then
+		warn "staged dependencies did not recover; not restarting stopped audio owners onto disconnected services"
+		return 0
 	fi
 	for id in "${ROLLBACK_STOPPED_CONTAINERS[@]}"; do
 		if docker start "$id" >/dev/null 2>&1; then
@@ -600,6 +695,15 @@ main() {
 		sha="$(resolve_sha "$requested")"
 		log "rolling back to $sha"
 		ROLLBACK_ORIGINAL_REF="$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)"
+		ROLLBACK_ORIGINAL_SHA="$(git rev-parse --short HEAD)"
+		ROLLBACK_ORIGINAL_DEPS=()
+		local orig_services dep_svc
+		orig_services="$(docker compose config --services 2>/dev/null || true)"
+		for dep_svc in openwakeword stt tts core searxng; do
+			if grep -qx "$dep_svc" <<<"$orig_services"; then
+				ROLLBACK_ORIGINAL_DEPS+=("$dep_svc")
+			fi
+		done
 		git checkout --quiet --detach "$requested" ||
 			die "could not check out $requested"
 		ROLLBACK_PENDING=1
@@ -640,20 +744,26 @@ main() {
 		((missing == 0)) || die "rollback images are missing for $sha"
 
 		# The newer generation's staged audio owners must release Pulse/BlueZ
-		# before the legacy assistant starts. Record whether assistant was
-		# already running beforehand so recovery knows whether an active
-		# assistant on abort was started by this rollback.
-		if assistant_container_present; then
+		# before the legacy assistant starts. Probe whether assistant is already
+		# running first, and fail closed before stopping anything if the probe
+		# fails so an indeterminate preflight can never suppress abort recovery.
+		local preexisting_assistant=""
+		if ! preexisting_assistant="$(docker ps -q --filter label=com.docker.compose.service=assistant 2>/dev/null)"; then
+			die "cannot inspect running assistant containers before rollback"
+		fi
+		if [[ -n "$preexisting_assistant" ]]; then
 			ROLLBACK_ASSISTANT_PREEXISTING=1
 		else
 			ROLLBACK_ASSISTANT_PREEXISTING=0
 		fi
 		stop_staged_audio_owners
 		ensure_one_audio_owner
-		# Omit --remove-orphans until health and smoke both pass so the
-		# stopped staged containers stay intact and restartable if the
-		# rollback aborts.
-		if ! docker compose up -d --no-build; then
+		# Pass --remove-orphans=false explicitly (overriding any
+		# COMPOSE_REMOVE_ORPHANS=1 in the environment) until health and smoke
+		# both pass so the stopped staged containers stay intact and
+		# restartable if the rollback aborts.
+		ROLLBACK_UP_ATTEMPTED=1
+		if ! docker compose up -d --no-build --remove-orphans=false; then
 			printf -- '--- docker compose ps ---\n' >&2
 			docker compose ps >&2 || true
 			die "docker compose up failed"

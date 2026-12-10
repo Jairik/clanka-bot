@@ -146,12 +146,16 @@ scripts/deploy.sh <sha>      # or: make rollback SHA=<sha>
    stack still has the staged `voice` bridge or `lights` service running,
    those containers are stopped before the single-audio-owner check, so the
    legacy `assistant` starts with no competing Pulse/BlueZ owner.
-4. Runs `docker compose up -d --no-build --remove-orphans`, so the existing
-   SHA-tagged images are reused and containers that only exist in a newer
-   commit's service set are removed. The host then runs exactly the rolled-back
-   stack, and the health wait enumerates that commit's expected services only.
-   After the health wait the same best-effort prune runs, keeping the
-   rolled-back-to SHA and the newest sets.
+4. Runs a provisional `docker compose up -d --no-build --remove-orphans=false`
+   so the existing SHA-tagged images are reused while stopped staged containers
+   stay preserved through `wait_for_health` and `scripts/smoke.sh`. Only after
+   both gates pass does rollback prune obsolete orphans with
+   `docker compose up -d --no-build --remove-orphans`, advance the ledger, and
+   run best-effort image pruning. If the provisional `up`, health wait, or smoke
+   fails, the exit handler restores the original Git ref, stops any newly
+   started competing `assistant`, reapplies the original generation's shared
+   dependency services (`openwakeword`, `stt`, `tts`, `core`, `searxng`) and
+   verifies them ready, and then restarts the preserved staged audio owners.
 
 The next plain `make deploy` switches back to the tracked branch and pulls;
 that branch must not have unpushed commits, or the deploy refuses to build

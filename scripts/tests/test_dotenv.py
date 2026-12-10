@@ -185,6 +185,10 @@ J1="line\\tbreak"
 J2="a \\$5 \\$HOME"
 K1=first
 K1=second
+ML_DQ="spotify,
+lights"
+ML_SQ='hermes,
+lights'
 P=${BASE}
 """
 
@@ -210,6 +214,8 @@ P=${BASE}
         "J1",
         "J2",
         "K1",
+        "ML_DQ",
+        "ML_SQ",
         "P",
     ]
 
@@ -246,10 +252,14 @@ P=${BASE}
         if result.returncode != 0:
             raise AssertionError(f"docker compose config failed: {result.stderr}")
         values = {}
+        current_key = None
         for line in result.stdout.splitlines():
-            if "=" in line:
+            if "=" in line and line.split("=", 1)[0].replace("_", "").isalnum() and not line[0].isdigit():
                 key, _, value = line.partition("=")
                 values[key] = value
+                current_key = key
+            elif current_key is not None:
+                values[current_key] += "\n" + line
         return values
 
     def test_every_key_matches_docker_compose(self):

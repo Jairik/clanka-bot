@@ -133,14 +133,15 @@ is_immutable_image_id() {
 	[[ "${1:-}" =~ ^sha256:[0-9a-f]{64}$ ]]
 }
 
-# Comma-separated Compose profile list helpers that trim whitespace (matching
-# Docker Compose's profile parsing) and preserve unrelated profiles.
+# Comma-separated Compose profile list helpers that split across newlines,
+# trim leading/trailing whitespace (matching Compose), and preserve unrelated
+# profiles.
 profiles_has() {
 	local list=$1 needle=$2 item
 	local -a items=()
 	needle="${needle#"${needle%%[![:space:]]*}"}"
 	needle="${needle%"${needle##*[![:space:]]}"}"
-	IFS=',' read -r -a items <<<"$list"
+	IFS=',' read -r -d '' -a items < <(printf '%s\0' "$list") || true
 	for item in "${items[@]}"; do
 		item="${item#"${item%%[![:space:]]*}"}"
 		item="${item%"${item##*[![:space:]]}"}"
@@ -154,7 +155,7 @@ profiles_add() {
 	local -a items=()
 	add="${add#"${add%%[![:space:]]*}"}"
 	add="${add%"${add##*[![:space:]]}"}"
-	IFS=',' read -r -a items <<<"$list"
+	IFS=',' read -r -d '' -a items < <(printf '%s\0' "$list") || true
 	for item in "${items[@]}"; do
 		item="${item#"${item%%[![:space:]]*}"}"
 		item="${item%"${item##*[![:space:]]}"}"
@@ -174,7 +175,7 @@ profiles_remove() {
 	local -a items=()
 	drop="${drop#"${drop%%[![:space:]]*}"}"
 	drop="${drop%"${drop##*[![:space:]]}"}"
-	IFS=',' read -r -a items <<<"$list"
+	IFS=',' read -r -d '' -a items < <(printf '%s\0' "$list") || true
 	for item in "${items[@]}"; do
 		item="${item#"${item%%[![:space:]]*}"}"
 		item="${item%"${item##*[![:space:]]}"}"
@@ -186,19 +187,55 @@ profiles_remove() {
 	printf '%s\n' "$out"
 }
 
+# Extract the complete (possibly multiline) COMPOSE_PROFILES value from
+# `docker compose config --environment` output. Continuation lines of a
+# multiline value do not start a new KEY= assignment.
+extract_compose_profiles_from_env() {
+	python3 -I -c '
+import re, sys
+lines = sys.stdin.read().splitlines()
+key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+found = None
+i = 0
+while i < len(lines):
+    line = lines[i]
+    if line.startswith("COMPOSE_PROFILES="):
+        parts = [line[len("COMPOSE_PROFILES="):]]
+        i += 1
+        while i < len(lines) and not key_re.match(lines[i]):
+            parts.append(lines[i])
+            i += 1
+        found = "\n".join(parts)
+        continue
+    i += 1
+if found is not None:
+    sys.stdout.write(found)
+'
+}
+
 # Resolve Compose's effective COMPOSE_PROFILES when unset in the shell
-# (honouring .env / COMPOSE_ENV_FILES via `docker compose config --environment`).
+# (honouring .env / COMPOSE_ENV_FILES via `docker compose config --environment`,
+# including multiline values).
 resolve_compose_env_profiles() {
 	local env_out val
 	if ! env_out="$(docker compose config --environment 2>/dev/null)"; then
 		die "cannot resolve Compose environment before rollback"
 	fi
-	val="$(sed -n 's/^COMPOSE_PROFILES=//p' <<<"$env_out" | tail -n 1)"
+	val="$(extract_compose_profiles_from_env <<<"$env_out")"
 	if [[ -z "$val" && -z "$env_out" && ! -v COMPOSE_ENV_FILES && -f "$ROOT/.env" ]] && declare -F dotenv_value >/dev/null 2>&1; then
 		val="$(dotenv_value "$ROOT/.env" COMPOSE_PROFILES)" ||
 			die "cannot parse $ROOT/.env for COMPOSE_PROFILES"
 	fi
 	printf '%s\n' "$val"
+}
+
+array_contains() {
+	local needle=$1 item
+	shift
+	for item in "$@"; do
+		[[ "$item" == "$needle" ]] && return 0
+	done
+	return 1
 }
 
 # Capture and validate a running container's immutable 64-hex SHA-256 `.Image`
@@ -275,7 +312,7 @@ wait_for_recovered_services() {
 		failing=()
 		pending=()
 		for svc in "$@"; do
-			if ! cids="$(docker compose ps -a -q "$svc" 2>/dev/null)"; then
+			if ! cids="$(docker compose --profile '*' ps -a -q "$svc" 2>/dev/null)"; then
 				warn "could not inspect recovered service $svc"
 				return 1
 			fi
@@ -761,11 +798,16 @@ ensure_receiver() {
 		die "could not prepare the Soloist receiver"
 }
 
-# Enabling the receiver must preserve profiles selected in the shell or .env.
+# Enabling the receiver must preserve profiles selected in the shell or .env
+# (including multiline values).
 enable_receiver() {
-	local profiles="${COMPOSE_PROFILES-}"
+	local profiles="${COMPOSE_PROFILES-}" env_out=""
 	if [[ ! -v COMPOSE_PROFILES ]]; then
-		profiles="$(docker compose config --environment 2>/dev/null | sed -n 's/^COMPOSE_PROFILES=//p' | tail -n 1 || true)"
+		env_out="$(docker compose config --environment 2>/dev/null || true)"
+		profiles="$(extract_compose_profiles_from_env <<<"$env_out")"
+		if [[ -z "$profiles" && -z "$env_out" && ! -v COMPOSE_ENV_FILES && -f "$ROOT/.env" ]] && declare -F dotenv_value >/dev/null 2>&1; then
+			profiles="$(dotenv_value "$ROOT/.env" COMPOSE_PROFILES 2>/dev/null || true)"
+		fi
 	fi
 	profiles="$(profiles_add "$profiles" spotify)"
 	export COMPOSE_PROFILES="$profiles"
@@ -1139,33 +1181,50 @@ main() {
 		fi
 		# Require a valid pre-rollback service inventory before checking out
 		# or stopping any audio owner so an unreadable Compose config cannot
-		# bypass dependency recovery on abort. Only actually running services
-		# enter ROLLBACK_ORIGINAL_DEPS (each with a validated 64-hex SHA-256
-		# `.Image` pin); originally stopped services stay stopped on abort.
-		local orig_services dep_svc running_cids running_cid tag_env
+		# bypass recovery on abort. Dynamically inventory EVERY service
+		# defined across all profiles in the source Compose stack (not a
+		# hardcoded subset): every originally running non-owner service enters
+		# ROLLBACK_ORIGINAL_DEPS with a validated 64-hex SHA-256 `.Image` pin,
+		# and every originally stopped service enters
+		# ROLLBACK_ORIGINAL_STOPPED_DEPS so abort leaves it stopped.
+		local orig_services orig_all_services dep_svc running_cids running_cid tag_env
 		orig_services="$(docker compose config --services 2>/dev/null)" ||
 			die "cannot resolve current services before rollback"
 		[[ -n "$orig_services" ]] ||
 			die "docker compose config reported no services before rollback"
+		orig_all_services="$(docker compose --profile '*' config --services 2>/dev/null)" ||
+			die "cannot resolve all current services before rollback"
+		[[ -n "$orig_all_services" ]] ||
+			die "docker compose config --profile '*' reported no services before rollback"
 		ROLLBACK_ORIGINAL_DEPS=()
 		ROLLBACK_ORIGINAL_STOPPED_DEPS=()
 		ROLLBACK_ORIGINAL_RUNNING_OWNERS=()
 		ROLLBACK_ORIGINAL_ASSISTANT_RUNNING=0
 		ROLLBACK_ORIGINAL_TAG=()
 		ROLLBACK_ORIGINAL_IMAGE_ID=()
-		for dep_svc in embed wakeword stt tts core web-search; do
+		while IFS= read -r dep_svc; do
+			[[ -n "$dep_svc" ]] || continue
+			case "$dep_svc" in
+			assistant | voice | lights) continue ;;
+			esac
 			running_cids="$(project_service_cids "$dep_svc")" ||
 				die "cannot inspect running $dep_svc container before rollback"
 			running_cid="${running_cids%%$'\n'*}"
 			if [[ -n "$running_cid" ]]; then
-				if grep -qx "$dep_svc" <<<"$orig_services"; then
+				if ! array_contains "$dep_svc" "${ROLLBACK_ORIGINAL_DEPS[@]}"; then
 					ROLLBACK_ORIGINAL_DEPS+=("$dep_svc")
-					capture_rollback_service_image "$dep_svc" "$running_cid"
 				fi
-			else
+				capture_rollback_service_image "$dep_svc" "$running_cid"
+				if [[ -z "${ROLLBACK_ORIGINAL_TAG[$dep_svc]:-}" ]]; then
+					tag_env="$(tag_var "$dep_svc")"
+					if [[ -n "${!tag_env:-}" ]]; then
+						ROLLBACK_ORIGINAL_TAG[$dep_svc]="${!tag_env}"
+					fi
+				fi
+			elif ! array_contains "$dep_svc" "${ROLLBACK_ORIGINAL_STOPPED_DEPS[@]}"; then
 				ROLLBACK_ORIGINAL_STOPPED_DEPS+=("$dep_svc")
 			fi
-		done
+		done <<<"$orig_all_services"
 		for dep_svc in assistant voice lights; do
 			running_cids="$(project_service_cids "$dep_svc")" ||
 				die "cannot inspect running $dep_svc container before rollback"
@@ -1178,7 +1237,9 @@ main() {
 				fi
 				capture_rollback_service_image "$dep_svc" "$running_cid"
 			elif [[ "$dep_svc" != "assistant" ]]; then
-				ROLLBACK_ORIGINAL_STOPPED_DEPS+=("$dep_svc")
+				if ! array_contains "$dep_svc" "${ROLLBACK_ORIGINAL_STOPPED_DEPS[@]}"; then
+					ROLLBACK_ORIGINAL_STOPPED_DEPS+=("$dep_svc")
+				fi
 			fi
 			if [[ -z "${ROLLBACK_ORIGINAL_TAG[$dep_svc]:-}" ]]; then
 				tag_env="$(tag_var "$dep_svc")"
@@ -1292,6 +1353,25 @@ main() {
 		fi
 		stop_staged_audio_owners
 		ensure_one_audio_owner
+		# Also record any target-only active service (e.g. a legacy service not
+		# defined in the source Compose files) that is NOT running before
+		# provisional `up`, so abort stops it if provisional `up` starts it.
+		local target_active_services target_svc target_cids
+		target_active_services="$(docker compose config --services 2>/dev/null)" ||
+			die "cannot resolve target services before rollback up"
+		while IFS= read -r target_svc; do
+			[[ -n "$target_svc" && "$target_svc" != "assistant" ]] || continue
+			if array_contains "$target_svc" "${ROLLBACK_ORIGINAL_DEPS[@]}" ||
+				array_contains "$target_svc" "${ROLLBACK_ORIGINAL_RUNNING_OWNERS[@]}" ||
+				array_contains "$target_svc" "${ROLLBACK_ORIGINAL_STOPPED_DEPS[@]}"; then
+				continue
+			fi
+			target_cids="$(project_service_cids "$target_svc")" ||
+				die "cannot inspect running $target_svc container before rollback"
+			if [[ -z "$target_cids" ]]; then
+				ROLLBACK_ORIGINAL_STOPPED_DEPS+=("$target_svc")
+			fi
+		done <<<"$target_active_services"
 		# Pass --remove-orphans=false explicitly (overriding any
 		# COMPOSE_REMOVE_ORPHANS=1 in the environment) until health and smoke
 		# both pass so the stopped staged containers stay intact and

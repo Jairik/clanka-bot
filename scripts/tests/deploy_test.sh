@@ -77,9 +77,26 @@ compose)
 			# a spotify-profile service requires `spotify` (or --profile '*').
 			eff_profiles="${COMPOSE_PROFILES-}"
 			if [[ ! -v COMPOSE_PROFILES && -f "$dir/compose-environment" ]]; then
-				eff_profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$dir/compose-environment" | tail -n 1)"
+				eff_profiles="$(python3 -I -c '
+import re, sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+found = ""
+i = 0
+while i < len(lines):
+    if lines[i].startswith("COMPOSE_PROFILES="):
+        parts = [lines[i][len("COMPOSE_PROFILES="):]]
+        i += 1
+        while i < len(lines) and not key_re.match(lines[i]):
+            parts.append(lines[i])
+            i += 1
+        found = "\n".join(parts)
+        continue
+    i += 1
+sys.stdout.write(found)
+' "$dir/compose-environment")"
 			fi
-			eff_norm="$(printf '%s' "$eff_profiles" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | paste -sd, -)"
+			eff_norm="$(python3 -I -c 'import sys; print(",".join(p.strip() for p in sys.argv[1].split(",") if p.strip()))' "$eff_profiles")"
 			if [[ -f "$dir/inactive-services" ]]; then
 				grep -vxF -f "$dir/inactive-services" "$dir/services"
 			else
@@ -98,9 +115,26 @@ compose)
 			# spotify-images is defined but not active until spotify is.
 			eff_profiles="${COMPOSE_PROFILES-}"
 			if [[ ! -v COMPOSE_PROFILES && -f "$dir/compose-environment" ]]; then
-				eff_profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$dir/compose-environment" | tail -n 1)"
+				eff_profiles="$(python3 -I -c '
+import re, sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+found = ""
+i = 0
+while i < len(lines):
+    if lines[i].startswith("COMPOSE_PROFILES="):
+        parts = [lines[i][len("COMPOSE_PROFILES="):]]
+        i += 1
+        while i < len(lines) and not key_re.match(lines[i]):
+            parts.append(lines[i])
+            i += 1
+        found = "\n".join(parts)
+        continue
+    i += 1
+sys.stdout.write(found)
+' "$dir/compose-environment")"
 			fi
-			eff_norm="$(printf '%s' "$eff_profiles" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | paste -sd, -)"
+			eff_norm="$(python3 -I -c 'import sys; print(",".join(p.strip() for p in sys.argv[1].split(",") if p.strip()))' "$eff_profiles")"
 			if [[ -f "$dir/spotify-images" ]] && [[ ",${eff_norm}," != *,spotify,* ]]; then
 				grep -vxF -f "$dir/spotify-images" "$dir/images"
 			else
@@ -1500,6 +1534,47 @@ EOF
 		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps voice"
 	assert_calls_not_contains "abort never reconciles originally stopped lights" "--no-deps voice lights"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "aborted same-generation rollback must restore HEAD"; fi
+
+	# 5. Full service inventory covers dashboard-web and soloist too: when both
+	# are running before rollback, abort pins & restores both; when soloist is
+	# originally stopped and started by provisional up, abort stops soloist.
+	git -C "$repo" checkout -q main
+	short=$(git -C "$repo" rev-parse --short "$first")
+	new_scenario
+	set_services assistant dashboard-web soloist embed
+	printf 'clanka/assistant:%s\nclanka/dashboard-web:%s\nclanka/soloist:%s\nclanka/embed:%s\n' \
+		"$short" "$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'assistant\ndashboard-web\nsoloist\nembed\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-image-ids"
+	printf 'sha256:1111111111111111111111111111111111111111111111111111111111111111\n' >"$SCENARIO/container-image-ids/cid-assistant"
+	printf 'sha256:4444444444444444444444444444444444444444444444444444444444444444\n' >"$SCENARIO/container-image-ids/cid-dashboard-web"
+	printf 'sha256:5555555555555555555555555555555555555555555555555555555555555555\n' >"$SCENARIO/container-image-ids/cid-soloist"
+	printf 'sha256:6666666666666666666666666666666666666666666666666666666666666666\n' >"$SCENARIO/container-image-ids/cid-embed"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed legacy rollback with dashboard-web and soloist aborts"
+	assert_calls_contains "abort restores dashboard-web, soloist, and embed before assistant" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps dashboard-web soloist embed"
+	grep -qF 'sha256:4444444444444444444444444444444444444444444444444444444444444444' "$SCENARIO/recovery-override-snapshot" &&
+		pass || fail "dashboard-web recovery must pin its immutable .Image ID"
+	grep -qF 'sha256:5555555555555555555555555555555555555555555555555555555555555555' "$SCENARIO/recovery-override-snapshot" &&
+		pass || fail "soloist recovery must pin its immutable .Image ID"
+
+	# Originally stopped soloist started by provisional up is stopped on abort.
+	new_scenario
+	set_services assistant dashboard-web soloist
+	printf 'clanka/assistant:%s\nclanka/dashboard-web:%s\nclanka/soloist:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'assistant\ndashboard-web\n' >"$SCENARIO/running"
+	mkdir -p "$SCENARIO/container-image-ids"
+	printf 'sha256:1111111111111111111111111111111111111111111111111111111111111111\n' >"$SCENARIO/container-image-ids/cid-assistant"
+	printf 'sha256:4444444444444444444444444444444444444444444444444444444444444444\n' >"$SCENARIO/container-image-ids/cid-dashboard-web"
+	printf 'soloist\n' >"$SCENARIO/up-starts-services"
+	run_deploy "$repo" "$first"
+	assert_nonzero "failed rollback with originally stopped soloist aborts"
+	assert_calls_contains "originally stopped soloist started by provisional up is stopped on abort" "stopped soloist"
+	assert_calls_contains "abort restores only originally running dashboard-web" \
+		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps dashboard-web"
+	assert_calls_not_contains "abort never passes originally stopped soloist to recovery up" "--no-deps dashboard-web soloist"
 }
 
 test_legacy_to_legacy_rollback_abort_restores_embed_before_assistant() {
@@ -1710,6 +1785,53 @@ EOF
 	assert_env_contains "spaced .env profile list normalizes to spotify without lights" "COMPOSE_PROFILES=spotify"
 	assert_calls_not_contains "spaced .env profile list does not activate lights beside assistant" "docker compose ps -a -q lights"
 	assert_calls_contains "spaced .env profile list preserves spotify (soloist)" "docker compose ps -a -q soloist"
+
+	# Case G: multiline COMPOSE_PROFILES (both shell env and .env) with lights
+	# stopped and no Soloist key configured: rollback must see lights across
+	# the newline, strip it so legacy assistant passes the ownership guard, and
+	# preserve unrelated profiles. Also verify enable_receiver preserves
+	# multiline profiles from compose-environment.
+	git -C "$repo" checkout -q main
+	new_scenario
+	rm -f "$SCENARIO/soloist/api-key"
+	set_services assistant lights soloist wakeword
+	: >"$SCENARIO/lights-profile-service"
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'clanka/assistant:%s\nclanka/soloist:%s\nclanka/wakeword:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'wakeword\n' >"$SCENARIO/running"
+	COMPOSE_PROFILES=$'spotify,\nlights' run_deploy "$repo" "$first"
+	assert_status 0 "legacy rollback with multiline shell COMPOSE_PROFILES strips lights"
+	assert_env_contains "multiline shell profile list normalizes to spotify without lights" "COMPOSE_PROFILES=spotify"
+	assert_calls_not_contains "multiline shell profile list does not activate lights beside assistant" "docker compose ps -a -q lights"
+	assert_calls_contains "multiline shell profile list preserves spotify (soloist)" "docker compose ps -a -q soloist"
+
+	git -C "$repo" checkout -q main
+	new_scenario
+	rm -f "$SCENARIO/soloist/api-key"
+	set_services assistant lights soloist wakeword
+	: >"$SCENARIO/lights-profile-service"
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'COMPOSE_PROFILES=spotify,\nlights\nOTHER_VAR=1\n' >"$SCENARIO/compose-environment"
+	printf 'clanka/assistant:%s\nclanka/soloist:%s\nclanka/wakeword:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'wakeword\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_status 0 "legacy rollback with multiline .env COMPOSE_PROFILES strips lights"
+	assert_env_contains "multiline .env profile list normalizes to spotify without lights" "COMPOSE_PROFILES=spotify"
+	assert_calls_not_contains "multiline .env profile list does not activate lights beside assistant" "docker compose ps -a -q lights"
+	assert_calls_contains "multiline .env profile list preserves spotify (soloist)" "docker compose ps -a -q soloist"
+
+	git -C "$repo" checkout -q main
+	new_scenario
+	set_services assistant soloist wakeword
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'COMPOSE_PROFILES=hermes,\nalpha\nOTHER_VAR=1\n' >"$SCENARIO/compose-environment"
+	printf 'clanka/assistant:%s\nclanka/soloist:%s\nclanka/wakeword:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	run_deploy "$repo" "$first"
+	assert_status 0 "receiver setup preserves all profiles from multiline .env"
+	assert_env_contains "receiver setup keeps later lines when adding spotify" "COMPOSE_PROFILES=hermes,alpha,spotify"
 	git -C "$repo" checkout -q main
 }
 
@@ -1759,41 +1881,29 @@ EOF
 }
 
 test_rollback_dependency_list_matches_real_voice_compose_services() {
-	local svc
+	local svc real_all_services
 	if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
 		pass
 		return
 	fi
-	local real_voice_services real_legacy_deps
-	real_voice_services="$(cd "$REPO_ROOT" && docker compose -f docker-compose.yml -f docker-compose.voice.yml config --services 2>/dev/null)" || {
-		fail "could not resolve real voice Compose services"
+	# deploy.sh dynamically inventories every service via Compose --profile '*'
+	# rather than maintaining a brittle hardcoded subset.
+	if grep -qF "docker compose --profile '*' config --services" "$REPO_ROOT/scripts/deploy.sh"; then
+		pass
+	else
+		fail "deploy.sh must dynamically discover all Compose services via --profile '*' config --services"
+	fi
+	real_all_services="$(cd "$REPO_ROOT" && docker compose -f docker-compose.yml --profile '*' config --services 2>/dev/null)" || {
+		fail "could not resolve real Compose services across all profiles"
 		return
 	}
-	while IFS= read -r svc; do
-		[[ -n "$svc" && "$svc" != "voice" ]] || continue
-		if grep -qE "for dep_svc in .*\\b${svc}\\b" "$REPO_ROOT/scripts/deploy.sh"; then
+	for svc in assistant embed dashboard-web soloist wakeword stt tts core web-search lights voice; do
+		if grep -qx "$svc" <<<"$real_all_services"; then
 			pass
 		else
-			fail "deploy.sh rollback dependency list is missing real voice-stack service '$svc'"
+			fail "real docker-compose.yml --profile '*' config --services is missing expected service '$svc'"
 		fi
-	done <<<"$real_voice_services"
-	# Also verify every mandatory depends_on prerequisite of legacy assistant
-	# (including embed) in real docker-compose.yml is in the dependency list.
-	real_legacy_deps="$(cd "$REPO_ROOT" && docker compose -f docker-compose.yml config --format json 2>/dev/null | python3 -I -c 'import json, sys
-cfg = json.load(sys.stdin)
-for name in sorted((cfg.get("services", {}).get("assistant", {}).get("depends_on") or {}).keys()):
-    print(name)')" || {
-		fail "could not resolve real legacy assistant depends_on services"
-		return
-	}
-	while IFS= read -r svc; do
-		[[ -n "$svc" ]] || continue
-		if grep -qE "for dep_svc in .*\\b${svc}\\b" "$REPO_ROOT/scripts/deploy.sh"; then
-			pass
-		else
-			fail "deploy.sh rollback dependency list is missing legacy assistant dependency '$svc'"
-		fi
-	done <<<"$real_legacy_deps"
+	done
 }
 
 test_reports_timeout_with_diagnostics() {

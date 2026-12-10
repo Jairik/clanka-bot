@@ -155,24 +155,50 @@ def lookup(key):
     return values.get(key)
 
 
+def has_closing_double_quote(raw):
+    i = 1
+    while i < len(raw):
+        if raw[i] == "\\" and i + 1 < len(raw):
+            i += 2
+            continue
+        if raw[i] == '"':
+            return True
+        i += 1
+    return False
+
+
+def has_closing_single_quote(raw):
+    return "'" in raw[1:]
+
+
 result = ""
 with open(path, "r", encoding="utf-8", errors="replace") as handle:
-    for line in handle:
-        line = line.rstrip("\r\n")
-        match = key_re.match(line)
-        if not match:
-            continue
-        name, rest = match.group(1), match.group(2)
-        stripped = rest.lstrip()
-        if stripped.startswith("'"):
-            value = single_quoted(stripped)
-        elif stripped.startswith('"'):
-            value = interpolate(double_quoted(stripped), lookup)
-        else:
-            value = interpolate(unquoted(stripped), lookup)
-        values[name] = value
-        if name == target:
-            result = value
+    raw_lines = [line.rstrip("\r\n") for line in handle]
+
+idx = 0
+while idx < len(raw_lines):
+    line = raw_lines[idx]
+    idx += 1
+    match = key_re.match(line)
+    if not match:
+        continue
+    name, rest = match.group(1), match.group(2)
+    stripped = rest.lstrip()
+    if stripped.startswith("'"):
+        while not has_closing_single_quote(stripped) and idx < len(raw_lines):
+            stripped += "\n" + raw_lines[idx]
+            idx += 1
+        value = single_quoted(stripped)
+    elif stripped.startswith('"'):
+        while not has_closing_double_quote(stripped) and idx < len(raw_lines):
+            stripped += "\n" + raw_lines[idx]
+            idx += 1
+        value = interpolate(double_quoted(stripped), lookup)
+    else:
+        value = interpolate(unquoted(stripped), lookup)
+    values[name] = value
+    if name == target:
+        result = value
 
 sys.stdout.write(result)
 PY

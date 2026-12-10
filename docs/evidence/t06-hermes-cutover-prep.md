@@ -207,6 +207,16 @@ touched.
   comma-separated `COMPOSE_PROFILES` entries (e.g. `"spotify, lights"`) in the
   profile helpers and `enable_receiver`. Both fixes and regression tests were
   implemented and verified.
+- **Final independent review round 9 (`codex/gpt-6.2-sol@high`)** at `77a65f9`
+  confirmed stopped `lights`/`voice` cleanup and single-line profile trimming,
+  and caught 2 final root-cause gaps: multiline `COMPOSE_PROFILES` values
+  (handled by reading full multiline values from `docker compose config
+  --environment` and `.env`, splitting across newlines before trimming in all
+  profile helpers and `enable_receiver`), and dynamically inventorying every
+  service across all profiles (plus target-only services before provisional
+  `up`) so services such as `dashboard-web` and `soloist` preserve both
+  original running state and pinned immutable `.Image` IDs across rollback
+  abort. Both fixes and unit + parity tests were implemented and verified.
 
 ## Remaining gates for T-06b
 

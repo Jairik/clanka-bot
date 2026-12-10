@@ -256,13 +256,20 @@ PY
 				printf 'up-args=%s\n' "$*"
 				env | grep -E '^(GIT_SHA|COMPOSE_FILE|COMPOSE_PROFILES|CLANKA_TAG_[A-Z0-9_]+)=' | sort || true
 			} >>"$dir/recovery-up-env"
+			if [[ -f "$dir/recovery-real-docker" && ! -e "$dir/recovery-config" ]]; then
+				# Check the same Compose environment and files the recovery up receives.
+				"$(cat "$dir/recovery-real-docker")" compose config --format json >"$dir/recovery-config" || exit 1
+			fi
 			if [[ -n "${COMPOSE_FILE:-}" ]]; then
-				IFS=':' read -r -a cf_parts <<<"$COMPOSE_FILE"
-				for cf in "${cf_parts[@]}"; do
-					if [[ "$cf" == *clanka-rollback-override* && -f "$cf" ]]; then
-						cat "$cf" >>"$dir/recovery-override-snapshot"
-					fi
-				done
+				python3 -I -c '
+# Read the same full separator Compose uses.
+import os
+from pathlib import Path
+for entry in os.environ["COMPOSE_FILE"].split(os.environ.get("COMPOSE_PATH_SEPARATOR") or ":"):
+    path = Path(entry)
+    if path.name.startswith("clanka-rollback-override") and path.is_file():
+        print(path.read_text(), end="")
+' >>"$dir/recovery-override-snapshot"
 			fi
 		fi
 		if [[ -f "$dir/remove-orphans-deletes-staged" ]]; then
@@ -1772,8 +1779,65 @@ YAML
 	printf 'assistant\nwakeword\n' >"$SCENARIO/running"
 	run_deploy "$repo" "$first"
 	assert_nonzero "failed rollback with dotenv Compose files aborts"
-	grep -qF 'COMPOSE_FILE=docker-compose.yml|docker-compose.voice.yml|' "$SCENARIO/recovery-up-env" &&
-		pass || fail "abort recovery must preserve dotenv Compose files and their separator"
+	grep -qF 'COMPOSE_FILE=docker-compose.yml:docker-compose.voice.yml:' "$SCENARIO/recovery-up-env" &&
+		pass || fail "abort recovery must preserve dotenv-selected Compose files ahead of the image pin"
+}
+
+test_recovery_compose_separators() {
+	local repo first short separator overlay
+	docker compose version >/dev/null 2>&1 || return 0
+	repo=$(new_repo)
+	mkdir -p "$repo/sub"
+	printf '.env\nsub/.env\n' >>"$repo/.git/info/exclude"
+	printf 'SOURCE_SETTING=subdirectory\n' >"$repo/sub/.env"
+	cat >"$repo/sub/compose.yaml" <<'YAML'
+services:
+  wakeword:
+    image: scratch
+    environment:
+      SOURCE_SETTING: "${SOURCE_SETTING}"
+  assistant:
+    image: scratch
+YAML
+	cat >"$repo/sub/override.yaml" <<'YAML'
+services:
+  wakeword:
+    environment:
+      KEEP_OVERLAY: "yes"
+YAML
+	cp "$repo/sub/override.yaml" "$repo/sub/over|:ride.yaml"
+	printf '# Reject the provisional rollback.\nexit 1\n' >"$repo/scripts/smoke.sh"
+	git -C "$repo" add sub scripts/smoke.sh
+	git -C "$repo" commit -qm "add separator fixtures"
+	first=$(git -C "$repo" rev-parse HEAD)
+	short=$(git -C "$repo" rev-parse --short HEAD)
+	printf 'second\n' >>"$repo/tracked.txt"
+	git -C "$repo" commit -qam "add source revision"
+
+	for separator in - ::; do
+		overlay=override.yaml
+		[[ "$separator" != :: ]] || overlay='over|:ride.yaml'
+		printf 'COMPOSE_FILE=sub/compose.yaml%ssub/%s\nCOMPOSE_PATH_SEPARATOR=%s\nSOURCE_SETTING=root\n' \
+			"$separator" "$overlay" "$separator" >"$repo/.env"
+		new_scenario
+		set_services assistant wakeword
+		printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+		printf 'assistant\nwakeword\n' >"$SCENARIO/running"
+		command -v docker >"$SCENARIO/recovery-real-docker"
+		run_deploy "$repo" "$first"
+		assert_nonzero "rollback with separator $separator fails smoke"
+		assert_out_contains "rollback with separator $separator reaches recovery" "restored original dependency services"
+		if [[ -s "$SCENARIO/recovery-config" ]] && python3 -I -c '
+import json, sys
+service = json.load(sys.stdin)["services"]["wakeword"]
+assert service["image"] == "sha256:" + "0" * 64
+assert service["environment"] == {"SOURCE_SETTING": "root", "KEEP_OVERLAY": "yes"}
+' <"$SCENARIO/recovery-config"; then
+			pass
+		else
+			fail "real Compose must retain source settings and the image pin with separator $separator"
+		fi
+	done
 }
 
 test_legacy_to_legacy_rollback_abort_restores_embed_before_assistant() {
@@ -2067,7 +2131,7 @@ YAML
 		printf 'services:\n  a:\n    image: alpine\n' >"$probe_dir/sub/compose.yaml"
 		printf 'COMPOSE_PROFILES=lights\n' >"$probe_dir/sub/.env"
 		local helper_src prec_case1 prec_case2 prec_case3
-		helper_src="$(awk '/^json_probe_env_key\(\)/,/^array_contains\(\)/' "$REPO_ROOT/scripts/deploy.sh" | sed '$d')"
+		helper_src="$(awk '/^split_compose_files\(\)/,/^array_contains\(\)/' "$REPO_ROOT/scripts/deploy.sh" | sed '$d')"
 		printf 'COMPOSE_PROFILES=spotify\n' >"$probe_dir/.env"
 		prec_case1="$(
 			cd "$probe_dir" && env -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES COMPOSE_FILE="sub/compose.yaml" \
@@ -2078,8 +2142,8 @@ YAML
 		else
 			fail "real Compose root-vs-subdir probe got '$prec_case1' instead of 'spotify'"
 		fi
-		printf 'services: {}\n' >"$probe_dir/sub/override.yaml"
-		printf 'COMPOSE_FILE=sub/compose.yaml|sub/override.yaml\nCOMPOSE_PATH_SEPARATOR=|\n' >"$probe_dir/.env"
+		printf 'services: {}\n' >"$probe_dir/sub/over:ride.yaml"
+		printf 'COMPOSE_FILE=sub/compose.yaml::sub/over:ride.yaml\nCOMPOSE_PATH_SEPARATOR=::\n' >"$probe_dir/.env"
 		prec_case2="$(
 			cd "$probe_dir" && env -u COMPOSE_PROFILES -u COMPOSE_FILE -u COMPOSE_ENV_FILES \
 				bash -euo pipefail -c "die(){ echo \"\$*\" >&2; exit 1; }; $helper_src; resolve_compose_env_profiles"
@@ -2749,6 +2813,7 @@ run_test test_rollback_abort_fails_closed_when_recovery_override_cannot_be_creat
 run_test test_legacy_to_legacy_rollback_abort_reconciles_original_assistant
 run_test test_rollback_auto_carries_running_lights_profile_into_compatible_target
 run_test test_rollback_rejects_short_sha256_and_preserves_originally_stopped_deps
+run_test test_recovery_compose_separators
 run_test test_legacy_to_legacy_rollback_abort_restores_embed_before_assistant
 run_test test_rollback_lights_profile_honors_compose_env_and_strips_lights_for_legacy
 run_test test_rollback_refuses_silent_smoke_skip_without_explicit_opt_out

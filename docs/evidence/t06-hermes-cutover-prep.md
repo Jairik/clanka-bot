@@ -249,6 +249,18 @@ touched.
   without exporting invalid Bash variable names. The deploy suite passed all
   414 assertions, including real Compose fixtures for root, subdirectory, and
   explicit-empty profile values.
+  Independent verification at `b136ac1` passed the deploy suite, 11 real
+  Compose configuration checks, and the disposable rehearsal with unchanged
+  Docker inventories.
+- **Final independent review round 13 (`codex/gpt-6.2-sol@high`)** at `b136ac1`
+  confirmed profile precedence, implicit override order, dotted-service image
+  pins, and the exact-name target-only guard. It reproduced abort recovery
+  splitting the generated override when the configured separator was `-`,
+  and splitting a path containing `:` when the separator was `::`. The fix
+  retains individual paths in arrays, splits the input on the complete
+  separator, and exports a collision-free separator for recovery so Compose
+  retains its native dotenv lookup. The real Compose regression verifies the
+  source dotenv value, source override, and immutable image pin together.
 
 ## Remaining gates for T-06b
 

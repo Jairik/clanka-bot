@@ -107,9 +107,7 @@ EOF
 ROLLBACK_PROJECT=""
 ROLLBACK_ORIGINAL_REF=""
 ROLLBACK_ORIGINAL_SHA=""
-ROLLBACK_SOURCE_COMPOSE_FILE=""
-ROLLBACK_RECOVERY_BASE_FILES=""
-ROLLBACK_COMPOSE_PATH_SEPARATOR=":"
+ROLLBACK_RECOVERY_BASE_FILES=()
 ROLLBACK_ORIGINAL_PROFILES_SET=0
 ROLLBACK_ORIGINAL_PROFILES=""
 ROLLBACK_CALLER_PROFILES_SET=0
@@ -195,31 +193,54 @@ is_valid_shell_var() {
 	[[ "${1:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
 }
 
-# Resolve Compose's implicit default file list in $ROOT when COMPOSE_FILE is
-# unset (matching Compose 5.x's exact base + override precedence order:
-# compose.yaml > compose.yml > docker-compose.yml > docker-compose.yaml and
-# compose.override.yml > compose.override.yaml > docker-compose.override.yml >
-# docker-compose.override.yaml).
-resolve_default_compose_files() {
-	local sep=$1 base="" override="" cand
+# Compose splits on the whole separator, even when a path contains part of it.
+split_compose_files() {
+	local list=$1 separator=$2 path
+	local -n result=$3
+	result=()
+	while [[ "$list" == *"$separator"* ]]; do
+		path="${list%%"$separator"*}"
+		[[ -z "$path" ]] || result+=("$path")
+		list="${list#*"$separator"}"
+	done
+	[[ -z "$list" ]] || result+=("$list")
+}
+
+# Keep Compose's normal dotenv and project-directory lookup. Choose a
+# separator absent from every path so a generated override stays one file.
+export_compose_files() {
+	local separator=: path joined=""
+	for path in "$@"; do
+		if [[ "$separator" == : && "$path" == *:* ]]; then
+			separator='|:'
+		fi
+		while [[ "$path" == *"$separator"* ]]; do
+			separator+=:
+		done
+	done
+	for path in "$@"; do
+		joined="${joined:+$joined$separator}$path"
+	done
+	export COMPOSE_FILE="$joined" COMPOSE_PATH_SEPARATOR="$separator"
+}
+
+# Match Compose's implicit base and override precedence.
+resolve_default_rollback_files() {
+	local cand
+	ROLLBACK_RECOVERY_BASE_FILES=()
 	for cand in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
 		if [[ -f "$ROOT/$cand" ]]; then
-			base="$ROOT/$cand"
+			ROLLBACK_RECOVERY_BASE_FILES=("$ROOT/$cand")
 			break
 		fi
 	done
-	[[ -n "$base" ]] || return 1
+	((${#ROLLBACK_RECOVERY_BASE_FILES[@]} > 0)) || return 1
 	for cand in compose.override.yml compose.override.yaml docker-compose.override.yml docker-compose.override.yaml; do
 		if [[ -f "$ROOT/$cand" ]]; then
-			override="$ROOT/$cand"
+			ROLLBACK_RECOVERY_BASE_FILES+=("$ROOT/$cand")
 			break
 		fi
 	done
-	if [[ -n "$override" ]]; then
-		printf '%s%s%s\n' "$base" "$sep" "$override"
-	else
-		printf '%s\n' "$base"
-	fi
 }
 
 json_probe_env_key() {
@@ -278,9 +299,8 @@ resolve_compose_env_profiles() {
 		die "cannot parse Compose environment JSON for COMPOSE_FILE"
 	eff_sep="$(json_probe_env_key COMPOSE_PATH_SEPARATOR <<<"$json")" ||
 		die "cannot parse Compose environment JSON for COMPOSE_PATH_SEPARATOR"
-	IFS="${eff_sep:-:}" read -r -a file_list <<<"$eff_file"
+	split_compose_files "$eff_file" "${eff_sep:-:}" file_list
 	for item in "${file_list[@]}"; do
-		[[ -n "$item" ]] || continue
 		f_args+=(-f "$item")
 	done
 	if ((${#f_args[@]} > 0)); then
@@ -474,13 +494,8 @@ prepare_recovery_override() {
 # override file cannot be created/written so recovery never launches unpinned
 # mutable tags.
 apply_original_rollback_env() {
-	local var svc key base_files sep f fpath
-	local -a base_list=()
-	sep="$ROLLBACK_COMPOSE_PATH_SEPARATOR"
-	base_files="${ROLLBACK_RECOVERY_BASE_FILES:-${ROLLBACK_SOURCE_COMPOSE_FILE:-$ROOT/docker-compose.yml}}"
-	IFS="$sep" read -r -a base_list <<<"$base_files"
-	for f in "${base_list[@]}"; do
-		[[ -n "$f" ]] || continue
+	local var svc key f fpath
+	for f in "${ROLLBACK_RECOVERY_BASE_FILES[@]}"; do
 		if [[ "$f" == /* ]]; then
 			fpath="$f"
 		else
@@ -491,6 +506,7 @@ apply_original_rollback_env() {
 			return 1
 		fi
 	done
+	export_compose_files "${ROLLBACK_RECOVERY_BASE_FILES[@]}" || return 1
 	if ((ROLLBACK_ORIGINAL_PROFILES_SET == 1)); then
 		export COMPOSE_PROFILES="$ROLLBACK_ORIGINAL_PROFILES" || return 1
 	else
@@ -540,7 +556,7 @@ apply_original_rollback_env() {
 		warn "rollback recovery override is unavailable"
 		return 1
 	fi
-	export COMPOSE_FILE="${base_files}${sep}${ROLLBACK_RECOVERY_OVERRIDE}" || return 1
+	export_compose_files "${ROLLBACK_RECOVERY_BASE_FILES[@]}" "$ROLLBACK_RECOVERY_OVERRIDE" || return 1
 }
 
 # Reapply the original generation's shared dependency services (model services,
@@ -1201,34 +1217,38 @@ main() {
 		# `COMPOSE_PROFILES=lights` for that command only, preserve both for
 		# source inventory, compatible targets, and abort recovery without
 		# masking unrelated profiles (e.g. `spotify`) from `.env`.
-		local voice_cids lights_cids core_cids core_cfg compose_sep root_env_json
+		local voice_cids lights_cids core_cids core_cfg compose_file compose_sep root_env_json
+		local -a source_files=()
 		root_env_json="$(probe_compose_env)"
-		ROLLBACK_SOURCE_COMPOSE_FILE="$(json_probe_env_key COMPOSE_FILE <<<"$root_env_json")" ||
+		compose_file="$(json_probe_env_key COMPOSE_FILE <<<"$root_env_json")" ||
 			die "cannot parse Compose environment JSON for COMPOSE_FILE"
 		compose_sep="$(json_probe_env_key COMPOSE_PATH_SEPARATOR <<<"$root_env_json")" ||
 			die "cannot parse Compose environment JSON for COMPOSE_PATH_SEPARATOR"
-		ROLLBACK_COMPOSE_PATH_SEPARATOR="${compose_sep:-:}"
-		if [[ -z "$ROLLBACK_SOURCE_COMPOSE_FILE" && -f "$ROOT/docker-compose.voice.yml" ]]; then
+		if [[ -n "$compose_file" ]]; then
+			split_compose_files "$compose_file" "${compose_sep:-:}" source_files
+		elif [[ -f "$ROOT/docker-compose.voice.yml" ]]; then
 			voice_cids="$(project_service_cids voice)" ||
 				die "cannot inspect running voice container before rollback"
 			if [[ -n "$voice_cids" ]]; then
-				ROLLBACK_SOURCE_COMPOSE_FILE="$ROOT/docker-compose.yml${ROLLBACK_COMPOSE_PATH_SEPARATOR}$ROOT/docker-compose.voice.yml"
+				source_files=("$ROOT/docker-compose.yml" "$ROOT/docker-compose.voice.yml")
 			else
 				core_cids="$(project_service_cids core)" ||
 					die "cannot inspect running core container before rollback"
 				if [[ -n "$core_cids" ]]; then
 					core_cfg="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "${core_cids%%$'\n'*}" 2>/dev/null || true)"
 					if [[ "$core_cfg" == *docker-compose.voice.yml* ]]; then
-						ROLLBACK_SOURCE_COMPOSE_FILE="$ROOT/docker-compose.yml${ROLLBACK_COMPOSE_PATH_SEPARATOR}$ROOT/docker-compose.voice.yml"
+						source_files=("$ROOT/docker-compose.yml" "$ROOT/docker-compose.voice.yml")
 					fi
 				fi
 			fi
 		fi
-		if [[ -n "$ROLLBACK_SOURCE_COMPOSE_FILE" ]]; then
-			ROLLBACK_RECOVERY_BASE_FILES="$ROLLBACK_SOURCE_COMPOSE_FILE"
-			export COMPOSE_FILE="$ROLLBACK_SOURCE_COMPOSE_FILE"
+		if ((${#source_files[@]} > 0)); then
+			ROLLBACK_RECOVERY_BASE_FILES=("${source_files[@]}")
+			if [[ -z "$compose_file" ]]; then
+				export_compose_files "${source_files[@]}"
+			fi
 		else
-			ROLLBACK_RECOVERY_BASE_FILES="$(resolve_default_compose_files "$ROLLBACK_COMPOSE_PATH_SEPARATOR")" ||
+			resolve_default_rollback_files ||
 				die "cannot locate default Compose file before rollback"
 		fi
 		if ((ROLLBACK_CALLER_PROFILES_SET == 1)); then
@@ -1322,27 +1342,25 @@ main() {
 		# docker-compose.voice.yml when the target revision has it (same-
 		# generation voice rollback), and drop it cleanly when rolling back to
 		# a legacy commit whose tree predates the overlay.
-		if [[ -n "$ROLLBACK_SOURCE_COMPOSE_FILE" ]]; then
-			local sep="$ROLLBACK_COMPOSE_PATH_SEPARATOR" target_files="" f fpath
-			local -a src_file_list=()
-			IFS="$sep" read -r -a src_file_list <<<"$ROLLBACK_SOURCE_COMPOSE_FILE"
-			for f in "${src_file_list[@]}"; do
-				[[ -n "$f" ]] || continue
+		if ((${#source_files[@]} > 0)); then
+			local f fpath
+			local -a target_files=()
+			for f in "${source_files[@]}"; do
 				if [[ "$f" == /* ]]; then
 					fpath="$f"
 				else
 					fpath="$ROOT/$f"
 				fi
 				if [[ -f "$fpath" ]]; then
-					target_files="${target_files:+${target_files}${sep}}$f"
+					target_files+=("$f")
 				elif [[ "$(basename "$fpath")" == "docker-compose.voice.yml" ]]; then
 					continue
 				else
 					die "Compose file not found at $requested: $f"
 				fi
 			done
-			[[ -n "$target_files" ]] || die "no valid Compose file resolved at $requested"
-			export COMPOSE_FILE="$target_files"
+			((${#target_files[@]} > 0)) || die "no valid Compose file resolved at $requested"
+			export_compose_files "${target_files[@]}"
 		fi
 		# Align `lights` in the target's effective Compose profiles:
 		# - If the target selects legacy `assistant`, explicitly remove `lights`

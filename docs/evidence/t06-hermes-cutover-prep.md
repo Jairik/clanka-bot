@@ -261,6 +261,11 @@ touched.
   separator, and exports a collision-free separator for recovery so Compose
   retains its native dotenv lookup. The real Compose regression verifies the
   source dotenv value, source override, and immutable image pin together.
+  Independent verification at `6bff87e` returned `PASS+NOTES`. It passed all
+  420 deploy assertions twice, reproduced both original failures, verified
+  72 real Compose checks and 13 extra path-collision checks, and passed the
+  disposable rehearsal with unchanged Docker inventories. The real Compose
+  regression runs when Compose is available.
 
 ## Remaining gates for T-06b
 

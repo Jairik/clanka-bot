@@ -1770,7 +1770,7 @@ YAML
 		pass || fail "dotted source service must be pinned by immutable .Image ID"
 	assert_out_not_contains "dotted service does not trigger invalid identifier error" "not a valid identifier"
 
-	# Recovery must append its pin using the separator from the same dotenv file.
+	# Recovery must keep the dotenv-selected file order ahead of its image pin.
 	printf '.env\n' >>"$repo/.git/info/exclude"
 	printf 'COMPOSE_FILE=docker-compose.yml|docker-compose.voice.yml\nCOMPOSE_PATH_SEPARATOR=|\n' >"$repo/.env"
 	new_scenario

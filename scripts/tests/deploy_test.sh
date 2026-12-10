@@ -55,9 +55,12 @@ compose)
 	# resolve_compose_env_profiles passes --project-directory and -f -).
 	profile_all=0
 	probe_stdin=0
+	probe_proj_dir=""
 	while [[ "${1:-}" == --profile || "${1:-}" == --env-file || "${1:-}" == --project-directory || "${1:-}" == -f ]]; do
 		if [[ "${1:-}" == --profile && "${2:-}" == "*" ]]; then
 			profile_all=1
+		elif [[ "${1:-}" == --project-directory ]]; then
+			probe_proj_dir="$2"
 		elif [[ "${1:-}" == -f && "${2:-}" == "-" ]]; then
 			probe_stdin=1
 		fi
@@ -153,11 +156,19 @@ sys.stdout.write(found)
 		--environment) cat "$dir/compose-environment" 2>/dev/null || true ;;
 		--format)
 			if [[ "$probe_stdin" -eq 1 ]]; then
-				python3 -I - "$dir" <<'PY'
+				printf '%s\n' "$probe_proj_dir" >>"$dir/probe-project-dirs"
+				python3 -I - "$dir" "$probe_proj_dir" <<'PY'
 import json, os, re, sys
-d = sys.argv[1]
+d, pdir = sys.argv[1], sys.argv[2]
 if "COMPOSE_PROFILES" in os.environ:
     val = os.environ["COMPOSE_PROFILES"]
+elif pdir and os.path.isfile(os.path.join(pdir, ".env")):
+    # Minimal .env lookup for subdir COMPOSE_FILE unit tests.
+    val = ""
+    for line in open(os.path.join(pdir, ".env"), encoding="utf-8"):
+        line = line.strip()
+        if line.startswith("COMPOSE_PROFILES="):
+            val = line.split("=", 1)[1].strip().strip('"').strip("'")
 elif os.path.isfile(os.path.join(d, "compose-profiles-env")):
     val = open(os.path.join(d, "compose-profiles-env"), encoding="utf-8").read()
 elif os.path.isfile(os.path.join(d, "compose-environment")):
@@ -1653,6 +1664,45 @@ EOF
 	assert_calls_contains "abort restores originally running wakeword" \
 		"docker compose up -d --no-build --pull never --remove-orphans=false --no-deps wakeword"
 	assert_calls_contains "abort restarts preserved voice" "started voice"
+
+	# 7. Exact-name matching: target-only `tool.adapter` must NOT match source
+	# service `tool-adapter` via regex `.` wildcard; when running, refuse before
+	# stopping voice or running compose up.
+	new_scenario
+	set_services assistant tool.adapter wakeword
+	printf 'voice\ntool-adapter\nwakeword\n' >"$SCENARIO/services-at-$before_short"
+	printf 'assistant\ntool.adapter\nwakeword\n' >"$SCENARIO/services-at-$short"
+	printf 'clanka/assistant:%s\nclanka/tool.adapter:%s\nclanka/wakeword:%s\n' \
+		"$short" "$short" "$short" >"$SCENARIO/images"
+	printf 'voice\nwakeword\ntool.adapter\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_nonzero "running target-only tool.adapter must not match source tool-adapter"
+	assert_out_contains "exact-name refusal names tool.adapter" "target-only service tool.adapter is already running"
+	assert_calls_not_contains "tool.adapter refusal happens before stopping voice" "stopped voice"
+	assert_calls_not_contains "tool.adapter refusal happens before compose up" "docker compose up"
+
+	# 8. Implicit docker-compose.override.yml (with COMPOSE_FILE unset and no
+	# voice overlay active) must be preserved in recovery COMPOSE_FILE ahead of
+	# the generated image-pin file.
+	git -C "$repo" checkout -q main
+	cat >"$repo/docker-compose.override.yml" <<'YAML'
+services:
+  wakeword:
+    environment:
+      KEEP_OVERRIDE: "yes"
+YAML
+	git -C "$repo" add docker-compose.override.yml
+	git -C "$repo" commit -qm "add implicit compose override"
+	before=$(git -C "$repo" rev-parse HEAD)
+	new_scenario
+	set_services assistant wakeword
+	printf 'clanka/assistant:%s\nclanka/wakeword:%s\n' "$short" "$short" >"$SCENARIO/images"
+	printf 'assistant\nwakeword\n' >"$SCENARIO/running"
+	run_deploy "$repo" "$first"
+	assert_nonzero "aborted rollback with implicit override exits non-zero"
+	grep -qE "^COMPOSE_FILE=${repo}/docker-compose\.yml:${repo}/docker-compose\.override\.yml:.*clanka-rollback-override" "$SCENARIO/recovery-up-env" &&
+		pass || fail "abort recovery must preserve implicit docker-compose.override.yml before image pins"
+	if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then pass; else fail "implicit override abort must restore HEAD"; fi
 }
 
 test_legacy_to_legacy_rollback_abort_restores_embed_before_assistant() {
@@ -1934,8 +1984,55 @@ YAML
 		else
 			fail "real Compose structured probe got '$resolved_profiles' instead of multiline spotify+lights"
 		fi
+		# Also verify subdirectory COMPOSE_FILE resolves the subdir's .env via
+		# --project-directory (both in deploy.sh enable_receiver and real Compose).
+		mkdir -p "$probe_dir/sub"
+		printf 'COMPOSE_PROFILES=lights\n' >"$probe_dir/sub/.env"
+		printf 'services:\n  a:\n    image: alpine\n' >"$probe_dir/sub/docker-compose.yml"
+		local subdir_profiles
+		subdir_profiles="$(
+			env -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES COMPOSE_FILE="sub/docker-compose.yml" \
+				docker compose --project-directory "$probe_dir/sub" -f - config --format json 2>/dev/null <<'YAML' | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["services"]["_clanka_env_probe"]["environment"]["COMPOSE_PROFILES"])'
+services:
+  _clanka_env_probe:
+    image: scratch
+    environment:
+      COMPOSE_PROFILES: "${COMPOSE_PROFILES:-}"
+YAML
+		)"
+		if [[ "$subdir_profiles" == "lights" ]]; then
+			pass
+		else
+			fail "real Compose subdir probe got '$subdir_profiles' instead of 'lights'"
+		fi
 		rm -rf "$probe_dir"
 	fi
+
+	# Case I: enable_receiver with COMPOSE_FILE in a subdirectory probes that
+	# subdirectory's project directory and preserves its .env lights profile.
+	git -C "$repo" checkout -q main
+	cat >"$repo/scripts/smoke.sh" <<'EOF'
+#!/bin/sh
+echo "smoke: ok"
+EOF
+	chmod +x "$repo/scripts/smoke.sh"
+	mkdir -p "$repo/sub"
+	printf 'services:\n  assistant:\n    image: clanka/assistant:${GIT_SHA:-dev}\n' >"$repo/sub/docker-compose.yml"
+	printf 'COMPOSE_PROFILES=lights\n' >"$repo/sub/.env"
+	printf 'sub/.env\n' >>"$repo/.gitignore"
+	git -C "$repo" add scripts/smoke.sh sub/docker-compose.yml .gitignore
+	git -C "$repo" commit -qm "add subdir compose file"
+	git -C "$repo" push -q origin main
+	new_scenario
+	set_services voice lights soloist
+	: >"$SCENARIO/lights-profile-service"
+	: >"$SCENARIO/spotify-profile-service"
+	printf 'clanka/voice:test\nclanka/lights:test\nclanka/soloist:test\n' >"$SCENARIO/images"
+	COMPOSE_FILE="sub/docker-compose.yml" run_deploy "$repo"
+	assert_status 0 "deploy with subdir COMPOSE_FILE succeeds"
+	grep -qxF -- "$repo/sub" "$SCENARIO/probe-project-dirs" &&
+		pass || fail "resolve_compose_env_profiles must pass subdir as --project-directory"
+	assert_env_contains "enable_receiver preserves subdir .env lights profile alongside spotify" "COMPOSE_PROFILES=lights,spotify"
 	git -C "$repo" checkout -q main
 }
 

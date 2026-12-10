@@ -227,6 +227,18 @@ touched.
   provisional `up` when a target-only service absent from the source Compose
   configuration is already running. Both fixes and unit + live Compose tests
   were implemented and verified.
+- **Final independent review round 11 (`codex/gpt-6.2-sol@high`)** at `9e6e9b6`
+  confirmed multiline `Z_NOTE` immunity and running/stopped `dashboard-web`
+  handling, and identified 3 final edge cases in `scripts/deploy.sh`: resolving
+  the effective Compose project directory from the first file in `COMPOSE_FILE`
+  before running the structured JSON probe (so subdirectory `COMPOSE_FILE`
+  `.env` files are honored by both rollback and `enable_receiver`), using fixed
+  literal `grep -qxF --` for target-only service checks (so regex metacharacters
+  like `.` cannot wildcard-match), and capturing the implicit default Compose
+  override file (`docker-compose.override.yml` / `compose.override.yaml`) when
+  `COMPOSE_FILE` is unset so abort recovery preserves it ahead of the generated
+  image-pin override. All 3 fixes and regression tests were implemented and
+  verified.
 
 ## Remaining gates for T-06b
 

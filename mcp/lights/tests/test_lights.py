@@ -40,12 +40,18 @@ class FakeClient:
         self.disconnect_gate: Optional[asyncio.Event] = None
         self.disconnect_started = asyncio.Event()
         self.connect_delay = 0.0
+        self.cleanup_delay = 0.0
 
     async def connect(self):
         if self.fail_connect:
             raise OSError("synthetic connect failure")
-        if self.connect_delay:
-            await asyncio.sleep(self.connect_delay)
+        try:
+            if self.connect_delay:
+                await asyncio.sleep(self.connect_delay)
+        except asyncio.CancelledError:
+            if self.cleanup_delay:
+                await asyncio.sleep(self.cleanup_delay)
+            raise
         self.connected = True
         self.connects += 1
 
@@ -87,6 +93,7 @@ class ClientFactory:
         self.fail_writes = 0
         self.fail_connects = 0
         self.connect_delay = 0.0
+        self.cleanup_delay = 0.0
         self.write_gate = write_gate
         self.disconnect_gate = disconnect_gate
 
@@ -94,6 +101,7 @@ class ClientFactory:
         client = FakeClient(address, timeout)
         client.fail_next_writes = self.fail_writes
         client.connect_delay = self.connect_delay
+        client.cleanup_delay = self.cleanup_delay
         if self.fail_connects:
             self.fail_connects -= 1
             client.fail_connect = True
@@ -251,6 +259,20 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(len(factory.clients), 1)
         self.assertFalse(factory.clients[0].connected)
+
+    async def test_connect_returns_at_budget_despite_bleak_cleanup(self):
+        factory = ClientFactory()
+        factory.connect_delay = 0.3
+        factory.cleanup_delay = 0.2
+        sessions = BleSessions(client_factory=factory)
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            await sessions.write(
+                "AA:BB:CC:DD:EE:FF", "char", b"first", deadline=started + 0.03
+            )
+        # The abandoned connect task may still be cleaning up; the caller must
+        # not wait for Bleak's D-Bus disconnect reply.
+        self.assertLess(time.monotonic() - started, 0.25)
 
     def test_reason_masks_colon_hyphen_compact_and_dotted_addresses(self):
         text = _reason(

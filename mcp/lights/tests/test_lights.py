@@ -35,6 +35,7 @@ class FakeClient:
         self.writes: list[tuple[str, bytes]] = []
         self.fail_next_writes = 0
         self.fail_connect = False
+        self.fail_timeouts = 0
         self.write_gate: Optional[asyncio.Event] = None
         self.write_started = asyncio.Event()
         self.disconnect_gate: Optional[asyncio.Event] = None
@@ -43,6 +44,9 @@ class FakeClient:
         self.cleanup_delay = 0.0
 
     async def connect(self):
+        if self.fail_timeouts:
+            self.fail_timeouts -= 1
+            raise TimeoutError("synthetic backend timeout")
         if self.fail_connect:
             raise OSError("synthetic connect failure")
         try:
@@ -92,6 +96,7 @@ class ClientFactory:
         self.clients: list[FakeClient] = []
         self.fail_writes = 0
         self.fail_connects = 0
+        self.fail_timeouts = 0
         self.connect_delay = 0.0
         self.cleanup_delay = 0.0
         self.write_gate = write_gate
@@ -100,6 +105,9 @@ class ClientFactory:
     def __call__(self, address, timeout=10):
         client = FakeClient(address, timeout)
         client.fail_next_writes = self.fail_writes
+        if self.fail_timeouts:
+            self.fail_timeouts -= 1
+            client.fail_timeouts = 1
         client.connect_delay = self.connect_delay
         client.cleanup_delay = self.cleanup_delay
         if self.fail_connects:
@@ -260,6 +268,25 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(factory.clients), 1)
         self.assertFalse(factory.clients[0].connected)
 
+    async def test_backend_timeout_retries_while_budget_remains(self):
+        factory = ClientFactory()
+        factory.fail_timeouts = 1
+        sessions = BleSessions(client_factory=factory)
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
+        self.assertEqual(len(factory.clients), 2)
+        self.assertEqual(factory.clients[1].writes, [("char", b"first")])
+
+    async def test_abandoned_client_is_not_closed_under_a_newer_session(self):
+        sessions = BleSessions()
+        old = FakeClient("AA:BB:CC:DD:EE:FF")
+        new = FakeClient("AA:BB:CC:DD:EE:FF")
+        sessions.sessions["AA:BB:CC:DD:EE:FF"] = type(
+            "S", (), {"client": new, "used": 0.0}
+        )()
+        await sessions._abandon_close("AA:BB:CC:DD:EE:FF", old)
+        self.assertEqual(old.disconnects, 0)
+        self.assertEqual(new.disconnects, 0)
+
     async def test_connect_returns_at_budget_despite_bleak_cleanup(self):
         factory = ClientFactory()
         factory.connect_delay = 0.3
@@ -272,7 +299,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             )
         # The abandoned connect task may still be cleaning up; the caller must
         # not wait for Bleak's D-Bus disconnect reply.
-        self.assertLess(time.monotonic() - started, 0.25)
+        self.assertLess(time.monotonic() - started, 0.1)
 
     def test_reason_masks_colon_hyphen_compact_and_dotted_addresses(self):
         text = _reason(

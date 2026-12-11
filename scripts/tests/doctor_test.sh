@@ -277,9 +277,9 @@ setup_passing_fixture() {
 	local repo=$1
 
 	# .env file with owner and the Hermes core inputs
-	cat >"$repo/.env" <<'EOF'
-ASSISTANT_UID=1000
-ASSISTANT_GID=1000
+	cat >"$repo/.env" <<EOF
+ASSISTANT_UID=$(/usr/bin/id -u)
+ASSISTANT_GID=$(/usr/bin/id -g)
 ASSISTANT_DASHBOARD_OWNER=operator@example.ts.net
 CLANKA_CORE_API_KEY=synthetic-core-api-key
 OPENCODE_GO_API_KEY=synthetic-provider-key
@@ -397,9 +397,9 @@ new_scenario
 REPO="$(new_repo)"
 setup_passing_fixture "$REPO"
 RUN_USER="$SCENARIO/run_user"
-cat >"$REPO/.env" <<'EOF'
-ASSISTANT_UID=1000
-ASSISTANT_GID=1000
+cat >"$REPO/.env" <<EOF
+ASSISTANT_UID=$(/usr/bin/id -u)
+ASSISTANT_GID=$(/usr/bin/id -g)
 ASSISTANT_DASHBOARD_OWNER=
 CLANKA_CORE_API_KEY=synthetic-core-api-key
 OPENCODE_GO_API_KEY=synthetic-provider-key
@@ -421,8 +421,8 @@ setup_passing_fixture "$REPO"
 RUN_USER="$SCENARIO/run_user"
 SECRET_OWNER="super_secret_owner_12345@domain.example"
 cat >"$REPO/.env" <<EOF
-ASSISTANT_UID=1000
-ASSISTANT_GID=1000
+ASSISTANT_UID=$(/usr/bin/id -u)
+ASSISTANT_GID=$(/usr/bin/id -g)
 ASSISTANT_DASHBOARD_OWNER=$SECRET_OWNER
 CLANKA_CORE_API_KEY=synthetic-core-api-key
 OPENCODE_GO_API_KEY=synthetic-provider-key
@@ -457,13 +457,13 @@ new_scenario
 REPO="$(new_repo)"
 setup_passing_fixture "$REPO"
 RUN_USER="$SCENARIO/run_user"
-echo "1001:1001" >"$SCENARIO/stat-override"
+echo "9999:9999" >"$SCENARIO/stat-override"
 run_doctor "$REPO" \
 	XDG_RUNTIME_DIR="$RUN_USER" \
 	HOME="$SCENARIO/home" \
 	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
 assert_nonzero "check 3: stat mismatch exits non-zero"
-assert_out_contains "check 3: prints exact stat mismatch" "stat mismatch: $RUN_USER/pulse/native is owned by 1001:1001, expected 1000:1000"
+assert_out_contains "check 3: prints exact stat mismatch" "stat mismatch: $RUN_USER/pulse/native is owned by 9999:9999, expected $(/usr/bin/id -u):$(/usr/bin/id -g)"
 
 # Check passes with non-1000 UID when configuration matches.
 new_scenario

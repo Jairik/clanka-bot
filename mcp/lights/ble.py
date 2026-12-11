@@ -85,6 +85,7 @@ class BleSessions:
         # short lock/session bookkeeping, never an await on a device.
         self._locks: dict[str, asyncio.Lock] = {}
         self._registry = asyncio.Lock()
+        self._closing = False
 
     @property
     def sessions(self) -> dict[str, Session]:
@@ -97,6 +98,8 @@ class BleSessions:
             raise ValueError("missing address")
         lock = await self._lock_for(address)
         async with lock:
+            if self._closing:
+                raise OSError("lights: shutting down")
             def remaining() -> float:
                 if deadline is None:
                     return 10.0
@@ -183,7 +186,11 @@ class BleSessions:
 
     async def close_all(self) -> None:
         async with self._registry:
-            addresses = list(self._sessions)
+            self._closing = True
+            # Every write takes its address lock before connecting, so this
+            # includes a first connect that has no session yet. Waiting on the
+            # lock lets the write register or fail, then the drop closes it.
+            addresses = list(self._locks)
         for address in addresses:
             async with await self._lock_for(address):
                 await self._drop(address)

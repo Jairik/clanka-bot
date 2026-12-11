@@ -289,6 +289,17 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         # not lead to a retry that could race the cleanup's device disconnect.
         self.assertEqual(len(factory.clients), 1)
 
+    async def test_close_all_waits_for_a_first_connect(self):
+        factory = ClientFactory()
+        factory.connect_delay = 0.15
+        sessions = BleSessions(client_factory=factory)
+        write = asyncio.create_task(sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first"))
+        await asyncio.sleep(0.02)
+        await sessions.close_all()
+        await write
+        self.assertEqual(sessions.sessions, {})
+        self.assertEqual(factory.clients[0].disconnects, 1)
+
     async def test_a_slow_connect_does_not_block_another_controller(self):
         slow = "AA:BB:CC:DD:EE:FF"
         fast = "BB:CC:DD:EE:FF:AA"

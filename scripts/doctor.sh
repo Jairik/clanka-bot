@@ -363,6 +363,18 @@ check_core_env() {
 			"set ${missing[*]} in $env_file; values are never printed"
 		return
 	fi
+
+	# Firecrawl's NUQ Postgres keeps the first password it initializes with, so
+	# a placeholder that reaches the Pi stays the credential. It is reachable
+	# only on the internal extract-backend bridge, so this warns, not fails.
+	value="$(dotenv_value "$env_file" FIRECRAWL_POSTGRES_PASSWORD)"
+	case "$value" in
+	"" | change-me* | clanka-firecrawl-internal)
+		check_warn 11 "hermes core .env" "FIRECRAWL_POSTGRES_PASSWORD is unset or a known placeholder" \
+			"set FIRECRAWL_POSTGRES_PASSWORD=\$(openssl rand -hex 32) in $env_file before the first Firecrawl start"
+		return
+		;;
+	esac
 	check_ok 11 "hermes core .env"
 }
 

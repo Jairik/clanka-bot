@@ -587,7 +587,7 @@ env bypasses and core volume driver overrides), and pairs with
 | --- | --- |
 | Mounts | Exactly `hermes-home:/opt/data` and `hermes-workspace:/workspace`; no host bind, Docker socket, BlueZ bus, Pulse socket, device or `volumes_from` |
 | Host publications | Only `127.0.0.1:8642` (API) and `127.0.0.1:9120` (Webapp); a bare or `0.0.0.0` port fails |
-| Networks | `core-egress` plus internal `core-search`, `core-voice`, `core-lights`; `default` and every other network fail |
+| Networks | `core-egress` plus internal `core-search`, `core-extract`, `core-voice`, `core-lights`; `default` and every other network fail |
 | Privileges | uid/gid `10000:10000`, `cap_drop: ALL`, `no-new-privileges`, `pids_limit: 256`, read-only root, `init` |
 | Credentials | The core's own API, Webapp, provider and opt-in integration names only; another service may not carry a core-only key, and the Soloist key stays with Soloist |
 
@@ -1113,6 +1113,25 @@ without the other.
       with `docker compose logs web-search` and
       `docker compose exec web-search wget -qO- http://127.0.0.1:8080/healthz`.
       See `searxng/README.md` for the pinned image and the settings rationale.
+- [ ] Firecrawl (`firecrawl-api`, `-playwright`, `-redis`, `-rabbitmq`,
+      `-postgres`) backs `web_extract` only (ADR-0010). Compose publishes no
+      host port: core reaches the API on the internal `core-extract` link, the
+      queue/database stay on `extract-backend`, and only the API and Playwright
+      join `extract-egress` for page fetches. `core` does not `depends_on` any
+      Firecrawl service, so an unhealthy extract stack never blocks startup or
+      voice. Set `FIRECRAWL_POSTGRES_PASSWORD` to 32+ random characters in the
+      private `.env` (`openssl rand -hex 32`); without it Compose falls back to
+      a non-secret internal value that is fine for local runs but not for the
+      Pi. The API image is pinned to release `v2.11.162`; Playwright and
+      NUQ-Postgres have no release tags upstream and are pinned by their newest
+      multi-arch sha tag and digest in `firecrawl/Dockerfile.*`. Troubleshoot
+      with `docker compose logs firecrawl-api` and
+      `docker compose exec firecrawl-api curl -fsS http://127.0.0.1:3002/`.
+      Budget about 5 GiB of container memory limits (3 GiB for the API's five
+      Node processes, 1 GiB for Playwright); a 4 GB Pi is too small once the
+      rest of the stack runs. The bare Pi install publishes the API as
+      `127.0.0.1:3002` in the local `docker-compose.override.yml` and sets
+      `FIRECRAWL_API_URL` in `HERMES_HOME/.env`.
 - [ ] `web.fetch` makes direct public HTTP(S) connections from `assistant`:
       it ignores `HTTP_PROXY`/`HTTPS_PROXY`, refuses loopback, private,
       link-local, CGNAT/tailnet and special-purpose addresses before dialling,
@@ -1236,9 +1255,11 @@ touching the running stack.
 
 Every service is built locally from its build context, even when it wraps an
 upstream image (the official openWakeWord image is the base of
-`clanka/wakeword`, and the pinned official SearXNG image is the base of
-`clanka/web-search`, not used as a separately tagged upstream image). That is
-what gives every service the SHA tag that rollback needs. `make check` also
+`clanka/wakeword`, the pinned official SearXNG image is the base of
+`clanka/web-search`, and the pinned Firecrawl, Redis and RabbitMQ images are
+the bases of the `clanka/firecrawl-*` services, not used as separately tagged
+upstream images). That is what gives every service the SHA tag that rollback
+needs. `make check` also
 enforces the image tag, build context, restart policy and local-only health
 check.
 
@@ -1277,8 +1298,12 @@ layer of its own.
 
 ## Container privileges and the system D-Bus grant
 
-`assistant`, `embed`, `wakeword`, `stt`, `tts` and `web-search` run with
-`no-new-privileges:true`, `cap_drop: [ALL]` and `pids_limit: 256`. None of them
+`assistant`, `embed`, `wakeword`, `stt`, `tts`, `web-search`, `firecrawl-api`,
+`firecrawl-playwright` and `firecrawl-redis` run with
+`no-new-privileges:true`, `cap_drop: [ALL]` and `pids_limit: 256`.
+`firecrawl-rabbitmq` and `firecrawl-postgres` start as root to chown their data
+directory and then drop privileges, so they set `no-new-privileges` and
+`pids_limit` but not `cap_drop: ALL`. None of them
 binds a privileged port, mounts a device, or needs a setuid helper, so Docker's
 default capability set buys nothing. `scripts/check-compose.sh` (run by
 `make check`) enforces the exact block rather than the presence of a word: it
@@ -1293,7 +1318,7 @@ flat compose layout without a Docker daemon), so `docker compose config` remains
 the schema and render check.
 
 `core` carries the additional T-05 sandbox rules: exactly its two named volumes,
-no host bind or host feature, loopback-only publications, the four core
+no host bind or host feature, loopback-only publications, the five core
 networks, uid `10000:10000`, a read-only root and its own credential allowlist.
 See [Hermes access and isolation](#hermes-access-and-isolation-t-05).
 

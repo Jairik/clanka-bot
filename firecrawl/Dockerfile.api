@@ -1,0 +1,5 @@
+# Firecrawl API, pinned to the v2.11.162 release image. The local one-line
+# wrapper keeps the repo convention that every service has a
+# clanka/firecrawl-api:<content-key> image for rollback. The upstream manifest
+# list publishes linux/amd64 and linux/arm64, so the Pi pulls its own layer set.
+FROM ghcr.io/firecrawl/firecrawl:2.11.162@sha256:1b223ef18d410f67615f32ccaa3dcedfc26af4286f096247bddca3b624545e63

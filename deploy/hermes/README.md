@@ -8,7 +8,7 @@ replace (`soloist`, `web-search`). See [ADR-0009](../../docs/adr/0009-hermes-is-
 | --- | --- |
 | Install (git checkout + pinned venv) | `/home/hermes/.hermes/hermes-agent` |
 | `HERMES_HOME` (config, `.env`, memory, sessions, skills) | `/home/hermes/.hermes` |
-| Agent workspace (`terminal.cwd`, write-safe root) | `/home/hermes/workspace` |
+| Agent workspace (`terminal.cwd`) and write-safe roots | `/home/hermes/workspace:/home/hermes/.hermes/SOUL.md:/home/hermes/.hermes/memories:/home/hermes/.hermes/skills` |
 | Gateway: API `127.0.0.1:8642`, Webapp `127.0.0.1:9120`, cron, platforms | `hermes-gateway-<id>.service` (Hermes-generated) + `10-clanka-sandbox.conf` |
 | Voice: wake → STT → agent → TTS on the Pi mic and speaker | `hermes-voice.service` (Hermes CLI wake surface in tmux) |
 | Webapp on the tailnet | `tailscale serve --bg --https=8443 9120` |
@@ -19,7 +19,10 @@ replace (`soloist`, `web-search`). See [ADR-0009](../../docs/adr/0009-hermes-is-
 things. The services can't use that: `10-clanka-sandbox.conf` sets
 `NoNewPrivileges` (sudo refuses), hides every other home (`ProtectHome=tmpfs`),
 makes the OS read-only, and `hermes` is not in the `docker` group. The agent
-can read and write only `/home/hermes`, which includes its own `.env`.
+can reach only `/home/hermes`. Its file-write tools cover the workspace plus
+`SOUL.md`, `memories/` and `skills/` in `HERMES_HOME`; everything else there,
+including `config.yaml` and the `hermes-agent` checkout, stays out of reach of
+the file tools.
 
 Checked on 2026-12-10 from inside the gateway's namespace: `sudo` refused,
 Docker socket denied, `/home/rbpi` absent, `/etc` read-only, workspace writable.
@@ -70,10 +73,24 @@ sudo systemctl daemon-reload && sudo systemctl enable --now $U hermes-voice
 
 `HERMES_HOME/.env` also needs `API_SERVER_ENABLED=true`,
 `API_SERVER_HOST=127.0.0.1`, `API_SERVER_PORT=8642`,
-`SEARXNG_URL=http://127.0.0.1:8888`, `HERMES_WRITE_SAFE_ROOT=/home/hermes/workspace`,
+`SEARXNG_URL=http://127.0.0.1:8888`,
+`FIRECRAWL_API_URL=http://127.0.0.1:3002`,
+`HERMES_WRITE_SAFE_ROOT=/home/hermes/workspace:/home/hermes/.hermes/SOUL.md:/home/hermes/.hermes/memories:/home/hermes/.hermes/skills`,
 and the provider keys.
 `web-search` publishes `127.0.0.1:8888` through the Pi's local
-`docker-compose.override.yml`.
+`docker-compose.override.yml`; the same override must publish the Firecrawl
+API as `127.0.0.1:3002` (the base Compose file publishes no Firecrawl port).
+Set the extract backend explicitly once:
+
+```sh
+sudo -iu hermes hermes config set web.extract_backend firecrawl
+```
+
+The extra write-safe roots are deliberately narrow: Hermes accepts exact file
+paths as roots, so the agent can maintain its persona, memories and skills
+without `config.yaml`, `cron/`, `hooks/`, `plugins/` or the `hermes-agent`
+checkout becoming writable through the file tools. The terminal tool is not
+path-confined, so the OS sandbox remains the outer boundary.
 
 Webapp sign-in: as `hermes`, run `hermes webapp password` (it prompts for the
 password and stores only a scrypt hash in `config.yaml`), then

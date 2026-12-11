@@ -164,9 +164,10 @@ class CoreConfigTests(unittest.TestCase):
         for task, settings in self.config["auxiliary"].items():
             self.assertEqual(settings.get("provider"), "opencode-go", task)
 
-    def test_search_stays_on_searxng(self) -> None:
+    def test_search_stays_on_searxng_and_extract_uses_local_firecrawl(self) -> None:
         web = self.config["web"]
         self.assertEqual(web["search_backend"], "searxng")
+        self.assertEqual(web["extract_backend"], "firecrawl")
         self.assertFalse(web["keyless_fallback"])
         self.assertFalse(web["keyless_rescue"])
 

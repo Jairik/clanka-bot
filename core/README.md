@@ -69,18 +69,23 @@ first-boot entrypoint; it does not fork the runtime.
   `HERMES_DASHBOARD_FILES_ROOT=/workspace`. The durable home (sessions, memory,
   `.env`) sits outside the browser file boundary.
 - The core has its own `core-egress` bridge for approved upstream traffic and
-  separate internal `core-search`, `core-voice` and `core-lights` networks. It
-  shares no network with the assistant, TTS or Pulse.
+  separate internal `core-search`, `core-extract`, `core-voice` and
+  `core-lights` networks. It shares no network with the assistant, TTS or
+  Pulse.
 
 ## Access and credential boundary (T-05)
 
 - Compose mounts only `hermes-home:/opt/data` and
   `hermes-workspace:/workspace`. The core has no host bind, Docker socket,
   BlueZ system bus, Pulse socket, device or `volumes_from`. It joins exactly
-  `core-egress`, `core-search`, `core-voice` and `core-lights`; both host
-  publications stay on `127.0.0.1`. It runs as uid `10000:10000` with
-  `cap_drop: ALL`, `no-new-privileges`, `pids_limit: 256`, `init` and a
-  read-only root.
+  `core-egress`, `core-search`, `core-extract`, `core-voice` and
+  `core-lights`; both host publications stay on `127.0.0.1`. It runs as uid
+  `10000:10000` with `cap_drop: ALL`, `no-new-privileges`, `pids_limit: 256`,
+  `init` and a read-only root. `HERMES_WRITE_SAFE_ROOT` covers
+  `/workspace` plus exactly `/opt/data/SOUL.md`, `/opt/data/memories` and
+  `/opt/data/skills`, so the agent can maintain its persona without
+  `config.yaml`, `cron/`, `hooks/` or `plugins/` becoming writable; the Webapp
+  file browser stays rooted at `/workspace`.
 - `scripts/check-compose.sh` enforces that boundary, including the credential
   allowlist and the Webapp's `/workspace` file root. The black-box suite is
   `bash scripts/tests/check_compose_test.sh`; the disposable pinned-runtime
@@ -114,9 +119,18 @@ first-boot entrypoint; it does not fork the runtime.
 - Only `OPENCODE_GO_API_KEY` is passed into this container. No
   `OPENROUTER_API_KEY`, Gemini, or other provider key is present.
 - `web.search_backend: searxng` with `SEARXNG_URL=http://web-search:8080`.
-  `web.keyless_fallback: false` and `web.keyless_rescue: false` keep requests off
-  Exa/Parallel/Firecrawl/Keenable. `web_extract` has no configured backend and
-  stays unavailable rather than falling through to a hosted vendor.
+  `web.extract_backend: firecrawl` with
+  `FIRECRAWL_API_URL=http://firecrawl-api:3002`, the self-hosted stack in
+  [docker-compose.yml](../docker-compose.yml) (ADR-0010). With no API key and
+  no `SEARXNG_ENDPOINT`, the local Firecrawl instance is extract-only and
+  cannot answer search. `web.keyless_fallback: false` and
+  `web.keyless_rescue: false` keep requests off Exa/Parallel/Firecrawl cloud
+  and Keenable, so a backend failure stays visible instead of falling through
+  to a hosted vendor.
+- Firecrawl is optional at runtime. `core` does not `depends_on` it, so an
+  unhealthy extract stack cannot block the gateway, Fast path, timers or
+  Webapp; `web_extract` just fails like `web_search` does when SearXNG is
+  down.
 
 ## Config keys checked on v1.0.0
 
@@ -125,13 +139,14 @@ The pinned image's schema is `_config_version: 57`. Verified keys:
 - `model.provider`, `model.default`
 - `auxiliary.<task>.provider|model|enabled`
 - `fallback_providers` (empty list)
-- `web.search_backend`, `web.keyless_fallback`, `web.keyless_rescue`
+- `web.search_backend`, `web.extract_backend`, `web.keyless_fallback`,
+  `web.keyless_rescue`
 - `terminal.backend`, `terminal.cwd`
 - `webapp.enabled|host|port|public_url`
 - `gateway.api_server.enabled|host|port`
 - environment: `API_SERVER_KEY`, `OPENCODE_GO_API_KEY`, `SEARXNG_URL`,
-  `HERMES_WRITE_SAFE_ROOT`, `HERMES_DASHBOARD_BASIC_AUTH_*`,
-  `HERMES_DASHBOARD_FILES_ROOT`
+  `FIRECRAWL_API_URL`, `HERMES_WRITE_SAFE_ROOT`,
+  `HERMES_DASHBOARD_BASIC_AUTH_*`, `HERMES_DASHBOARD_FILES_ROOT`
 
 The Clanka entrypoint reads `CLANKA_CORE_WEBAPP_PUBLIC_URL` to provision
 Hermes's `webapp.public_url` setting.

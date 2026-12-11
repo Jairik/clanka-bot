@@ -15,8 +15,10 @@
 #   - the Hermes core (T-05) is the one container with terminal and file
 #     toolsets: it mounts only its two named volumes, has no host bind, Docker
 #     socket, D-Bus, Pulse socket or device, publishes only loopback ports,
-#     joins only the four core networks, and receives no other service's
+#     joins only the five core networks, and receives no other service's
 #     credential
+#   - Firecrawl (web_extract only) publishes no host port, and core never
+#     depends on it: extract is runtime-optional like web_search
 #   - the voice bridge publishes zero host ports (both its networks stay
 #     internal: true); /mcp stays on :8788 on core-voice and /busy stays
 #     container-loopback only (127.0.0.1:8789) for deploy-watch docker exec
@@ -32,7 +34,7 @@ COMPOSE_FILE="${COMPOSE_FILE:-$ROOT/docker-compose.yml}"
 ML_SERVICES="wakeword stt tts embed"
 # Services that need no capability and no privilege gain. assistant handles
 # untrusted text but still needs none; it keeps its system D-Bus mount for BLE.
-HARDENED_SERVICES="assistant embed wakeword stt tts web-search hermes core voice lights"
+HARDENED_SERVICES="assistant embed wakeword stt tts web-search hermes core voice lights firecrawl-api firecrawl-playwright firecrawl-redis"
 # Only these services may mount the host BlueZ system bus. The legacy assistant
 # keeps it until cutover; lights is the one new-stack owner. Everything else
 # (core, voice, model services) must stay off it.
@@ -41,7 +43,12 @@ DBUS_MOUNT="/run/dbus/system_bus_socket"
 # Soloist is out of scope for #241's cap_drop/pids_limit block, but its existing
 # no-new-privileges is still a documented convention and is enforced here.
 # Host networking is not a Linux capability, and it runs as the host UID.
-NNP_ONLY_SERVICES="soloist"
+#
+# Firecrawl's RabbitMQ and Postgres images start as root to chown their data
+# directory and then setuid/setgid to the service user, so cap_drop ALL makes
+# first boot fail. They still set no-new-privileges; redis, api and playwright
+# tolerate the full hardened block.
+NNP_ONLY_SERVICES="soloist firecrawl-rabbitmq firecrawl-postgres"
 # The one full exception: nginx's root master needs CAP_CHOWN to chown
 # /var/cache/nginx and CAP_SETUID/CAP_SETGID to drop workers to uid 101, so
 # cap_drop: ALL makes it exit. A new service must join a list on purpose.
@@ -53,8 +60,8 @@ FULLY_EXEMPT_SERVICES="dashboard-web"
 CORE_SERVICE="core"
 CORE_VOLUMES="hermes-home:/opt/data
 hermes-workspace:/workspace"
-CORE_NETWORKS="core-egress core-search core-voice core-lights"
-CORE_ENV_ALLOWED="API_SERVER_ENABLED API_SERVER_HOST API_SERVER_PORT API_SERVER_KEY VOICE_MCP_TOKEN CLANKA_GITHUB_MCP_ENABLED CLANKA_GITHUB_MCP_TOKEN CLANKA_LIGHTS_ENABLED LIGHTS_MCP_TOKEN CLANKA_SPOTIFY_ENABLED CLANKA_SPOTIFY_CLIENT_ID CLANKA_SPOTIFY_REDIRECT_URI CLANKA_SPOTIFY_DEVICE_NAME CLANKA_NTFY_ENABLED CLANKA_NTFY_TOPIC CLANKA_NTFY_SERVER_URL CLANKA_NTFY_TOKEN CLANKA_NTFY_PUBLISH_TOPIC CLANKA_NTFY_ALLOWED_USERS CLANKA_NTFY_HOME_CHANNEL CLANKA_NTFY_MARKDOWN OPENCODE_GO_API_KEY SEARXNG_URL HERMES_WRITE_SAFE_ROOT HERMES_DASHBOARD_BASIC_AUTH_USERNAME HERMES_DASHBOARD_BASIC_AUTH_PASSWORD HERMES_DASHBOARD_BASIC_AUTH_SECRET CLANKA_CORE_WEBAPP_PUBLIC_URL HERMES_DASHBOARD_FILES_ROOT TZ"
+CORE_NETWORKS="core-egress core-search core-extract core-voice core-lights"
+CORE_ENV_ALLOWED="API_SERVER_ENABLED API_SERVER_HOST API_SERVER_PORT API_SERVER_KEY VOICE_MCP_TOKEN CLANKA_GITHUB_MCP_ENABLED CLANKA_GITHUB_MCP_TOKEN CLANKA_LIGHTS_ENABLED LIGHTS_MCP_TOKEN CLANKA_SPOTIFY_ENABLED CLANKA_SPOTIFY_CLIENT_ID CLANKA_SPOTIFY_REDIRECT_URI CLANKA_SPOTIFY_DEVICE_NAME CLANKA_NTFY_ENABLED CLANKA_NTFY_TOPIC CLANKA_NTFY_SERVER_URL CLANKA_NTFY_TOKEN CLANKA_NTFY_PUBLISH_TOPIC CLANKA_NTFY_ALLOWED_USERS CLANKA_NTFY_HOME_CHANNEL CLANKA_NTFY_MARKDOWN OPENCODE_GO_API_KEY SEARXNG_URL FIRECRAWL_API_URL HERMES_WRITE_SAFE_ROOT HERMES_DASHBOARD_BASIC_AUTH_USERNAME HERMES_DASHBOARD_BASIC_AUTH_PASSWORD HERMES_DASHBOARD_BASIC_AUTH_SECRET CLANKA_CORE_WEBAPP_PUBLIC_URL HERMES_DASHBOARD_FILES_ROOT TZ"
 # Credentials that must stay with the service that owns them. The API and
 # Webapp credentials are separate by design: voice gets the API key through
 # VOICE_HERMES_API_KEY, never through a second core environment entry.
@@ -530,6 +537,55 @@ check_assistant_search_dependency() {
 	fi
 }
 
+# Firecrawl backs web_extract, which is optional at runtime: core must start
+# and serve the Fast path, timers and Webapp even when the extract stack is
+# down. It is also private to the core-extract link, so no host port may expose
+# it. Redis/rabbitmq/postgres must never leave extract-backend either.
+check_firecrawl_isolation() {
+	local svc block dep nets port_count
+	while IFS= read -r svc; do
+		[[ -n "$svc" ]] || continue
+		case "$svc" in
+		firecrawl-*) ;;
+		*) continue ;;
+		esac
+		block="$(service_block "$svc")"
+		port_count="$(key_count ports "$block")"
+		if [[ "$port_count" -ne 0 ]]; then
+			fail "$svc: must publish no host ports; Firecrawl is reached only on core-extract/extract-backend"
+		fi
+		# Firecrawl parses untrusted pages. rabbitmq and postgres are NNP_ONLY
+		# (their entrypoints need root to chown), so check_privileges does not
+		# cover them; these host escapes are refused for every firecrawl-*
+		# service here instead. network_mode: host would bypass every network
+		# rule above while exposing the unauthenticated API on the LAN.
+		for key in privileged cap_add network_mode pid ipc userns_mode devices volumes_from; do
+			if [[ "$(key_count "$key" "$block")" -ne 0 ]]; then
+				fail "$svc: $key is not allowed on a Firecrawl service"
+			fi
+		done
+		case "$svc" in
+		firecrawl-redis | firecrawl-rabbitmq | firecrawl-postgres)
+			nets="$(network_names "$block")"
+			if [[ "$nets" != "extract-backend" ]]; then
+				fail "$svc: must join only extract-backend; the queue and database never touch core-extract or an egress bridge"
+			fi
+			;;
+		esac
+	done < <(service_names)
+
+	block="$(service_block "$CORE_SERVICE")"
+	[[ -n "$block" ]] || return
+	dep="$(depends_on_block "$block")"
+	if grep -qE '^[[:space:]]*firecrawl-' <<<"$dep"; then
+		fail "core: Firecrawl must not be a depends_on entry; web_extract is runtime-optional and an unhealthy extract stack must not block the core"
+	fi
+	nets="$(network_names "$block")"
+	if grep -qx 'extract-backend' <<<"$nets" || grep -qx 'extract-egress' <<<"$nets"; then
+		fail "core: must not join Firecrawl's extract-backend or extract-egress networks; only the internal core-extract link is allowed"
+	fi
+}
+
 # The BlueZ system bus is a host trust boundary, not a Bluetooth-only socket.
 # Exactly one staged service may own it, and the legacy assistant may keep it
 # until cutover. Any other mount is a copy-paste mistake that would widen every
@@ -652,7 +708,7 @@ check_core_isolation() {
 		fi
 	done
 
-	# Minimal private network membership: the egress bridge plus the three
+	# Minimal private network membership: the egress bridge plus the four
 	# service links. Joining default would also reach the legacy assistant and
 	# model services.
 	networks="$(network_names "$block" | sort)"
@@ -682,8 +738,13 @@ check_core_isolation() {
 		fail "core: OPENCODE_GO_API_KEY must be mapped from the private environment"
 	[[ "$(unquote "$(environment_value SEARXNG_URL "$block")")" == "http://web-search:8080" ]] ||
 		fail "core: SEARXNG_URL must point at the private web-search service"
-	[[ "$(unquote "$(environment_value HERMES_WRITE_SAFE_ROOT "$block")")" == "/workspace" ]] ||
-		fail "core: HERMES_WRITE_SAFE_ROOT must be /workspace"
+	[[ "$(unquote "$(environment_value FIRECRAWL_API_URL "$block")")" == "http://firecrawl-api:3002" ]] ||
+		fail "core: FIRECRAWL_API_URL must point at the private firecrawl-api service, not a hosted vendor"
+	# The workspace is always writable; the durable home is a second root so the
+	# agent can edit SOUL.md, memories and skills. Hermes keeps its own hard
+	# denials for secrets inside those roots.
+	[[ "$(unquote "$(environment_value HERMES_WRITE_SAFE_ROOT "$block")")" == "/workspace:/opt/data/SOUL.md:/opt/data/memories:/opt/data/skills" ]] ||
+		fail "core: HERMES_WRITE_SAFE_ROOT must be /workspace:/opt/data/SOUL.md:/opt/data/memories:/opt/data/skills"
 	[[ "$(unquote "$(environment_value HERMES_DASHBOARD_FILES_ROOT "$block")")" == "/workspace" ]] ||
 		fail "core: HERMES_DASHBOARD_FILES_ROOT must be /workspace so the Webapp Files panel cannot browse the durable home"
 	for envkey in HERMES_DASHBOARD_BASIC_AUTH_USERNAME \
@@ -727,6 +788,12 @@ check_core_network_membership() {
 				*) fail "$svc: core-search is reserved for core and web-search" ;;
 				esac
 				;;
+			core-extract)
+				case "$svc" in
+				core | firecrawl-api) ;;
+				*) fail "$svc: core-extract is reserved for core and firecrawl-api" ;;
+				esac
+				;;
 			core-voice)
 				case "$svc" in
 				core | voice) ;;
@@ -737,6 +804,18 @@ check_core_network_membership() {
 				case "$svc" in
 				core | lights) ;;
 				*) fail "$svc: core-lights is reserved for core and lights" ;;
+				esac
+				;;
+			extract-backend)
+				case "$svc" in
+				firecrawl-*) ;;
+				*) fail "$svc: extract-backend is reserved for the Firecrawl stack" ;;
+				esac
+				;;
+			extract-egress)
+				case "$svc" in
+				firecrawl-api | firecrawl-playwright) ;;
+				*) fail "$svc: extract-egress is reserved for firecrawl-api and firecrawl-playwright" ;;
 				esac
 				;;
 			esac
@@ -764,12 +843,12 @@ network_definition() {
 	' "$COMPOSE_FILE"
 }
 
-# The three sibling links are internal; only core-egress may leave the host.
+# The four sibling links are internal; only core-egress may leave the host.
 # Reject external/name overrides so a core network cannot be silently redirected.
 check_core_network_definitions() {
 	local name block
 	[[ -n "$(service_block "$CORE_SERVICE")" ]] || return
-	for name in core-search core-voice core-lights; do
+	for name in core-search core-extract core-voice core-lights; do
 		block="$(network_definition "$name")"
 		if ! network_defined "$name"; then
 			fail "$name: network definition is required for the private core link"
@@ -912,6 +991,7 @@ main() {
 	check_no_compose_inheritance
 	check_dbus_mounts
 	check_core_isolation
+	check_firecrawl_isolation
 	check_core_network_membership
 	check_core_network_definitions
 	check_core_volume_definitions

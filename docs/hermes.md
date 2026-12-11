@@ -149,6 +149,13 @@ The initial read-only tools are `web.search` (through the existing SearXNG
 service), `weather.current`, and `weather.forecast`. Weather requires its
 account grant. Results sent to a cloud model follow that provider's terms.
 
+The Hermes core's own web tooling is separate from that Go bridge. Web search
+stays on SearXNG (`SEARXNG_URL`); page extraction uses the self-hosted
+Firecrawl stack through `FIRECRAWL_API_URL=http://firecrawl-api:3002`
+(`web.extract_backend: firecrawl`, ADR-0010). No hosted extract vendor is
+configured, so an unavailable local stack fails the extract instead of
+falling back.
+
 `spotify.now_playing` was considered as the second sample and stays off this
 surface: it is Local-only because it names the owner's listening
 ([ADR-0002](adr/0002-single-prompt-builder-is-the-only-egress.md)).

@@ -276,30 +276,18 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(factory.clients), 2)
         self.assertEqual(factory.clients[1].writes, [("char", b"first")])
 
-    async def test_abandoned_client_is_not_closed_under_a_newer_session(self):
-        sessions = BleSessions()
-        old = FakeClient("AA:BB:CC:DD:EE:FF")
-        new = FakeClient("AA:BB:CC:DD:EE:FF")
-        sessions.sessions["AA:BB:CC:DD:EE:FF"] = type(
-            "S", (), {"client": new, "used": 0.0}
-        )()
-        await sessions._abandon_close("AA:BB:CC:DD:EE:FF", old)
-        self.assertEqual(old.disconnects, 0)
-        self.assertEqual(new.disconnects, 0)
-
-    async def test_connect_returns_at_budget_despite_bleak_cleanup(self):
+    async def test_timeout_cleanup_does_not_start_another_attempt(self):
         factory = ClientFactory()
         factory.connect_delay = 0.3
         factory.cleanup_delay = 0.2
         sessions = BleSessions(client_factory=factory)
-        started = time.monotonic()
         with self.assertRaises(TimeoutError):
             await sessions.write(
-                "AA:BB:CC:DD:EE:FF", "char", b"first", deadline=started + 0.03
+                "AA:BB:CC:DD:EE:FF", "char", b"first", deadline=time.monotonic() + 0.03
             )
-        # The abandoned connect task may still be cleaning up; the caller must
-        # not wait for Bleak's D-Bus disconnect reply.
-        self.assertLess(time.monotonic() - started, 0.1)
+        # Bleak's cleanup is awaited before the error is returned, but it must
+        # not lead to a retry that could race the cleanup's device disconnect.
+        self.assertEqual(len(factory.clients), 1)
 
     def test_reason_masks_colon_hyphen_compact_and_dotted_addresses(self):
         text = _reason(

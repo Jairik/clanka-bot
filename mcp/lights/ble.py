@@ -116,20 +116,16 @@ class BleSessions:
                     # Enforce what is left around the connect itself.
                     timeout = remaining()
                     started = time.monotonic()
-                    connect_task = asyncio.create_task(client.connect())
                     try:
-                        # Shield the task: Bleak's BlueZ cleanup awaits a D-Bus
-                        # disconnect reply, so cancelling it here would keep the
-                        # caller past the budget. Abandon it at the deadline and
-                        # let the done callback close the client.
-                        await asyncio.wait_for(asyncio.shield(connect_task), timeout)
+                        # One connect at a time. Cancelling and awaiting lets
+                        # Bleak finish its own cleanup before a retry, so no
+                        # abandoned task can disconnect a later session.
+                        async with asyncio.timeout(timeout):
+                            await client.connect()
                     except TimeoutError as exc:
-                        connect_task.add_done_callback(
-                            lambda task, c=client, a=address: self._abandon(task, c, a)
-                        )
                         log.warning("lights: connect attempt %d exceeded %.1fs", attempt + 1, time.monotonic() - started)
                         # A backend timeout can happen before our budget is
-                        # spent; retry while there is time and attempts left.
+                        # spent; retry only once its cleanup has returned.
                         if not last:
                             try:
                                 remaining()
@@ -139,9 +135,6 @@ class BleSessions:
                             continue
                         raise
                     except asyncio.CancelledError:
-                        connect_task.add_done_callback(
-                            lambda task, c=client, a=address: self._abandon(task, c, a)
-                        )
                         log.warning("lights: connect attempt %d cancelled after %.1fs", attempt + 1, time.monotonic() - started)
                         raise
                     except Exception as exc:  # noqa: BLE001 - the reason is reported
@@ -192,25 +185,6 @@ class BleSessions:
         while True:
             await asyncio.sleep(interval)
             await self.expire()
-
-    def _abandon(self, task: asyncio.Task, client, address: str) -> None:
-        """Retrieve an abandoned connect result and close it only if unused."""
-        try:
-            task.exception()
-        except BaseException:  # noqa: BLE001 - the reason was already logged
-            pass
-        asyncio.create_task(self._abandon_close(address, client))
-
-    async def _abandon_close(self, address: str, client) -> None:
-        async with self._lock:
-            # BlueZ disconnects the device link, not one client. Never close an
-            # abandoned client while a newer session owns the same address.
-            if address in self._sessions:
-                return
-            try:
-                await client.disconnect()
-            except Exception:  # noqa: BLE001 - a failed discard is not actionable
-                pass
 
     async def _drop(self, address: str) -> None:
         session = self._sessions.get(address)

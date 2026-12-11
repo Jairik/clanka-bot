@@ -4,7 +4,7 @@ SHELL := /bin/bash
 GIT_SHA ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 export GIT_SHA
 
-.PHONY: web web-dev web-image build up down logs doctor deploy rollback prune-images build-arm64 test tts-test stt-test stt-benchmark check routing-eval latency-report new-tool wakeword-test soloist soloist-update spotify-up deploy-watch-install backup smoke
+.PHONY: web web-dev web-image build up down logs doctor deploy rollback prune-images build-arm64 test tts-test stt-test stt-benchmark check routing-eval latency-report new-tool wakeword-test soloist soloist-update spotify-up deploy-watch-install backup smoke t04-test t05-test t06-rehearsal
 
 build: ## Build every service image for this host.
 	docker compose build
@@ -17,6 +17,7 @@ up: ## Start the stack in the background (Spotify receiver is opt-in).
 		exit 1; \
 	fi
 	bash scripts/soloist-setup.sh --optional
+	bash scripts/deploy.sh --check-audio-owner
 	docker compose up -d
 
 spotify-up: ## Start the stack plus the Spotify receiver (requires a Soloist key).
@@ -27,6 +28,7 @@ spotify-up: ## Start the stack plus the Spotify receiver (requires a Soloist key
 		exit 1; \
 	fi
 	bash scripts/soloist-setup.sh
+	bash scripts/deploy.sh --check-audio-owner
 	COMPOSE_PROFILES=spotify docker compose up -d
 
 down: ## Stop the stack.
@@ -60,18 +62,8 @@ soloist-update: ## Replace the receiver binary with the current official build.
 build-arm64: ## Build all images for the Pi under QEMU (not for latency work).
 	DOCKER_DEFAULT_PLATFORM=linux/arm64 docker compose build
 
-backup: ## Download an authenticated SQLite backup of the assistant database.
-	@mkdir -p backups
-	@test -n "$$OWNER" || { echo "usage: make backup OWNER=you@tailnet.example.com" >&2; exit 2; }
-	@# Publish by link so a second backup cannot overwrite the finished file.
-	@set -e; umask 077; out=backups/assistant-$$(date +%Y%m%d-%H%M%S).db; \
-	test ! -e "$$out" || { echo "backup already exists: $$out" >&2; exit 1; }; \
-	tmp=$$(mktemp backups/.assistant-backup.XXXXXX); \
-	trap 'rm -f "$$tmp"' EXIT; \
-	curl -fsS -X POST -H "Tailscale-User-Login: $$OWNER" -H 'Sec-Fetch-Site: same-origin' http://127.0.0.1:8082/api/ui/backup -o "$$tmp"; \
-	test -s "$$tmp"; ln -T "$$tmp" "$$out"; \
-	echo "Wrote $$out ($$(wc -c < "$$out") bytes)"; \
-	ls -lh "$$out"
+backup: ## Back up hermes-home (and optional legacy volumes) as a 0600 archive.
+	bash scripts/backup.sh $(if $(PROJECT),--project "$(PROJECT)") $(if $(OUT),--out "$(OUT)") $(if $(INCLUDE_LEGACY),--include-legacy) $(if $(AGE_RECIPIENT),--age-recipient "$(AGE_RECIPIENT)")
 
 smoke: ## Post-deploy smoke turn: prove the pipeline answers a typed request.
 	bash scripts/smoke.sh
@@ -87,19 +79,25 @@ web-image: ## Ship a UI-only change: rebuild dashboard-web, no Go rebuild or ass
 web-dev: ## Dashboard dev server; proxies to a local assistant (see assistant/web/README.md).
 	cd assistant/web && pnpm install && pnpm dev
 
-test: ## Run the assistant, deployment, auto-deploy, wakeword-CLI, STT, prototype-run and mic-check suites, plus the real compose check.
+test: ## Run assistant, voice, deployment, audio service and Compose checks.
 	cd assistant && go test ./...
+	go -C voice test -race ./...
+	go -C voice vet ./...
 	bash scripts/tests/doctor_test.sh
 	bash scripts/tests/deploy_test.sh
+	bash scripts/tests/voice_staging_test.sh
 	bash scripts/tests/smoke_test.sh
 	bash scripts/tests/prune_images_test.sh
 	bash scripts/tests/deploy_watch_test.sh
 	bash scripts/tests/check_compose_test.sh
 	bash scripts/tests/check_dockerignore_test.sh
+	bash scripts/tests/backup_test.sh
 	python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 	python3 -m unittest discover -s scripts/prototype-run/tests -p 'test_*.py' -v
 	python3 -m unittest discover -s wakeword/tests -p 'test_*.py' -v
 	python3 -m unittest discover -s hermes/tests -p 'test_*.py' -v
+	python3 -m unittest discover -s core/tests -p 'test_*.py' -v
+	python3 -m unittest discover -s mcp/lights/tests -p 'test_*.py' -v
 	python3 -m pytest tts/tests stt/tests -q
 	bash scripts/check-compose.sh
 
@@ -140,3 +138,15 @@ latency-report: ## Summarize per-stage Response latency from the running stack.
 # real Wyoming service; it needs Docker and the trained models/clanker.tflite.
 wakeword-test: ## Build the wakeword image and assert clanker fires, near misses do not
 	bash wakeword/tests/run_detection_test.sh
+
+t04-test: ## Build core/lights and run the local T-04 integration fixtures.
+	GIT_SHA=dev docker compose build core lights
+	bash scripts/tests/t04_integrations_test.sh
+
+t05-test: ## Build core and run the local T-05 access/isolation fixtures.
+	GIT_SHA=dev CLANKA_TAG_CORE=dev docker compose build core
+	CORE_IMAGE=clanka/core:dev bash scripts/tests/t05_access_test.sh
+
+t06-rehearsal: ## Disposable backup/smoke/rollback rehearsal (Docker; never the Pi).
+	GIT_SHA=dev CLANKA_TAG_CORE=dev CLANKA_TAG_VOICE=dev docker compose build core voice
+	CORE_IMAGE=clanka/core:dev VOICE_IMAGE=clanka/voice:dev bash scripts/tests/t06_rehearsal_test.sh

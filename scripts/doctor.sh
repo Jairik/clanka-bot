@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 # Preflight health and configuration checks for the deployment host.
 #
-# Inspects Docker, .env, PulseAudio/PipeWire sockets and cookies, runtime
-# directories, exports permissions, disk space, Soloist receiver keys, D-Bus,
-# git status, and Tailscale serve proxy mappings.
+# Inspects Docker, .env, Hermes core credentials, PulseAudio/PipeWire sockets
+# and cookies, runtime directories, exports permissions, disk space, Soloist
+# receiver keys, D-Bus, git status, and Tailscale Serve/Funnel mappings.
+# Values are never printed: a check names a missing key or host only.
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 FAILURES=0
 WARNINGS=0
+
+# The same Compose-compatible .env parser the deploy scripts use: quotes,
+# inline comments and ${VAR} interpolation behave like `docker compose`.
+[[ -f "$SCRIPT_DIR/lib/dotenv.sh" ]] ||
+	{ printf 'doctor: error: missing %s\n' "$SCRIPT_DIR/lib/dotenv.sh" >&2; exit 1; }
+# shellcheck source=scripts/lib/dotenv.sh
+. "$SCRIPT_DIR/lib/dotenv.sh"
 
 # Record and print a successful check.
 check_ok() {
@@ -72,7 +81,7 @@ check_dotenv() {
 	fi
 
 	local owner
-	owner="$(grep -E '^[[:space:]]*ASSISTANT_DASHBOARD_OWNER=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+	owner="$(dotenv_value "$env_file" ASSISTANT_DASHBOARD_OWNER)"
 	if [[ -z "$owner" ]]; then
 		check_warn 2 ".env configuration" "ASSISTANT_DASHBOARD_OWNER is empty (Dashboard is off; assistant still runs)" "set ASSISTANT_DASHBOARD_OWNER=<login> in .env"
 		return
@@ -86,13 +95,13 @@ check_pulse() {
 	local env_file="${ENV_FILE:-$ROOT/.env}"
 	local target_uid="${ASSISTANT_UID:-}"
 	if [[ -z "$target_uid" && -f "$env_file" ]]; then
-		target_uid="$(grep -E '^[[:space:]]*ASSISTANT_UID=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+		target_uid="$(dotenv_value "$env_file" ASSISTANT_UID)"
 	fi
 	target_uid="${target_uid:-1000}"
 
 	local target_gid="${ASSISTANT_GID:-}"
 	if [[ -z "$target_gid" && -f "$env_file" ]]; then
-		target_gid="$(grep -E '^[[:space:]]*ASSISTANT_GID=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+		target_gid="$(dotenv_value "$env_file" ASSISTANT_GID)"
 	fi
 	target_gid="${target_gid:-1000}"
 
@@ -245,7 +254,7 @@ check_soloist() {
 
 	if [[ ! -s "$key_file" && -f "$env_file" ]]; then
 		local env_key_file
-		env_key_file="$(grep -E '^[[:space:]]*SOLOIST_API_KEY_FILE=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+		env_key_file="$(dotenv_value "$env_file" SOLOIST_API_KEY_FILE)"
 		if [[ -n "$env_key_file" && -s "$env_key_file" ]]; then
 			key_file="$env_key_file"
 		fi
@@ -330,19 +339,70 @@ check_git() {
 	fi
 }
 
-# Verify Tailscale reverse proxy configuration for port 8082 if installed.
+# Verify the Hermes core's private .env inputs are present without printing any
+# value. The API key is required by the smoke check; the Webapp triad is what
+# turns on its fail-closed sign-in.
+check_core_env() {
+	local env_file="${ENV_FILE:-$ROOT/.env}"
+	local key value missing=()
+
+	if [[ ! -f "$env_file" ]]; then
+		check_fail 11 "hermes core .env" ".env file not found" "cp .env.example .env && chmod 600 .env"
+		return
+	fi
+
+	for key in CLANKA_CORE_API_KEY OPENCODE_GO_API_KEY \
+		CLANKA_CORE_WEBAPP_USERNAME CLANKA_CORE_WEBAPP_PASSWORD \
+		CLANKA_CORE_WEBAPP_SECRET; do
+		value="$(dotenv_value "$env_file" "$key")"
+		[[ -n "$value" ]] || missing+=("$key")
+	done
+
+	if ((${#missing[@]} > 0)); then
+		check_fail 11 "hermes core .env" "missing or empty: ${missing[*]}" \
+			"set ${missing[*]} in $env_file; values are never printed"
+		return
+	fi
+	check_ok 11 "hermes core .env"
+}
+
+# Verify Tailscale reverse proxy configuration for the Hermes Webapp
+# (HTTPS 8443 -> 9120) or the legacy Dashboard (8082), and refuse Funnel.
 check_tailscale() {
 	if ! command -v tailscale >/dev/null 2>&1 || ! tailscale version >/dev/null 2>&1; then
 		check_ok 10 "tailscale serve mapping" "tailscale not installed"
 		return
 	fi
 
-	local serve_out
+	local funnel_out serve_out funnel_rc=0
+	funnel_out="$(tailscale funnel status 2>&1)" || funnel_rc=$?
+	if ((funnel_rc != 0)); then
+		check_warn 10 "tailscale serve mapping" \
+			"could not read tailscale funnel status (exit $funnel_rc)" \
+			"verify tailscaled is reachable and run: tailscale funnel status"
+		return
+	fi
+	if grep -qiE 'funnel[[:space:]]+(on|enabled)' <<<"$funnel_out" ||
+		{ grep -qi 'funnel' <<<"$funnel_out" && grep -qi '[[:space:]]proxy[[:space:]]' <<<"$funnel_out"; }; then
+		check_fail 10 "tailscale serve mapping" "tailscale Funnel is enabled; a public route exposes the Pi without tailnet identity" \
+			"tailscale funnel --bg off (or: tailscale funnel reset) and keep only tailscale serve routes"
+		return
+	fi
+
 	serve_out="$(tailscale serve status 2>&1 || true)"
-	if grep -q '8082' <<<"$serve_out"; then
-		check_ok 10 "tailscale serve mapping" "port 8082 mapped"
+	if awk '
+		/^https?:\/\/[^[:space:]]*:8443([[:space:]]|$)/ { in8443=1; next }
+		/^https?:\/\// { in8443=0 }
+		in8443 && /proxy[[:space:]]+https?:\/\/(127\.0\.0\.1|localhost):9120([[:space:]\/]|$)/ { found=1; exit 0 }
+		END { exit(found ? 0 : 1) }
+	' <<<"$serve_out"; then
+		check_ok 10 "tailscale serve mapping" "Hermes Webapp 8443 -> 127.0.0.1:9120"
+	elif grep -q '8082' <<<"$serve_out"; then
+		check_ok 10 "tailscale serve mapping" "legacy Dashboard 8082 mapped"
 	else
-		check_warn 10 "tailscale serve mapping" "no tailscale serve mapping for port 8082 found" "tailscale serve --bg 8082"
+		check_warn 10 "tailscale serve mapping" \
+			"no tailscale serve mapping for the Hermes Webapp (8443 -> 9120) or the legacy Dashboard (8082) found" \
+			"tailscale serve --bg --https=8443 http://127.0.0.1:9120 (or legacy: tailscale serve --bg 8082)"
 	fi
 }
 
@@ -358,6 +418,7 @@ main() {
 	check_dbus
 	check_git
 	check_tailscale
+	check_core_env
 
 	if ((FAILURES > 0)); then
 		printf '\ndoctor: %d check(s) failed, %d warning(s)\n' "$FAILURES" "$WARNINGS" >&2

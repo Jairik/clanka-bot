@@ -1,0 +1,62 @@
+# Synthetic T-02 core config. The pinned v1.0.0 image is real; only the
+# provider behind OPENCODE_GO_BASE_URL and the speaker MCP endpoint are local
+# fixtures. No real credential, transcript or device detail belongs here.
+_config_version: 57
+
+model:
+  provider: opencode-go
+  default: deepseek-v4.1-flash
+
+auxiliary:
+  vision:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  web_extract:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  tts_audio_tags:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  title_generation:
+    enabled: false
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  session_search:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  compression:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  background_review:
+    enabled: false
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+
+fallback_providers: []
+
+web:
+  search_backend: "searxng"
+  keyless_fallback: false
+  keyless_rescue: false
+
+terminal:
+  backend: "local"
+  cwd: "/workspace"
+  timeout: 60
+
+webapp:
+  enabled: false
+
+gateway:
+  api_server:
+    enabled: true
+    host: "0.0.0.0"
+    port: 8642
+
+mcp_servers:
+  voice:
+    url: "http://voice:8788/mcp"
+    headers:
+      Authorization: "Bearer ${VOICE_MCP_TOKEN}"
+    lazy: false
+    timeout: 30

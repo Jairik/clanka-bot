@@ -20,6 +20,8 @@ make check       # check compose/Dockerfile deployment conventions
 make deploy      # the Pi path: pull, build, start, wait for health, prune
 make rollback SHA=<commit>
 make prune-images  # reclaim old SHA-tagged images (policy below)
+make backup      # stop core, snapshot hermes-home as a 0600 archive, restart
+make t06-rehearsal  # disposable smoke/backup/rollback rehearsal (never the Pi)
 make build-arm64 # optional QEMU arm64 build of every image (not for latency)
 sudo bash scripts/install-deploy-watch.sh  # opt in to the auto-deploy timer (auto-deploy.md)
 ```
@@ -59,19 +61,25 @@ sudo bash scripts/install-deploy-watch.sh  # opt in to the auto-deploy timer (au
    unset, Compose falls back to the SHA tag and every service restarts, as
    before.
 6. Waits up to `DEPLOY_HEALTH_TIMEOUT` seconds (default 180) for every service
-   in `docker-compose.yml` to be healthy. A transient `unhealthy` that the
+   the active Compose profiles expect (`docker compose config --services`, so
+   an inactive Spotify profile is excluded) to be healthy. Each service is
+   inspected with `docker compose ps -a -q`, so a container that exited or
+   died right after `up` fails the deploy immediately instead of being
+   silently omitted by `ps --services`. A transient `unhealthy` that the
    container entered within `DEPLOY_COLD_START_GRACE` seconds (default 150) of its
    own start is re-checked rather than failed, so a slow assistant cold start
    (model rescan, first boot, a loaded Pi) is not reported as a broken deploy;
    a crash-loop (`exited`/`dead`) is always a failure. On failure it exits
    non-zero, prints `docker compose ps` and the logs of the failing service(s).
+   The deployed SHA is published only after the health wait and the smoke turn
+   both pass.
 7. After the health wait, runs `scripts/prune-images.sh` best effort to
    reclaim old image sets (SHA tags, then key tags nothing kept still uses). A
    prune failure warns and never fails an
    otherwise healthy deploy; the policy is under
    [Image retention and disk space](#image-retention-and-disk-space).
 8. Because the service list comes from Compose, the script keeps working as the
-   stack grows from `assistant` alone to all eight services.
+   stack grows from `assistant` alone to every service in the file.
 
 **The Spotify `soloist` receiver is opt-in.** It lives behind the `spotify`
 Compose profile, so a keyless deploy brings up the rest of the stack and waits
@@ -81,7 +89,10 @@ Soloist API key is present (`SOLOIST_API_KEY_FILE` set, or
 `COMPOSE_PROFILES=spotify`, runs `soloist-setup.sh`, and includes the receiver
 in the health wait. For a local Spotify setup without `deploy.sh`, use
 `make spotify-up`. `make up` runs the setup with `--optional`, so it skips the
-receiver cleanly when there is no key.
+receiver cleanly when there is no key. Both `make up` and `make spotify-up`
+run `scripts/deploy.sh --check-audio-owner` before `docker compose up -d`, so
+they refuse to start the legacy `assistant` beside a running `voice` or
+`lights` service that already owns Pulse/BlueZ.
 
 ### Images from CI
 
@@ -123,16 +134,38 @@ Without access the Pi falls back to building locally. `DEPLOY_REGISTRY=`
 scripts/deploy.sh <sha>      # or: make rollback SHA=<sha>
 ```
 
-1. Same dirty-tree refusal, then checks the commit out (detached).
-2. Checks that every image named in that commit's Compose file already exists
-   locally; if one is missing it stops before touching containers and says
-   which one.
-3. Runs `docker compose up -d --no-build --remove-orphans`, so the existing
-   SHA-tagged images are reused and containers that only exist in a newer
-   commit's service set are removed. The host then runs exactly the rolled-back
-   stack, and the health wait enumerates that commit's services only. After the
-   health wait the same best-effort prune runs, keeping the rolled-back-to SHA
-   and the newest sets.
+1. Same dirty-tree refusal, then remembers the original branch/commit and
+   checks the requested commit out (detached).
+2. Verifies that every `clanka/<service>:<sha>` image named by that commit's
+   Compose file already exists locally. It never computes or restores
+   content-key tags: every `CLANKA_TAG_*` variable is cleared, so Compose
+   resolves each service straight to the historical SHA tag. If an image is
+   missing, or another precondition fails before the container transition, the
+   original branch/commit is checked out again.
+3. When the rollback target is the legacy assistant generation and the newer
+   stack still has the staged `voice` bridge or `lights` service running,
+   those containers are stopped before the single-audio-owner check, so the
+   legacy `assistant` starts with no competing Pulse/BlueZ owner.
+4. Scopes inventory, stops, and abort cleanup to the active Compose project
+   (refusing before stopping anything if another Compose project owns `voice`
+   or `lights`), detects and preserves `docker-compose.voice.yml` for source
+   inventory and same-generation rollbacks while dropping it cleanly for legacy
+   targets without the overlay, and captures each running container's immutable
+   `.Image` ID. Runs a provisional
+   `docker compose up -d --no-build --remove-orphans=false` so target SHA-tagged
+   images are reused while stopped staged containers stay preserved through
+   `wait_for_health` and `scripts/smoke.sh`. A skipped smoke turn (such as a
+   legacy commit with `ASSISTANT_DASHBOARD_OWNER` unset) fails closed unless
+   `DEPLOY_SMOKE=0` is passed explicitly. Only after health and smoke pass does
+   rollback prune obsolete orphans with
+   `docker compose up -d --no-build --remove-orphans`, advance the ledger, and
+   run best-effort image pruning. If the provisional `up`, health wait, or smoke
+   fails, the exit handler restores the original Git ref, Compose files, and
+   profiles, stops any newly started competing `assistant` in this project,
+   reapplies the original generation's shared dependency services (`wakeword`,
+   `stt`, `tts`, `core`, `web-search`) using an ephemeral override pinning their
+   immutable `.Image` IDs with `--pull never` and verifies them ready, and then
+   restarts or reconciles the original audio owners.
 
 The next plain `make deploy` switches back to the tracked branch and pulls;
 that branch must not have unpushed commits, or the deploy refuses to build
@@ -314,7 +347,436 @@ curl -s -H 'Tailscale-User-Login: you@example.com' http://127.0.0.1:8082/health 
 The second command is only a local smoke test; from another device use the
 HTTPS `*.ts.net` URL, which carries the real identity.
 
+### Hermes Webapp over Tailscale (T-03 staging)
+
+The stock Webapp listens on `127.0.0.1:9120`. Serve it at `/` on
+HTTPS port 8443 during staging so the legacy Dashboard can keep port 443.
+The independently authenticated API stays on `127.0.0.1:8642`.
+
+1. In the Pi's private `.env`, set the exact HTTPS origin and stable Webapp
+   credentials. The browser uses these credentials for sign-in.
+
+   ```dotenv
+   # Set the Webapp origin and its own sign-in credentials.
+   CLANKA_CORE_WEBAPP_PUBLIC_URL=https://<pi-name>.<tailnet>.ts.net:8443
+   CLANKA_CORE_WEBAPP_USERNAME=owner
+   CLANKA_CORE_WEBAPP_PASSWORD=<webapp password>
+   CLANKA_CORE_WEBAPP_SECRET=<stable random secret>
+   ```
+
+   The entrypoint saves a nonempty URL as `webapp.public_url` in the Hermes
+   home. This gives the reverse proxy's WebSocket origin an explicit match.
+   An empty value preserves the durable setting. To clear an old value,
+   remove it from the durable config and restart core with the variable empty.
+
+2. Start core and check the Webapp and API authentication from the Pi. Keep
+   the API bearer in the voice bridge's private environment.
+
+   ```sh
+   # Expect true and ["basic"] from the Webapp, and 401 from the API.
+   curl -fsS http://127.0.0.1:9120/api/status | jq '.auth_required, .auth_providers'
+   curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8642/v1/models
+   ```
+
+3. Scope `tcp:8443` in the tailnet policy to the owner and the Pi. Check
+   existing grants for broader matches. Keep the 443 Dashboard policy in
+   place. [Tailscale grants](https://tailscale.com/docs/features/access-control/grants)
+
+   ```jsonc
+   // Merge the Pi alias and this owner grant into the existing policy.
+   {
+     "hosts": {"pi": "100.x.y.z"},
+     "grants": [
+       {"src": ["you@example.com"], "dst": ["pi"], "ip": ["tcp:8443"]}
+     ]
+   }
+   ```
+
+4. Add the Webapp-only route on the Pi. Open its HTTPS URL from the owner's
+   device and sign in. If the name fails to resolve, check that the client
+   accepts tailnet DNS or can resolve the Serve name through its configured
+   resolver. [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve)
+
+   ```sh
+   # Publish the Webapp root on the dedicated HTTPS port.
+   tailscale serve --bg --https=8443 http://127.0.0.1:9120
+   tailscale serve status
+   ```
+
+5. Open the voice chat from the **Chats** sidebar after its first turn. If the
+   page was already open, reload once. The generated title comes from the
+   first turn. A cold hash link can fall back to Welcome. The sidebar opens
+   the API-owned session, and browser input during an active reply queues in
+   the same chat.
+
+6. Open **Agents → Hermes → Skills** or **Actions** for tools, and **Routines**
+   for cron jobs. Open the right sidebar and choose **Files**. If the panel
+   asks for a project, choose **Open folder** and select `/workspace`. Hermes
+   keeps the durable home outside the Webapp file root.
+
+7. Remove the staged Webapp route and verify that the legacy 443 listener
+   still appears. Keep Serve scoped to the tailnet and the Webapp target.
+
+   ```sh
+   # Remove this route by its original port and target.
+   tailscale serve --bg --https=8443 http://127.0.0.1:9120 off
+   tailscale serve status
+   ```
+
+[Local and Pi verification](evidence/t03-hermes-webapp.md)
+
+### Hermes integrations (T-04)
+
+The four integrations require explicit opt-in on a fresh Hermes home. Keep
+credentials in the private Compose environment. Core stores its own values
+in the durable `$HERMES_HOME/.env` with mode 0600. Spotify uses Hermes's
+`auth.json` store. The legacy service keeps its own credentials.
+
+| Integration | Opt-in | Credential and surface |
+| --- | --- | --- |
+| GitHub | `CLANKA_GITHUB_MCP_ENABLED=true` | Fine-grained PAT in `CLANKA_GITHUB_MCP_TOKEN`, read-only and limited to the repositories Hermes may read. The official hosted endpoint runs `/readonly` with `X-MCP-Readonly`; Hermes registers only the tools in `core/provision.py`. |
+| Spotify | `CLANKA_SPOTIFY_ENABLED=true` | The official plugin's PKCE login in the Hermes home, with the app's client ID in `CLANKA_SPOTIFY_CLIENT_ID`. The receiver keeps its own Soloist key in `~/.cache/clanka/soloist`; the two credentials are never shared. |
+| Lights | `CLANKA_LIGHTS_ENABLED=true` and a 16+ byte `LIGHTS_MCP_TOKEN` | The saved-device JSON in `CLANKA_LIGHTS_DEVICES`; the bearer is private to `core-lights`. |
+| ntfy | `CLANKA_NTFY_ENABLED=true` and a configured `CLANKA_NTFY_TOPIC` | Optional server-issued `CLANKA_NTFY_TOKEN`; the topic is the channel identity. |
+
+Once provisioned, the integration settings stay in the durable home. To
+disable one, clear its Compose opt-in and remove or disable its registration
+in Hermes. For ntfy, also clear its native topic settings in the durable
+`.env` before restarting.
+
+#### GitHub: scoped read
+
+1. Create a **fine-grained** personal access token for only the repositories
+   Hermes should read. Repository permissions: **Contents: Read-only**,
+   **Issues: Read-only**, **Pull requests: Read-only**, **Metadata:
+   Read-only**. Do not grant write permissions; the server is also pinned to
+   read-only mode.
+2. Set `CLANKA_GITHUB_MCP_ENABLED=true` and `CLANKA_GITHUB_MCP_TOKEN` in the
+   private `.env`, then recreate core. The generated registration points at
+   `https://api.githubcopilot.com/mcp/readonly` and sends only
+   `get_me`, `get_file_contents`, `search_repositories`, `search_code`,
+   `search_issues`, `list_issues`, `issue_read`, `list_pull_requests` and
+   `pull_request_read`.
+3. Verify from the Webapp with a request such as "list the open issues in
+   <owner>/<repo>". The tool card must show a read tool and the reply must not
+   contain the token.
+   `docker compose exec core /opt/hermes/.venv/bin/hermes mcp test github`
+   lists the server surface (the bearer is redacted).
+
+The core container is the sandbox; the token is in its durable `.env`, not in
+`config.yaml` or the Webapp. A leaked reply token is a bug in a tool result,
+not a supported configuration.
+
+#### Spotify: supported plugin route
+
+The pinned official plugin is vendored at the catalog revision
+`f814c83d070944b376f16b20379867d64cef3d4b` under `core/plugins/spotify`. On
+first boot with `CLANKA_SPOTIFY_ENABLED=true` it is seeded into
+`$HERMES_HOME/plugins/spotify` and the `spotify` toolset is added to
+the Webapp and voice API toolsets. Hermes uses `SPOTIFY_DEVICE_NAME` as
+the default receiver when it is first provisioned. Existing plugin files
+and an explicitly configured default receiver take precedence.
+
+1. Create a Spotify developer app with redirect URI
+   `http://127.0.0.1:43827/spotify/callback` and **Web API** checked.
+2. Set `CLANKA_SPOTIFY_ENABLED=true`, `CLANKA_SPOTIFY_CLIENT_ID` and, if you
+   registered a different URI, `CLANKA_SPOTIFY_REDIRECT_URI`.
+3. Log in once. The login is a loopback PKCE flow, so run it on the host
+   network while the gateway is stopped:
+
+   ```sh
+   # Resolve names once; the core volume is <project>_hermes-home.
+   compose_project="$(docker compose config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+   core_image="$(docker compose config --images core)"
+   docker compose stop core
+   ssh -N -L 43827:127.0.0.1:43827 <pi> &   # from the owner's laptop
+   docker run --rm -it --network host \
+     -v "${compose_project}_hermes-home:/opt/data" \
+     -e HERMES_HOME=/opt/data \
+     --entrypoint /opt/hermes/.venv/bin/hermes \
+     "$core_image" spotify login --no-browser
+   docker compose start core
+   ```
+
+   `hermes spotify status` from the same one-shot invocation shows the token
+   state. The refresh token lives in `$HERMES_HOME/auth.json`; Soloist's key
+   and data stay under its own private host directory. Do not copy one into
+   the other. Stop the SSH forward when the login is done.
+4. Pair Soloist once (legacy section above) and leave the `spotify` Compose
+   profile active so the receiver is up. The plugin's `spotify_devices list`
+   must show the `SPOTIFY_DEVICE_NAME` receiver. Playback commands transfer to
+   it and use Spotify's Web API; the receiver plays through the shared Pulse
+   sink.
+5. While a reply is speaking, start a track from the Webapp. The voice bridge
+   watches Pulse for a new sink-input and lowers it through the same local
+   ducker (25% by default) even though the stream appeared after the duck
+   began. The core never controls Pulse. See
+   [voice.md](voice.md#late-stream-ducking).
+
+#### Lights: one resident process
+
+The `lights` service replaces the Go assistant's per-write Python helper with
+one long-lived Bleak process. It keeps the same Lotus/HappyLighting wire
+formats, saved-device validation, 14-second shared write budget, idle
+connection release and one-shot reconnect. It is the only new-stack service
+with the host BlueZ system bus, and `scripts/check-compose.sh` fails if another
+service adds that mount.
+
+1. Copy the legacy saved devices from the Dashboard's `lights.devices` row
+   (Settings → Lights) into `CLANKA_LIGHTS_DEVICES` as the JSON array shown in
+   `.env.example`.
+2. Generate a service-local bearer (`openssl rand -hex 32`) into
+   `LIGHTS_MCP_TOKEN`; keep it out of git. Set
+   `CLANKA_LIGHTS_ENABLED=true`. The service is behind the `lights` Compose
+   profile so a machine without BlueZ never requests the host bus: enable it
+   with `COMPOSE_PROFILES=lights bash scripts/voice-staging.sh up`. This stops
+   the legacy assistant before lights attaches to BlueZ.
+3. Check the staged service. The endpoint stays on its internal network. Use
+   `docker compose ps lights` for health, or run the probe inside the
+   container. The endpoint is reachable only from core on the internal
+   `core-lights` network.
+4. Send two operations ("turn the desk light on", then "set it to blue") and
+   confirm `docker top lights` shows the same process before and after. Unplug
+   or move the controller out of range, send one command, then bring it back
+   and send another: the same process reconnects once and reports success or
+   the controller's own failure, without restarting the container.
+5. The physical result is unverified by design; the tools report "command
+   sent", never a state read.
+
+#### ntfy: native platform
+
+ntfy is a Hermes platform plugin bundled in the pinned image, not an MCP
+server. Set a topic to enable delivery. For a private subscriber, use
+an ntfy server or account with access control and a server-issued token.
+
+1. Pick a topic containing letters, digits, `-` or `_`. Set
+   `CLANKA_NTFY_ENABLED=true`, `CLANKA_NTFY_TOPIC`, and the server URL if it is
+   not `https://ntfy.sh`. Add `CLANKA_NTFY_TOKEN` only when the server issued
+   one (reserved topics or a self-hosted server with access control).
+2. On the phone, add the same server URL and subscribe to the same topic. That
+   is the whole subscriber step: the app never needs the Hermes API key.
+3. For outbound-only notifications, set `CLANKA_NTFY_PUBLISH_TOPIC` to the same
+   topic (or another one) and leave the allowed list empty. For two-way chat,
+   add the topic to `CLANKA_NTFY_ALLOWED_USERS` as well.
+4. Cron jobs deliver with `deliver: ntfy`; `CLANKA_NTFY_HOME_CHANNEL` is the
+   default destination. A one-shot test that does not contact a real recipient
+   is the local fixture in
+   [evidence/t04-hermes-integrations.md](evidence/t04-hermes-integrations.md).
+
+#### Verification commands
+
+```sh
+# Check Compose policy, the durable settings, and the resident bridge.
+bash scripts/check-compose.sh
+python3 -m unittest discover -s core/tests -p 'test_*.py'
+python3 -m unittest discover -s mcp/lights/tests -p 'test_*.py'
+go -C voice test -race ./...
+# Docker required; builds the real core and lights images.
+make t04-test
+```
+
+### Hermes access and isolation (T-05)
+
+The core is the one container with terminal and file toolsets, so its Compose
+boundary is the sandbox. `scripts/check-compose.sh` enforces the static
+source-level rules (including rejecting YAML merge keys, `extends`, quoted/list
+env bypasses and core volume driver overrides), and pairs with
+`docker compose config` and `make t05-test` for resolved/runtime verification:
+
+| Boundary | Enforced policy |
+| --- | --- |
+| Mounts | Exactly `hermes-home:/opt/data` and `hermes-workspace:/workspace`; no host bind, Docker socket, BlueZ bus, Pulse socket, device or `volumes_from` |
+| Host publications | Only `127.0.0.1:8642` (API) and `127.0.0.1:9120` (Webapp); a bare or `0.0.0.0` port fails |
+| Networks | `core-egress` plus internal `core-search`, `core-voice`, `core-lights`; `default` and every other network fail |
+| Privileges | uid/gid `10000:10000`, `cap_drop: ALL`, `no-new-privileges`, `pids_limit: 256`, read-only root, `init` |
+| Credentials | The core's own API, Webapp, provider and opt-in integration names only; another service may not carry a core-only key, and the Soloist key stays with Soloist |
+
+The black-box policy suite is `bash scripts/tests/check_compose_test.sh`. It
+rejects a host bind or extra core volume, a BlueZ or Pulse mount, a non-loopback
+publication, host networking, an extra core network, a foreign provider key,
+a Webapp file root outside `/workspace`, a missing Webapp sign-in key, and a
+core credential copied onto another service. `bash scripts/check-compose.sh`
+must still report every service.
+
+Inspect the effective values without printing secrets, then run the disposable
+pinned-runtime fixture:
+
+```sh
+# Schema and interpolation first.
+docker compose config -q
+
+# The runtime fixture uses the real Compose file with a fresh project,
+# synthetic credentials, random loopback ports and no Pi or tailnet.
+make t05-test
+
+# Fast static policy/config checks, no Docker.
+python3 -m unittest discover -s scripts/tests -p 'test_t05_access.py' -v
+```
+
+The fixture starts the pinned core, inspects the resolved container (mounts,
+networks, port bindings, capabilities, read-only root, uid), checks API
+`401`/`200` and Webapp sign-in separately, confirms the API bearer is absent
+from the page and does not bypass sign-in, checks the durable `.env` mode
+(`0600`) and key set, checks the provider/search pins, and proves the core
+cannot reach a service on an unrelated private network. It never touches the
+Pi, the tailnet or a real integration.
+
+#### Tailnet owner and denial validation
+
+The Webapp remains the working stock HTTPS surface from T-03 staging:
+
+```sh
+# Webapp only; voice uses internal core-voice and local checks use loopback.
+tailscale serve --bg --https=8443 http://127.0.0.1:9120
+tailscale serve status
+tailscale funnel status   # must show no funnel route
+```
+
+If an external `/v1` client needs the API, add a **separate** route on 8444 to
+`127.0.0.1:8642`; keep the bearer. The voice bridge uses the internal
+`core-voice` network (`http://core:8642`), and local host probes use loopback
+`127.0.0.1:8642`, never the Serve route. The Webapp sign-in and API bearer
+are independent: Webapp credentials get `401` from `/v1/models`, and an API
+bearer does not render an authenticated Webapp session.
+
+Merge `deploy/tailscale/hermes-core.hujson` into the live policy, replace its
+placeholders, and run the admin editor's tests against the complete policy.
+The fragment grants `tcp:8443` and `tcp:8444` to the owner and asserts a
+non-owner denial on both. Tailscale policies are additive: audit `grants` and
+legacy `acls` for a surviving broad allow. Never use `tailscale funnel` for
+either port. Prove the denial from a non-owner identity or tagged device, and
+from the LAN (`http://<pi-lan-ip>:9120/` and `:8642` must fail; `ss -ltn` on the
+Pi must show only `127.0.0.1`). Full steps and evidence format:
+[hermes-access.md](runbooks/hermes-access.md).
+
+#### Preserve the T-03 Webapp behavior
+
+The checker requires the three `HERMES_DASHBOARD_BASIC_AUTH_*` mappings, a
+`CLANKA_CORE_WEBAPP_PUBLIC_URL` mapping and
+`HERMES_DASHBOARD_FILES_ROOT=/workspace`. Keep
+`CLANKA_CORE_WEBAPP_PUBLIC_URL` set to the exact `https://...:8443` origin so
+the WebSocket ticket and origin match, and keep the Files panel rooted at the
+workspace so the durable home (sessions, memory, `.env`) stays outside it. The
+T-03 evidence records both behaviors; do not "simplify" either mapping away.
+
+#### Credentials
+
+The private backup and restore procedure is
+[hermes-credentials.md](runbooks/hermes-credentials.md). It covers the host
+`.env`, the durable `$HERMES_HOME/.env`, Spotify `auth.json`, the separate
+Soloist key, encrypted backup, ownership-safe restore, and rotation. The core
+container never inherits the legacy Compose env vars (`GITHUB_TOKEN`,
+`NTFY_TOKEN`, `SPOTIFY_CLIENT_ID`, or `OPENROUTER_API_KEY`) from the host
+`.env`; the `CLANKA_*` opt-ins are the only Compose input path, and
+`core/provision.py` writes the core-scoped durable keys (including `NTFY_TOKEN`
+when `CLANKA_NTFY_ENABLED` is enabled with `CLANKA_NTFY_TOPIC` and a non-empty
+`CLANKA_NTFY_TOKEN`) into `$HERMES_HOME/.env`.
+
+### Hermes cutover preparation (T-06 Stage A)
+
+Stage A replaces the operator workflows that depended on the legacy Dashboard
+without deleting the legacy stack. The live Pi cutover, hands-on audio checks,
+tailnet ACL changes and legacy deletion remain gated for T-06b.
+
+#### Post-deploy smoke
+
+`make smoke` (or `scripts/smoke.sh`) checks the loopback core:
+
+- `CLANKA_CORE_API_KEY` is required. A missing or empty key fails non-zero; a
+  missing legacy `ASSISTANT_DASHBOARD_OWNER` never skips the check.
+- It reads `CLANKA_CORE_API_PORT` (default 8642), `CLANKA_CORE_WEBAPP_PORT`
+  (default 9120) and the Webapp auth triad from the environment or
+  `SMOKE_ENV_FILE` (`$ROOT/.env`). The env file is parsed like Docker Compose:
+  single/double quotes, inline `#` comments, `export`, and `${VAR}`/`$VAR`
+  interpolation against earlier keys and the process environment.
+- `GET /health` must return 200. `GET /v1/models` without a bearer must return
+  401; with the bearer it must return 200 and a non-empty `data` list. The
+  bearer is passed through a mode-0600 header file and is never printed.
+- When the Webapp triad is configured, or `SMOKE_REQUIRE_WEBAPP=1` demands it,
+  `GET /api/status` must return 200 with `auth_required == true` and `"basic"`
+  in `auth_providers`.
+- `SMOKE_TIMEOUT`, `SMOKE_CORE_URL` and `SMOKE_WEBAPP_URL` tune the probe.
+
+#### Voice busy deferral
+
+The T-02 voice bridge serves a separate `GET /busy` endpoint returning
+`{"busy": bool, "reasons": [...]}`. Reasons come from live state: `speaking`
+(speaker floor), `listening` (microphone capture), `reply` (a voice reply turn
+in flight) and `music` (a matched Pulse stream, probed with a short timeout).
+Set `VOICE_BUSY_ADDR` (`127.0.0.1:${CLANKA_VOICE_BUSY_PORT:-8789}` in Compose)
+to enable it; empty disables it.
+
+Because both voice networks (`voice-models`, `core-voice`) are `internal: true`,
+`voice` publishes zero host ports. `scripts/deploy-watch.sh` queries the running
+container's loopback `/busy` listener via `docker exec`, `/mcp` stays private on
+`:8788` over `core-voice`, and `scripts/check-compose.sh` rejects any host
+`ports:` entry on `voice` or any non-loopback `VOICE_BUSY_ADDR`.
+
+When `DEPLOY_WATCH_BUSY_URL` is unset, `scripts/deploy-watch.sh` probes a
+running `voice` container's loopback `/busy` endpoint via `docker exec` first
+and falls back to the legacy assistant (`ASSISTANT_HTTP_PORT`, default 8080)
+only when no running `voice` container answers. Both ports are read from the
+process environment, or from `$ROOT/.env` when unset there, so the watcher
+uses the same ports Compose does. An explicitly empty `DEPLOY_WATCH_BUSY_URL`
+disables the wait, and an explicit URL still overrides both. Past
+`DEPLOY_WATCH_MAX_DEFER` minutes the deploy proceeds with a warning.
+
+#### Backup and restore
+
+```sh
+make backup                                   # hermes-home, mode 0600
+make backup INCLUDE_LEGACY=1                  # plus the three legacy volumes
+AGE_RECIPIENT=age1... make backup             # encrypted .tar.gz.age
+scripts/backup.sh --restore <archive> --volume hermes-home
+```
+
+The script resolves the Compose project (or takes `--project`), holds the same
+deploy flock as `scripts/deploy.sh`, stops `core` around the snapshot unless
+`--no-stop` is passed, mounts the source volume read-only, verifies the archive
+lists cleanly, and restarts `core`. A backup refuses when any container on the
+host, including one from another Compose project, holds a read-write mount of
+the target volume (even with `--no-stop`); a read-only reader such as Pocket
+TTS on `assistant-voices:ro` is allowed. A restore refuses while `core` runs
+and while any host container still mounts the volume, read-only included.
+
+The restore swap is atomic. The archive is extracted into a unique staging
+directory beside `/data`, every existing entry is parked in a unique sibling
+directory, and the staged tree is moved in; if extraction, ownership or either
+move phase fails, the parked originals are moved back before the container
+exits non-zero. A leftover `.clanka-prev.*` directory from an interrupted
+restore fails a retry closed instead of being deleted, so the parked originals
+stay recoverable. A successful restore replaces the whole volume, so stale
+files that were not in the archive are removed. Ownership follows the volume
+generation: Hermes volumes are `10000:10000` with `/data/.env` mode 0600, while
+legacy `assistant-data`, `assistant-voices` and `assistant-samples` volumes use
+`ASSISTANT_UID:ASSISTANT_GID` (default `1000:1000`, read from the environment
+or `$ROOT/.env`) and keep `/data/assistant.db` mode 0600. Legacy volumes are
+optional read-only backup inputs and are never mutated by a backup.
+
+#### Disposable rehearsal
+
+`make t06-rehearsal` runs `scripts/tests/t06_rehearsal_test.sh` with a fresh
+Compose project, synthetic credentials and random loopback ports. It proves:
+
+1. the real core passes `scripts/smoke.sh`, and fails with a bad key, a missing
+   key or a stopped container;
+2. `scripts/backup.sh` snapshots a marker and the durable `.env`, the volume is
+   wiped, restore brings both back with mode `0600` / `10000:10000`, and smoke
+   still passes;
+3. legacy volumes are readable through a read-only mount and are byte-identical
+   after `--include-legacy`, and a two-revision `--no-build` rollback
+   (A → B → A) keeps `hermes-home` and every legacy volume intact.
+
+Every container, network, volume and rehearsal image is removed on exit. It
+never touches the Pi, tailnet, real credentials or real volumes.
+
+**Gated for T-06b:** the controlled Pi deploy, real microphone/speaker and
+Funnel checks, live tailnet policy changes, real integrations, and deletion of
+the legacy services, models, demos and ADRs 0001–0008.
+
 ### Shipping a Dashboard UI-only change
+
+
 
 The UI and the API ship separately (ADR
 [0007](adr/0007-the-ui-is-a-versioned-artifact.md)). A page fix does not need a
@@ -444,8 +906,8 @@ from the Pi. See **Notifications** in the [main guide](guides/README.md) for
 the security
 caveat and the self-hosted token steps.
 
-The Health page shows the seven current Compose services (`embed`, `assistant`,
-`wakeword`, `stt`, `tts`, `web-search`, `soloist`), the resolved location,
+The Health page shows the seven legacy services it checks (`embed`,
+`assistant`, `wakeword`, `stt`, `tts`, `web-search`, `soloist`), the resolved location,
 each Tool module that declares a health check, and the two Spotify grants
 separately. `embed` and `web-search` are checked over HTTP `/healthz`; the wakeword
 Compose row performs a fresh `describe` of the service each refresh (the row
@@ -458,6 +920,10 @@ expired build is a failure. One refresh is bounded by
 out. These are endpoint/status checks, not Docker's container health field.
 
 ### Audio and the Echo Dot
+
+During the Hermes migration, use the [voice staging procedure](voice.md) to
+move the microphone and speaker from the legacy assistant to the voice bridge
+and back within the deployed Compose project.
 
 - [ ] Install the host audio stack (PipeWire with its PulseAudio-compatible
       socket, plus Bluetooth support). Package names differ between Pi OS
@@ -620,16 +1086,24 @@ without the other.
       survives container restarts and image rebuilds. `assistant` is its only
       mounter. It holds settings overrides and unencrypted secrets (API keys,
       tokens) in a file mode 0600; treat a backup like the secrets it contains.
-- [ ] Back up and restore the database. `make backup OWNER=<your-tailnet-login>`
-      downloads an authenticated copy of the live SQLite file to `backups/`
-      (`POST /api/ui/backup`; owner-only and same-origin). The backup is
-      published with mode 0600 after the download succeeds. It contains the
-      secrets table, so keep it in a private location. To restore, stop the assistant
-      (`docker compose stop assistant`), replace `assistant-data/assistant.db`
-      (and its `-wal`/`-shm` siblings if present) with the backup on the same
-      volume, start it (`docker compose start assistant`) and check the migration
-      log in `docker compose logs assistant` for a clean startup and no failed
-      migrations.
+- [ ] Back up the Hermes core's durable volume. `make backup` runs
+      `scripts/backup.sh`: it stops `core` for a consistent snapshot, writes a
+      `backups/hermes-home-<UTC>.tar.gz` archive with mode 0600, verifies that
+      it lists cleanly, and starts `core` again. `--include-legacy` (or
+      `make backup INCLUDE_LEGACY=1`) also snapshots the existing
+      `assistant-data`, `assistant-voices` and `assistant-samples` volumes
+      read-only; legacy volumes are never mutated or deleted. Set
+      `AGE_RECIPIENT=age1...` to write a `.tar.gz.age` archive instead. Restore
+      with `scripts/backup.sh --restore <archive> --volume hermes-home` while
+      `core` is stopped; extraction is chowned to `10000:10000` and
+      `/data/.env` is forced to mode 0600. The archive contains the durable
+      `.env`, so treat it like the secrets it holds. The legacy database and
+      wake recordings stay in their own volumes for rollback and are not
+      imported. To restore one of them, stop `assistant` and run
+      `scripts/backup.sh --restore <archive> --volume assistant-data` (legacy
+      volumes use `ASSISTANT_UID:ASSISTANT_GID`, default `1000:1000`), then
+      start it and check the migration log in `docker compose logs assistant`
+      for a clean startup.
 - [ ] The `web-search` (SearXNG) service is internal-only: Compose publishes no
       host port for it, runs no valkey and keeps no data volume. It reads
       `searxng/config/settings.yml` (JSON output, limiter off, three engines,
@@ -694,8 +1168,12 @@ without the other.
 
 Every service is tagged `clanka/<service>:<short SHA>`. A deploy builds the
 current SHA; a rollback checks out an older commit and reuses the images built
-for it, so the matching model weights come back too. Nothing pulls over the
-internet at deploy time except base images that Docker has not cached yet.
+for it, so the matching model weights come back too. The rollback path runs the
+historical `clanka/<service>:<sha>` images directly: it clears every
+`CLANKA_TAG_*` variable and never creates or retags a content-key image, so a
+rollback cannot silently run (or overwrite) another commit's key tag. Nothing
+pulls over the internet at deploy time except base images that Docker has not
+cached yet.
 
 ## Image retention and disk space
 
@@ -779,14 +1257,15 @@ recognises `snapshot_download`, `hf_hub_download`, `from_pretrained`,
 `SentenceTransformer(...)`, `RUN python prefetch.py`, `/models` and the
 download CLIs.
 
-The six-service stack remains as verified in #66. `make check` now reports OK
-for eight services. The seventh is the Soloist runtime image: it builds locally
-for this host and carries only shared libraries, because the proprietary binary
-is downloaded by `scripts/soloist-setup.sh` and mounted read-only at deploy
-time. It needs host networking and the host Pulse socket, so it is not run
-under `--network none`. The eighth is `dashboard-web`, the static Dashboard
-artifact: it serves files only and the assistant embeds the same build, so it
-runs healthy with `--network none`.
+The six-service baseline remains as verified in #66. `make check` reports OK
+for the current service set. The Soloist runtime image builds locally for this
+host and carries only shared libraries, because the proprietary binary is
+downloaded by `scripts/soloist-setup.sh` and mounted read-only at deploy time.
+It needs host networking and the host Pulse socket, so it is not run under
+`--network none`. `dashboard-web` is the static Dashboard artifact: it serves
+files only and the assistant embeds the same build, so it runs healthy with
+`--network none`. `core` wraps the digest-pinned Hermes image and is a normal
+hardened service with no exception.
 The ML images still start healthy with `--network none`. A
 code-only `stt` rebuild logs `RUN python prefetch.py` as **CACHED** and rebuilds
 only the app-code `COPY`; the same holds for `tts` (prefetch layer cached) and
@@ -812,6 +1291,11 @@ service in none of its three classification lists, so a new service has to
 choose a class on purpose. The checker is source-level and offline (it reads the
 flat compose layout without a Docker daemon), so `docker compose config` remains
 the schema and render check.
+
+`core` carries the additional T-05 sandbox rules: exactly its two named volumes,
+no host bind or host feature, loopback-only publications, the four core
+networks, uid `10000:10000`, a read-only root and its own credential allowlist.
+See [Hermes access and isolation](#hermes-access-and-isolation-t-05).
 
 `soloist` is out of scope for this block in #241. Host networking is not a
 Linux capability, so it is not a reason to keep capabilities; Soloist runs as
@@ -840,10 +1324,13 @@ service is a follow-up that needs a dev-box start check first.
 
 `assistant` bind-mounts the host's `/run/dbus/system_bus_socket` so the pinned
 Python Bleak helper can drive BlueZ through the host `bluetoothd`
-([ble-lights.md](ble-lights.md)). The mount is **not** scoped to Bluetooth, and
-`:ro` would not scope it either: a mounted AF_UNIX socket grants whatever the
-host D-Bus policy allows the container's UID. That covers BlueZ (adapter power
-and reset, agent registration) and can also cover systemd, logind,
+([ble-lights.md](ble-lights.md)). The staged T-04 `lights` service is the
+new-stack owner of the same mount; `scripts/check-compose.sh` reserves the bus
+for exactly `assistant` and `lights`, so no core, voice or model service can
+widen its host access by copy-paste. The mount is **not** scoped to Bluetooth,
+and `:ro` would not scope it either: a mounted AF_UNIX socket grants whatever
+the host D-Bus policy allows the container's UID. That covers BlueZ (adapter
+power and reset, agent registration) and can also cover systemd, logind,
 NetworkManager and other system services. The assistant is the one container
 that handles untrusted text, so this is its widest host interface. No path from
 model output or a fetched page to arbitrary command execution or an

@@ -1,0 +1,25 @@
+# Voice staging overlay (T-02). Use this file only while proving the Go voice
+# bridge on one host:
+#
+#   bash scripts/voice-staging.sh up
+#
+# The overlay moves the legacy assistant to the legacy profile, so it does not
+# start alongside the bridge. The staging script stops an already-running
+# assistant before bringing up voice.
+services:
+  # Legacy-only services. They are not audio owners, but keeping them out of
+  # the staging project makes the service list and the RAM picture honest.
+  assistant:
+    profiles: ["legacy"]
+  embed:
+    profiles: ["legacy"]
+  dashboard-web:
+    profiles: ["legacy"]
+  voice:
+    # This overlay is voice staging, so the bridge is always active here. The
+    # base file keeps it on the voice profile for the normal legacy stack.
+    profiles: !reset []
+  core:
+    depends_on:
+      voice:
+        condition: service_healthy

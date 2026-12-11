@@ -297,17 +297,24 @@ more false wakes; raise it if the assistant wakes on the TV or on "clank". The
 evaluation sweeps 0.3 to 0.7; pick from the table rather than guessing.
 
 `WAKEWORD_MODELS` is the comma-separated list of detectors the assistant asks
-for; the older `WAKEWORD_MODEL` still names one. `clanker` is the default here
-because it clears the bar that matters for a synthetic-only model:
-96.7% recall on a voice it never heard, no wake on ordinary speech, and 0.3
-false wakes per hour of background audio. `okay_nabu`, `hey_jarvis`,
+for; the older `WAKEWORD_MODEL` still names one. The house default is
+`clanker,yo_dipshit,bitchbot`, and each detector has its own threshold in
+`WAKEWORD_THRESHOLDS`. `clanker` clears the bar that matters for a synthetic-only
+model: 96.7% recall on a voice it never heard, no wake on ordinary speech, and
+0.3 false wakes per hour of background audio. `okay_nabu`, `hey_jarvis`,
 `hey_mycroft`, `hey_rhasspy` and `alexa` are still served from the upstream
 image and can be selected by name, so switching back is one variable. The
 detect request carries an explicit allowlist and a threshold map: a model that
 is not listed is never loaded for that stream, and a detection from any other
-name is ignored by the assistant. Two models work in one service and share the
-feature extractor, but their false wakes add up; keep the default to the one
-trained word unless the second is earning its keep.
+name is ignored by the assistant. Several models work in one service and share
+the feature extractor, but their false wakes add up; keep a model in the list
+only while it earns its keep.
+
+The `bitchbot` recipe trains on prefixed positives ("hey bitchbot", "okay
+bitchbot", "listen bitchbot", ...) so lead-in words do not hide the phrase, and
+puts `botbitch`, bare "bot"/"bitch" and reversals in the hard negatives. The
+older `botbitch` detector is kept in the tree but is no longer in the default
+allowlist; re-add it only if its cross-trigger on `bitchbot` is acceptable.
 
 ## Not verified here
 

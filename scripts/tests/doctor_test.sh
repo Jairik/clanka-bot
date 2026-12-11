@@ -172,6 +172,24 @@ serve)
 	*) echo "stub tailscale serve $sub" ;;
 	esac
 	;;
+funnel)
+	sub="${1:-}"
+	shift || true
+	case "$sub" in
+	status)
+		if [[ -f "$dir/tailscale-funnel-fail" ]]; then
+			echo "status unavailable" >&2
+			exit 1
+		fi
+		if [[ -f "$dir/tailscale-funnel" ]]; then
+			cat "$dir/tailscale-funnel"
+		else
+			echo "No funnel routes configured"
+		fi
+		;;
+	*) echo "stub tailscale funnel $sub" ;;
+	esac
+	;;
 *) echo "stub tailscale $cmd" ;;
 esac
 EOF
@@ -237,10 +255,11 @@ new_scenario() {
 new_repo() {
 	local repo
 	repo="$(mktemp -d "$TMP/repo.XXXXXX")"
-	mkdir -p "$repo/scripts"
+	mkdir -p "$repo/scripts/lib"
 	cp "$DOCTOR_SRC" "$repo/scripts/doctor.sh"
 	cp "$MAKE_SRC" "$repo/Makefile"
 	cp "$REPO_ROOT/scripts/prune-images.sh" "$repo/scripts/prune-images.sh"
+	cp "$REPO_ROOT/scripts/lib/dotenv.sh" "$repo/scripts/lib/dotenv.sh"
 	chmod +x "$repo/scripts/doctor.sh" "$repo/scripts/prune-images.sh"
 
 	git -C "$repo" init -q -b main
@@ -257,11 +276,16 @@ new_repo() {
 setup_passing_fixture() {
 	local repo=$1
 
-	# .env file with owner
-	cat >"$repo/.env" <<'EOF'
-ASSISTANT_UID=1000
-ASSISTANT_GID=1000
+	# .env file with owner and the Hermes core inputs
+	cat >"$repo/.env" <<EOF
+ASSISTANT_UID=$(/usr/bin/id -u)
+ASSISTANT_GID=$(/usr/bin/id -g)
 ASSISTANT_DASHBOARD_OWNER=operator@example.ts.net
+CLANKA_CORE_API_KEY=synthetic-core-api-key
+OPENCODE_GO_API_KEY=synthetic-provider-key
+CLANKA_CORE_WEBAPP_USERNAME=owner
+CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
+CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
 EOF
 
 	# Pulse socket and cookie
@@ -373,10 +397,15 @@ new_scenario
 REPO="$(new_repo)"
 setup_passing_fixture "$REPO"
 RUN_USER="$SCENARIO/run_user"
-cat >"$REPO/.env" <<'EOF'
-ASSISTANT_UID=1000
-ASSISTANT_GID=1000
+cat >"$REPO/.env" <<EOF
+ASSISTANT_UID=$(/usr/bin/id -u)
+ASSISTANT_GID=$(/usr/bin/id -g)
 ASSISTANT_DASHBOARD_OWNER=
+CLANKA_CORE_API_KEY=synthetic-core-api-key
+OPENCODE_GO_API_KEY=synthetic-provider-key
+CLANKA_CORE_WEBAPP_USERNAME=owner
+CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
+CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
 EOF
 run_doctor "$REPO" \
 	XDG_RUNTIME_DIR="$RUN_USER" \
@@ -392,9 +421,14 @@ setup_passing_fixture "$REPO"
 RUN_USER="$SCENARIO/run_user"
 SECRET_OWNER="super_secret_owner_12345@domain.example"
 cat >"$REPO/.env" <<EOF
-ASSISTANT_UID=1000
-ASSISTANT_GID=1000
+ASSISTANT_UID=$(/usr/bin/id -u)
+ASSISTANT_GID=$(/usr/bin/id -g)
 ASSISTANT_DASHBOARD_OWNER=$SECRET_OWNER
+CLANKA_CORE_API_KEY=synthetic-core-api-key
+OPENCODE_GO_API_KEY=synthetic-provider-key
+CLANKA_CORE_WEBAPP_USERNAME=owner
+CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
+CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
 EOF
 run_doctor "$REPO" \
 	XDG_RUNTIME_DIR="$RUN_USER" \
@@ -423,13 +457,13 @@ new_scenario
 REPO="$(new_repo)"
 setup_passing_fixture "$REPO"
 RUN_USER="$SCENARIO/run_user"
-echo "1001:1001" >"$SCENARIO/stat-override"
+echo "9999:9999" >"$SCENARIO/stat-override"
 run_doctor "$REPO" \
 	XDG_RUNTIME_DIR="$RUN_USER" \
 	HOME="$SCENARIO/home" \
 	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
 assert_nonzero "check 3: stat mismatch exits non-zero"
-assert_out_contains "check 3: prints exact stat mismatch" "stat mismatch: $RUN_USER/pulse/native is owned by 1001:1001, expected 1000:1000"
+assert_out_contains "check 3: prints exact stat mismatch" "stat mismatch: $RUN_USER/pulse/native is owned by 9999:9999, expected $(/usr/bin/id -u):$(/usr/bin/id -g)"
 
 # Check passes with non-1000 UID when configuration matches.
 new_scenario
@@ -440,6 +474,11 @@ cat >"$REPO/.env" <<'EOF'
 ASSISTANT_UID=1005
 ASSISTANT_GID=1005
 ASSISTANT_DASHBOARD_OWNER=user@example.ts.net
+CLANKA_CORE_API_KEY=synthetic-core-api-key
+OPENCODE_GO_API_KEY=synthetic-provider-key
+CLANKA_CORE_WEBAPP_USERNAME=owner
+CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
+CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
 EOF
 echo "1005" >"$SCENARIO/id-u"
 echo "1005" >"$SCENARIO/id-g"
@@ -675,8 +714,132 @@ run_doctor "$REPO" \
 	HOME="$SCENARIO/home" \
 	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
 assert_status 0 "check 10: missing mapping warns"
-assert_out_contains "check 10: warns on missing mapping" "10. tailscale serve mapping: warn: no tailscale serve mapping for port 8082 found"
-assert_out_contains "check 10: suggests serve fix" "fix: tailscale serve --bg 8082"
+assert_out_contains "check 10: warns on missing mapping" "no tailscale serve mapping for the Hermes Webapp (8443 -> 9120) or the legacy Dashboard (8082) found"
+assert_out_contains "check 10: suggests the Webapp serve fix" "tailscale serve --bg --https=8443 http://127.0.0.1:9120"
+
+# Check passes when the Hermes Webapp route is mapped.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+cat >"$SCENARIO/tailscale-status" <<'EOF'
+https://clanka.example.ts.net:8443 (tailnet only)
+|-- / proxy http://127.0.0.1:9120
+EOF
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_status 0 "check 10: Webapp serve mapping passes"
+assert_out_contains "check 10: names the Webapp route" "Hermes Webapp 8443 -> 127.0.0.1:9120"
+
+# Check fails when Tailscale Funnel publishes a route publicly.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+cat >"$SCENARIO/tailscale-funnel" <<'EOF'
+https://clanka.example.ts.net (Funnel on)
+|-- / proxy http://127.0.0.1:8082
+EOF
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_nonzero "check 10: enabled Funnel fails"
+assert_out_contains "check 10: Funnel is named" "tailscale Funnel is enabled"
+assert_out_contains "check 10: Funnel has a fix" "tailscale funnel --bg off"
+
+# The negative Funnel status is not a failure.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+echo "Funnel is not enabled on this node" >"$SCENARIO/tailscale-funnel"
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_status 0 "check 10: a disabled Funnel still passes"
+assert_out_contains "check 10: legacy mapping still passes" "legacy Dashboard 8082 mapped"
+
+# Check warns when tailscale funnel status fails instead of assuming Funnel is off.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+: >"$SCENARIO/tailscale-funnel-fail"
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_status 0 "check 10: unreadable funnel status warns rather than failing hard"
+assert_out_contains "check 10: warns on funnel status error" "could not read tailscale funnel status"
+
+# Check warns when 8443 and 9120 belong to unrelated Serve routes.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+cat >"$SCENARIO/tailscale-status" <<'EOF'
+https://clanka.example.ts.net:8443 (tailnet only)
+|-- / proxy http://127.0.0.1:1234
+https://clanka.example.ts.net:9443 (tailnet only)
+|-- / proxy http://127.0.0.1:9120
+EOF
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_status 0 "check 10: split 8443 and 9120 routes warn"
+assert_out_contains "check 10: split routes are not accepted as Webapp" "no tailscale serve mapping for the Hermes Webapp (8443 -> 9120)"
+
+# Check 11 fails for each missing or empty Hermes core input without echoing values.
+for key in CLANKA_CORE_API_KEY OPENCODE_GO_API_KEY CLANKA_CORE_WEBAPP_USERNAME \
+	CLANKA_CORE_WEBAPP_PASSWORD CLANKA_CORE_WEBAPP_SECRET; do
+	new_scenario
+	REPO="$(new_repo)"
+	setup_passing_fixture "$REPO"
+	RUN_USER="$SCENARIO/run_user"
+	grep -v "^${key}=" "$REPO/.env" >"$REPO/.env.tmp"
+	mv "$REPO/.env.tmp" "$REPO/.env"
+	run_doctor "$REPO" \
+		XDG_RUNTIME_DIR="$RUN_USER" \
+		HOME="$SCENARIO/home" \
+		DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+	assert_nonzero "check 11: missing $key fails"
+	assert_out_contains "check 11: names the missing $key" "missing or empty: $key"
+	assert_out_not_contains "check 11: redacts the core key value" "synthetic-core-api-key"
+	assert_out_not_contains "check 11: redacts the provider key value" "synthetic-provider-key"
+	assert_out_not_contains "check 11: redacts the Webapp password" "synthetic-webapp-password"
+done
+
+# An empty value is treated as missing.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+sed -i 's/^CLANKA_CORE_API_KEY=.*/CLANKA_CORE_API_KEY=/' "$REPO/.env"
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_nonzero "check 11: empty core key fails"
+assert_out_contains "check 11: names the empty core key" "missing or empty: CLANKA_CORE_API_KEY"
+
+# A quoted-empty value followed by an inline comment is empty, not the literal
+# text `"" # ...` that the old cut/tr -d parser produced.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+sed -i 's/^OPENCODE_GO_API_KEY=.*/OPENCODE_GO_API_KEY="" # intentionally empty/' "$REPO/.env"
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_nonzero "check 11: quoted-empty value with a comment fails"
+assert_out_contains "check 11: names the quoted-empty provider key" "missing or empty: OPENCODE_GO_API_KEY"
 
 # Clean dev box passes all checks and exits 0.
 new_scenario
@@ -699,6 +862,7 @@ assert_out_contains "check 7 ok" "7. soloist receiver: ok"
 assert_out_contains "check 8 ok" "8. d-bus system bus socket: ok"
 assert_out_contains "check 9 ok" "9. git status and branch: ok"
 assert_out_contains "check 10 ok" "10. tailscale serve mapping: ok"
+assert_out_contains "check 11 ok" "11. hermes core .env: ok"
 
 if ((FAIL > 0)); then
 	printf '\n%d test(s) failed, %d passed\n' "$FAIL" "$PASS" >&2

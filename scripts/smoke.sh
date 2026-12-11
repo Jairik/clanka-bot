@@ -1,112 +1,191 @@
 #!/usr/bin/env bash
-# POST the post-deploy smoke endpoint to prove the assistant pipeline answers.
-# Exercises routing and Tool execution with no model call and no audio playback.
+# Post-deploy smoke check for the Hermes core and (when configured) the stock
+# Webapp. It proves the API is reachable, fails closed without its bearer, and
+# answers a model listing with the configured key. No model call is made and
+# the key is never printed.
 #
 #   scripts/smoke.sh
 #
-# Environment:
-#   ASSISTANT_DASHBOARD_OWNER  owner login for Tailscale-User-Login (read from .env if unset)
-#   ASSISTANT_DASHBOARD_PORT   port on loopback (default 8082, read from .env if unset)
-#   SMOKE_URL                  full endpoint URL override (default: http://127.0.0.1:<port>/api/ui/smoke)
-#   SMOKE_TIMEOUT              curl max-time in seconds (default 10)
-#   SMOKE_ENV_FILE             path to .env file (default $ROOT/.env)
+# Environment (a value in the environment wins over the env file):
+#   CLANKA_CORE_API_KEY         required bearer for the core API
+#   CLANKA_CORE_API_PORT        loopback API port (default 8642)
+#   CLANKA_CORE_WEBAPP_PORT     loopback Webapp port (default 9120)
+#   CLANKA_CORE_WEBAPP_USERNAME Webapp sign-in user (auth triad)
+#   CLANKA_CORE_WEBAPP_PASSWORD Webapp sign-in password (auth triad)
+#   CLANKA_CORE_WEBAPP_SECRET   stable Webapp session secret (auth triad)
+#   SMOKE_REQUIRE_WEBAPP       1 makes the Webapp check mandatory
+#   SMOKE_CORE_URL              full API base URL override
+#   SMOKE_WEBAPP_URL            full Webapp base URL override
+#   SMOKE_TIMEOUT               curl max-time in seconds (default 10)
+#   SMOKE_ENV_FILE              path to the env file (default $ROOT/.env)
+#
+# The bearer is passed through a temporary mode-0600 header file, never on the
+# command line, so it cannot appear in process listings or logs.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ENV_FILE="${SMOKE_ENV_FILE:-$ROOT/.env}"
 
-owner="${ASSISTANT_DASHBOARD_OWNER:-}"
-if [[ -z "$owner" && -f "$ENV_FILE" ]]; then
-	owner="$(grep -E '^[[:space:]]*ASSISTANT_DASHBOARD_OWNER=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+# The shared Compose-compatible parser (quotes, inline comments and ${VAR}
+# interpolation), so a value here is the value Compose passes to the stack.
+[[ -f "$SCRIPT_DIR/lib/dotenv.sh" ]] ||
+	{ printf 'smoke: error: missing %s\n' "$SCRIPT_DIR/lib/dotenv.sh" >&2; exit 1; }
+# shellcheck source=scripts/lib/dotenv.sh
+. "$SCRIPT_DIR/lib/dotenv.sh"
+
+value() {
+	local key=$1 fallback=${2:-} current=""
+	if [[ -n "${!1+x}" ]]; then
+		current="${!1}"
+	else
+		current="$(dotenv_value "$ENV_FILE" "$key")"
+	fi
+	if [[ -n "$current" ]]; then
+		printf '%s' "$current"
+	else
+		printf '%s' "$fallback"
+	fi
+}
+
+die() {
+	printf 'smoke: error: %s\n' "$*" >&2
+	exit 1
+}
+
+api_key="$(value CLANKA_CORE_API_KEY)"
+if [[ -z "$api_key" ]]; then
+	die "CLANKA_CORE_API_KEY is empty; set it in the environment or $ENV_FILE (the key is required and is never printed)"
 fi
 
-if [[ -z "$owner" ]]; then
-	printf 'smoke: warning: ASSISTANT_DASHBOARD_OWNER is empty (Dashboard is off); skipping smoke turn\n' >&2
-	exit 0
-fi
-
-port="${ASSISTANT_DASHBOARD_PORT:-}"
-if [[ -z "$port" && -f "$ENV_FILE" ]]; then
-	port="$(grep -E '^[[:space:]]*ASSISTANT_DASHBOARD_PORT=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'\r " || true)"
-fi
-port="${port:-8082}"
-
-url="${SMOKE_URL:-http://127.0.0.1:${port}/api/ui/smoke}"
+api_port="$(value CLANKA_CORE_API_PORT 8642)"
+webapp_port="$(value CLANKA_CORE_WEBAPP_PORT 9120)"
 timeout="${SMOKE_TIMEOUT:-10}"
 
-tmp_body="$(mktemp "${TMPDIR:-/tmp}/smoke-body.XXXXXX")"
-trap 'rm -f "$tmp_body"' EXIT
+core_url="${SMOKE_CORE_URL:-http://127.0.0.1:${api_port}}"
+webapp_url="${SMOKE_WEBAPP_URL:-http://127.0.0.1:${webapp_port}}"
+core_url="${core_url%/}"
+webapp_url="${webapp_url%/}"
 
-http_code=""
-if ! http_code="$(curl -sS -o "$tmp_body" -w '%{http_code}' \
-	--max-time "$timeout" \
-	-X POST \
-	-H "Tailscale-User-Login: $owner" \
-	-H "Sec-Fetch-Site: same-origin" \
-	-H "Accept: application/json" \
-	"$url" 2>&1)"; then
-	printf 'smoke: error: request to %s failed: %s\n' "$url" "$http_code" >&2
-	if [[ -s "$tmp_body" ]]; then
-		printf 'smoke: response body: %s\n' "$(<"$tmp_body")" >&2
+webapp_user="$(value CLANKA_CORE_WEBAPP_USERNAME)"
+webapp_password="$(value CLANKA_CORE_WEBAPP_PASSWORD)"
+webapp_secret="$(value CLANKA_CORE_WEBAPP_SECRET)"
+webapp_configured=0
+if [[ -n "$webapp_user" && -n "$webapp_password" && -n "$webapp_secret" ]]; then
+	webapp_configured=1
+fi
+require_webapp="${SMOKE_REQUIRE_WEBAPP:-0}"
+
+if [[ "$require_webapp" == "1" && "$webapp_configured" -ne 1 ]]; then
+	missing=()
+	for key in CLANKA_CORE_WEBAPP_USERNAME CLANKA_CORE_WEBAPP_PASSWORD CLANKA_CORE_WEBAPP_SECRET; do
+		[[ -n "$(value "$key")" ]] || missing+=("$key")
+	done
+	die "SMOKE_REQUIRE_WEBAPP=1 but the Webapp auth triad is incomplete: missing ${missing[*]}"
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/smoke.XXXXXX")"
+HEADER_FILE="$TMP_DIR/authorization"
+BODY_FILE="$TMP_DIR/body"
+ERR_FILE="$TMP_DIR/error"
+cleanup() {
+	rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+printf 'Authorization: Bearer %s\n' "$api_key" >"$HEADER_FILE"
+chmod 600 "$HEADER_FILE"
+
+HTTP_CODE=""
+CURL_ERROR=""
+
+# http_get URL OUTFILE [extra curl args...]
+http_get() {
+	local url=$1 out=$2
+	shift 2
+	: >"$out"
+	: >"$ERR_FILE"
+	if ! HTTP_CODE="$(curl -sS -o "$out" -w '%{http_code}' --max-time "$timeout" "$@" "$url" 2>"$ERR_FILE")"; then
+		CURL_ERROR="$(head -n 1 "$ERR_FILE" 2>/dev/null || true)"
+		return 1
 	fi
-	exit 1
-fi
+	return 0
+}
 
-if [[ "$http_code" != "200" ]]; then
-	printf 'smoke: error: unexpected HTTP status %s from %s\n' "$http_code" "$url" >&2
-	if [[ -s "$tmp_body" ]]; then
-		printf 'smoke: response body: %s\n' "$(<"$tmp_body")" >&2
-	fi
-	exit 1
+# 1. Health.
+if ! http_get "$core_url/health" "$BODY_FILE"; then
+	die "request to $core_url/health failed: ${CURL_ERROR:-network error}"
 fi
+[[ "$HTTP_CODE" == "200" ]] || die "GET $core_url/health returned HTTP $HTTP_CODE, want 200"
+printf 'smoke: ok core health (%s/health)\n' "$core_url"
 
-if ! command -v python3 >/dev/null 2>&1; then
-	printf 'smoke: error: python3 is required to validate the response\n' >&2
-	exit 1
+# 2. The API must reject model discovery without a bearer.
+if ! http_get "$core_url/v1/models" "$BODY_FILE"; then
+	die "request to $core_url/v1/models without a bearer failed: ${CURL_ERROR:-network error}"
 fi
+[[ "$HTTP_CODE" == "401" ]] ||
+	die "GET $core_url/v1/models without a bearer returned HTTP $HTTP_CODE, want 401 (auth is not fail-closed)"
+printf 'smoke: ok api auth is fail-closed (401 without bearer)\n'
 
-python3 -I - "$tmp_body" <<'PY'
+# 3. The configured bearer must return a real, non-empty model list.
+if ! http_get "$core_url/v1/models" "$BODY_FILE" -H "@$HEADER_FILE"; then
+	die "authenticated request to $core_url/v1/models failed: ${CURL_ERROR:-network error}"
+fi
+[[ "$HTTP_CODE" == "200" ]] || die "GET $core_url/v1/models with the bearer returned HTTP $HTTP_CODE, want 200"
+command -v python3 >/dev/null 2>&1 || die "python3 is required to validate the models response"
+
+model_count="$(python3 -I - "$BODY_FILE" <<'PY'
 import json
 import sys
 
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    raw = f.read()
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception as e:
+    sys.stderr.write(f"smoke: invalid JSON model list: {e}\n")
+    sys.exit(1)
+
+models = data.get("data") if isinstance(data, dict) else None
+if not isinstance(models, list) or not models:
+    sys.stderr.write("smoke: /v1/models returned no data list\n")
+    sys.exit(1)
+print(len(models))
+PY
+)" || die "GET $core_url/v1/models did not return a valid non-empty data list"
+printf 'smoke: ok api models (%s model(s) with bearer)\n' "$model_count"
+
+# 4. The Webapp sign-in surface when configured (or explicitly required).
+if [[ "$webapp_configured" -eq 1 ]]; then
+	if ! http_get "$webapp_url/api/status" "$BODY_FILE"; then
+		die "request to $webapp_url/api/status failed: ${CURL_ERROR:-network error}"
+	fi
+	[[ "$HTTP_CODE" == "200" ]] || die "GET $webapp_url/api/status returned HTTP $HTTP_CODE, want 200"
+	python3 -I - "$BODY_FILE" <<'PY' || die "Webapp auth status is not fail-closed"
+import json
+import sys
 
 try:
-    data = json.loads(raw)
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        status = json.load(f)
 except Exception as e:
-    sys.stderr.write(f"smoke: error: invalid JSON response: {e}\nresponse body: {raw}\n")
+    sys.stderr.write(f"smoke: invalid Webapp status JSON: {e}\n")
     sys.exit(1)
 
-route = data.get("route", "")
-tool = data.get("tool", "")
-reply = data.get("reply", "")
-stages = data.get("stages", {}) or {}
-routing_ms = stages.get("routing_ms", 0)
-tool_ms = stages.get("tool_ms", 0)
-
-# The owner may have a Control phrase for the same read-only clock Tool.
-if route not in {"fast_path", "control_phrase"}:
-    msg = f"smoke: error: expected a clock route (fast_path or control_phrase), got {route!r}"
-    if route == "agent_path":
-        msg += " (pipeline fell through to agent; embed service may be stopped)"
-    sys.stderr.write(f"{msg}; tool={tool!r} reply={reply!r}\nresponse body: {raw}\n")
+if not isinstance(status, dict):
+    sys.stderr.write("smoke: Webapp status is not an object\n")
     sys.exit(1)
-
-if tool != "time.now":
-    sys.stderr.write(
-        f"smoke: error: expected tool 'time.now', got {tool!r} (tool may be disabled); reply={reply!r}\n"
-        f"response body: {raw}\n"
-    )
+if status.get("auth_required") is not True:
+    sys.stderr.write("smoke: Webapp did not report auth_required=true\n")
     sys.exit(1)
-
-if not str(reply).strip():
-    sys.stderr.write(
-        f"smoke: error: reply is empty; route={route!r} tool={tool!r}\n"
-        f"response body: {raw}\n"
-    )
+providers = status.get("auth_providers")
+if not isinstance(providers, list) or "basic" not in providers:
+    sys.stderr.write('smoke: Webapp did not report the "basic" auth provider\n')
     sys.exit(1)
-
-print(f"smoke: ok route={route} tool={tool} routing={routing_ms}ms tool={tool_ms}ms reply={reply}")
 PY
+	printf 'smoke: ok webapp auth (auth_required=true, basic)\n'
+elif [[ "$require_webapp" == "1" ]]; then
+	die "SMOKE_REQUIRE_WEBAPP=1 but the Webapp auth triad is not configured"
+else
+	printf 'smoke: note: Webapp auth triad is not configured; skipping the Webapp check (set SMOKE_REQUIRE_WEBAPP=1 to require it)\n'
+fi
+
+printf 'smoke: ok\n'

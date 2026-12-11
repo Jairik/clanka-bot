@@ -1,0 +1,87 @@
+# clanka core: one persistent Hermes Agent for voice, Webapp and cron.
+#
+# Schema 57 is the v1.0.0 pin (see core/Dockerfile). Keep secrets out of this
+# file: credentials come from the private Compose .env. The entrypoint stores
+# the API and OpenCode Go keys in the durable $HERMES_HOME/.env.
+_config_version: 57
+
+model:
+  # OpenCode Go serves DeepSeek V4.1 Flash with 0-day request retention under a
+  # ZDR agreement renewed monthly (valid through 2026-12-31 at the time of the
+  # pin; re-check the Privacy table before moving the pin). See core/README.md.
+  provider: opencode-go
+  default: deepseek-v4.1-flash
+
+# Every side task stays on the same zero-retention provider. Leaving these on
+# "auto" would let Hermes pick OpenRouter or another keyed provider if one is
+# ever added to the container; pinning them here keeps the boundary explicit.
+auxiliary:
+  vision:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  web_extract:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  tts_audio_tags:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  title_generation:
+    enabled: true
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  session_search:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  compression:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+  background_review:
+    enabled: true
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+
+# No cross-provider failover. A failure stays visible on the same zero-retention
+# route instead of silently moving a transcript to a provider with retention.
+fallback_providers: []
+
+web:
+  # The self-hosted web-search service. The keyless vendor ring and its one-shot
+  # rescue are both off: with no other backend key in the container, web_search
+  # can only reach SearXNG. web_extract has no configured backend and stays
+  # unavailable rather than falling through to a hosted vendor.
+  search_backend: "searxng"
+  keyless_fallback: false
+  keyless_rescue: false
+
+terminal:
+  # The container is the sandbox (ADR-0009). cwd is the separate workspace
+  # volume; HERMES_WRITE_SAFE_ROOT=/workspace bounds file writes. Reads and
+  # the terminal are not path-confined, so the container holds no host paths,
+  # Docker socket, D-Bus, Pulse socket or unrelated secrets.
+  backend: "local"
+  cwd: "/workspace"
+  timeout: 180
+
+display:
+  # A browser prompt during voice playback gets its own queued admission.
+  busy_input_mode: queue
+
+webapp:
+  # The stock Webapp, served by this gateway on the loopback publication. A
+  # non-loopback host requires the basic-auth provider from the environment;
+  # without it the Webapp fails closed while the API and gateway keep running.
+  enabled: true
+  host: "0.0.0.0"
+  port: 9120
+  # Browser-facing URL for the staged Tailscale Serve route, for example
+  # https://pi.tailnet-name.ts.net:8443. The entrypoint sets this from
+  # a nonempty CLANKA_CORE_WEBAPP_PUBLIC_URL on boot.
+  public_url: ""
+
+gateway:
+  api_server:
+    # The OpenAI-compatible surface used by the voice bridge and external
+    # clients. The key is materialized into the durable .env, never here.
+    enabled: true
+    host: "0.0.0.0"
+    port: 8642

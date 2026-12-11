@@ -63,14 +63,33 @@ compose)
 		esac
 		;;
 	ps)
-		if [[ "${1:-}" == "-q" ]]; then
-			if grep -qxF "${2:-}" "$dir/containers" 2>/dev/null; then
-				echo "cid-${2:-}"
-			fi
-		elif [[ "${1:-}" == "--services" ]]; then
+		while [[ "${1:-}" == "--status" ]]; do
+			shift 2
+		done
+		all=0
+		quiet=0
+		services=0
+		svc=""
+		for arg in "$@"; do
+			case "$arg" in
+			-a | --all) all=1 ;;
+			-q) quiet=1 ;;
+			--services) services=1 ;;
+			-*) ;;
+			*) svc="$arg" ;;
+			esac
+		done
+		if [[ "$services" -eq 1 ]]; then
 			# Only running, defined services: `docker compose ps --services`
 			# drops orphans and profiled services whose profile is inactive.
 			grep -xF -f "$dir/services" "$dir/containers" 2>/dev/null || true
+		elif [[ "$quiet" -eq 1 && -n "$svc" ]]; then
+			if [[ "$svc" == "voice" && -f "$dir/voice-running" ]]; then
+				echo "cid-voice"
+			elif grep -qxF "$svc" "$dir/containers" 2>/dev/null ||
+				{ [[ "$all" -eq 1 ]] && grep -qxF "$svc" "$dir/all-containers" 2>/dev/null; }; then
+				echo "cid-$svc"
+			fi
 		else
 			echo "stub compose ps"
 		fi
@@ -86,7 +105,44 @@ compose)
 	*) echo "stub compose $sub" ;;
 	esac
 	;;
-inspect) echo healthy ;;
+exec)
+	printf 'docker-exec %s\n' "$*" >>"$dir/exec-calls"
+	if [[ -f "$dir/voice-busy-body" ]]; then
+		cat "$dir/voice-busy-body"
+		exit 0
+	fi
+	exit 1
+	;;
+inspect)
+	if [[ "$*" == *".Config.Env"* && -f "$dir/voice-env" ]]; then
+		cat "$dir/voice-env"
+		exit 0
+	fi
+	echo healthy
+	;;
+ps)
+	svc=""
+	fmt=""
+	for arg in "$@"; do
+		case "$arg" in
+		label=com.docker.compose.service=*) svc="${arg##*=}" ;;
+		*com.docker.compose.project*) fmt="project" ;;
+		*com.docker.compose.service*) fmt="service" ;;
+		esac
+	done
+	own_proj="${COMPOSE_PROJECT_NAME:-$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')}"
+	if [[ -n "$svc" ]]; then
+		if grep -qxF "$svc" "$dir/containers" 2>/dev/null; then
+			if [[ "$fmt" == "project" ]]; then
+				echo "$own_proj"
+			else
+				echo "$svc"
+			fi
+		fi
+	elif [[ "$fmt" == "service" ]]; then
+		cat "$dir/containers" 2>/dev/null || true
+	fi
+	;;
 *) echo "stub docker $cmd $*" ;;
 esac
 STUB
@@ -101,10 +157,17 @@ set -uo pipefail
 dir="${STUB_CURL_DIR:?STUB_CURL_DIR is required}"
 printf 'curl %s\n' "$*" >>"$dir/curl-calls"
 # The Assistant's busy probe: refused (curl exit 7) unless a case scripts it.
+# An unset DEPLOY_WATCH_BUSY_URL probes the voice bridge first, so the default
+# hosts are distinct fixtures and the legacy explicit URL keeps the old body.
 for last; do :; done
 if [[ "$last" == */busy ]]; then
-	[[ -f "$dir/busy-body" ]] || exit 7
-	cat "$dir/busy-body"
+	case "$last" in
+	*:8789/busy) body="$dir/voice-busy-body" ;;
+	*:8080/busy) body="$dir/assistant-busy-body" ;;
+	*) body="$dir/busy-body" ;;
+	esac
+	[[ -f "$body" ]] || exit 7
+	cat "$body"
 	exit 0
 fi
 if [[ -f "$dir/curl-fail" ]]; then
@@ -130,6 +193,8 @@ new_scenario() {
 	# Each scenario starts with the watcher's own default settle window; a test
 	# that cares sets WATCH_MIN_AGE before calling run_watch.
 	WATCH_MIN_AGE=""
+	WATCH_BUSY_URL="http://assistant.test/busy"
+	unset WATCH_VOICE_PORT
 	printf 'assistant\n' >"$SCENARIO/services"
 	printf 'assistant\n' >"$SCENARIO/containers"
 	printf 'clanka/assistant:test\n' >"$SCENARIO/images"
@@ -168,8 +233,9 @@ git_config() {
 new_repo() {
 	local repo remote
 	repo="$(mktemp -d "$TMP/repo.XXXXXX")"
-	mkdir -p "$repo/scripts"
+	mkdir -p "$repo/scripts/lib"
 	cp "$WATCH_SRC" "$repo/scripts/deploy-watch.sh"
+	cp "$REPO_ROOT/scripts/lib/dotenv.sh" "$repo/scripts/lib/dotenv.sh"
 	if [[ "${1:-}" == "stub-deploy" ]]; then
 		printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/deploy.sh"
 	else
@@ -177,7 +243,7 @@ new_repo() {
 	fi
 	cp "$REPO_ROOT/scripts/soloist-setup.sh" "$repo/scripts/soloist-setup.sh"
 	chmod +x "$repo/scripts/deploy-watch.sh" "$repo/scripts/deploy.sh"
-	printf 'exports/\n' >"$repo/.gitignore"
+	printf 'exports/\n.env\n' >"$repo/.gitignore"
 	cat >"$repo/docker-compose.yml" <<'YAML'
 services:
   assistant:
@@ -218,20 +284,30 @@ advance_origin() {
 run_watch() {
 	local repo=$1
 	shift
+	local busy_url="${WATCH_BUSY_URL-http://assistant.test/busy}"
 	OUT="$TMP/output.$$"
 	(
 		cd "$repo" || exit 99
-		STUB_DOCKER_DIR="$SCENARIO" \
-			STUB_CURL_DIR="$SCENARIO" \
-			PATH="$STUB_BIN:$PATH" \
-			DEPLOY_WATCH_LOCK="$SCENARIO/watch.lock" \
-			DEPLOY_WATCH_API="http://api.test" \
-			DEPLOY_WATCH_REPO="example/clanka-bot" \
-			DEPLOY_WATCH_MIN_AGE="${WATCH_MIN_AGE-}" \
-			DEPLOY_WATCH_BUSY_URL="http://assistant.test/busy" \
-			DEPLOY_HEALTH_TIMEOUT="${DEPLOY_HEALTH_TIMEOUT:-5}" \
-			DEPLOY_POLL_INTERVAL="0.1" \
-			bash scripts/deploy-watch.sh "$@"
+		export STUB_DOCKER_DIR="$SCENARIO"
+		export STUB_CURL_DIR="$SCENARIO"
+		export PATH="$STUB_BIN:$PATH"
+		export DEPLOY_WATCH_LOCK="$SCENARIO/watch.lock"
+		export DEPLOY_WATCH_API="http://api.test"
+		export DEPLOY_WATCH_REPO="example/clanka-bot"
+		export DEPLOY_WATCH_MIN_AGE="${WATCH_MIN_AGE-}"
+		export DEPLOY_HEALTH_TIMEOUT="${DEPLOY_HEALTH_TIMEOUT:-5}"
+		export DEPLOY_POLL_INTERVAL="0.1"
+		if [[ -n "${WATCH_VOICE_PORT+x}" ]]; then
+			export CLANKA_VOICE_BUSY_PORT="$WATCH_VOICE_PORT"
+		else
+			unset CLANKA_VOICE_BUSY_PORT
+		fi
+		if [[ "$busy_url" == "__UNSET__" ]]; then
+			unset DEPLOY_WATCH_BUSY_URL
+		else
+			export DEPLOY_WATCH_BUSY_URL="$busy_url"
+		fi
+		bash scripts/deploy-watch.sh "$@"
 	) >"$OUT" 2>&1
 	STATUS=$?
 }
@@ -261,6 +337,11 @@ assert_calls_contains() {
 	if grep -qF -- "$needle" "$SCENARIO/calls"; then pass; else fail "$desc: docker calls lack '$needle'"; fi
 }
 
+assert_calls_not_contains() {
+	local desc=$1 needle=$2
+	if grep -qF -- "$needle" "$SCENARIO/calls"; then fail "$desc: docker calls unexpectedly contain '$needle'"; else pass; fi
+}
+
 assert_calls_empty() {
 	local desc=$1
 	if [[ ! -s "$SCENARIO/calls" ]]; then pass; else fail "$desc: docker was called: $(tr '\n' ';' <"$SCENARIO/calls")"; fi
@@ -279,6 +360,11 @@ assert_env_contains() {
 assert_curl_contains() {
 	local desc=$1 needle=$2
 	if grep -qF -- "$needle" "$SCENARIO/curl-calls"; then pass; else fail "$desc: curl calls lack '$needle'"; fi
+}
+
+assert_curl_not_contains() {
+	local desc=$1 needle=$2
+	if grep -qF -- "$needle" "$SCENARIO/curl-calls"; then fail "$desc: curl calls unexpectedly contain '$needle'"; else pass; fi
 }
 
 test_help() {
@@ -667,7 +753,7 @@ test_busy_assistant_defers_the_deploy() {
 	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/busy-body"
 	run_watch "$repo"
 	assert_status 0 "a busy assistant is not an error"
-	assert_out_contains "the deferral names the reason" "assistant is busy (music); deferring $short"
+	assert_out_contains "the deferral names the reason" "audio owner is busy (music); deferring $short"
 	assert_calls_empty "a busy assistant is never restarted"
 	if [[ "$(git -C "$repo" rev-parse HEAD)" != "$NEW_SHA" ]]; then pass; else fail "a deferred deploy leaves HEAD alone"; fi
 }
@@ -682,6 +768,152 @@ test_idle_assistant_deploys() {
 	assert_status 0 "an idle assistant deploys"
 	assert_curl_contains "the watcher asked whether the assistant is busy" "http://assistant.test/busy"
 	assert_calls_contains "an idle assistant is restarted" "docker compose up -d --no-build --remove-orphans"
+}
+
+test_voice_busy_probe_defers_by_default() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	WATCH_BUSY_URL="__UNSET__"
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["reply"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "a busy voice bridge is not an error"
+	assert_out_contains "the voice deferral names the reason" "audio owner is busy (reply); deferring $short"
+	grep -qF 'http://127.0.0.1:8789/busy' "$SCENARIO/exec-calls" && pass || fail "the running voice container is probed via docker exec"
+	assert_curl_not_contains "the legacy assistant is not probed when voice answers" "127.0.0.1:8080/busy"
+	assert_calls_not_contains "a busy voice bridge is never restarted" "docker compose up"
+}
+
+test_idle_voice_probe_deploys_without_legacy_probe() {
+	local repo
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	WATCH_BUSY_URL="__UNSET__"
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":false,"reasons":[]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "an idle voice bridge deploys"
+	grep -qF 'http://127.0.0.1:8789/busy' "$SCENARIO/exec-calls" && pass || fail "the running voice container was probed"
+	assert_curl_not_contains "the legacy fallback is not called" "127.0.0.1:8080/busy"
+	assert_calls_contains "an idle voice bridge is restarted" "docker compose up -d --no-build --remove-orphans"
+}
+
+test_voice_probe_unreachable_falls_back_to_assistant() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	WATCH_BUSY_URL="__UNSET__"
+	# No voice-running: falls back to curling the legacy assistant.
+	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/assistant-busy-body"
+	run_watch "$repo"
+	assert_status 0 "an unreachable voice probe is not an error"
+	assert_out_contains "the legacy deferral still works" "audio owner is busy (music); deferring $short"
+	assert_curl_contains "the legacy assistant was tried" "127.0.0.1:8080/busy"
+	assert_calls_not_contains "the legacy busy report defers the deploy" "docker compose up"
+}
+
+test_both_busy_probes_unreachable_deploys() {
+	local repo
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	WATCH_BUSY_URL="__UNSET__"
+	run_watch "$repo"
+	assert_status 0 "both probes unreachable is not an error"
+	assert_curl_contains "the legacy assistant was tried" "127.0.0.1:8080/busy"
+	assert_calls_contains "unknown busy state deploys" "docker compose up -d --no-build --remove-orphans"
+}
+
+test_voice_busy_port_can_be_overridden() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	WATCH_BUSY_URL="__UNSET__"
+	WATCH_VOICE_PORT=9999
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["speaking"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "an overridden voice busy port is not an error"
+	grep -qF 'http://127.0.0.1:9999/busy' "$SCENARIO/exec-calls" && pass || fail "the override port is used via docker exec"
+	assert_out_contains "the deferral still names the reason" "audio owner is busy (speaking); deferring $short"
+}
+
+test_voice_busy_port_is_read_from_the_env_file() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	printf 'CLANKA_VOICE_BUSY_PORT=9876\n' >"$repo/.env"
+	WATCH_BUSY_URL="__UNSET__"
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "a voice busy port from .env is not an error"
+	grep -qF 'http://127.0.0.1:9876/busy' "$SCENARIO/exec-calls" &&
+		pass || fail "the .env CLANKA_VOICE_BUSY_PORT was not honoured"
+	assert_out_contains "the .env deferral names the reason" "audio owner is busy (music); deferring $short"
+}
+
+test_process_environment_port_wins_over_the_env_file() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	printf 'CLANKA_VOICE_BUSY_PORT=9876\n' >"$repo/.env"
+	WATCH_BUSY_URL="__UNSET__"
+	WATCH_VOICE_PORT=9998
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["speaking"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "an exported busy port wins without an error"
+	if grep -qF 'http://127.0.0.1:9998/busy' "$SCENARIO/exec-calls"; then
+		pass
+	else
+		fail "the process-environment port must win over .env, like Compose"
+	fi
+	assert_out_contains "the deferral still names the reason" "audio owner is busy (speaking); deferring $short"
+}
+
+test_legacy_busy_port_is_read_from_the_env_file() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	printf 'ASSISTANT_HTTP_PORT=9090\n' >"$repo/.env"
+	WATCH_BUSY_URL="__UNSET__"
+	# No running voice container: the legacy fallback must use the .env port.
+	printf '{"busy":true,"reasons":["reply"]}\n' >"$SCENARIO/busy-body"
+	run_watch "$repo"
+	assert_status 0 "a legacy busy port from .env is not an error"
+	assert_curl_contains "the .env ASSISTANT_HTTP_PORT is used" "127.0.0.1:9090/busy"
+	assert_out_contains "the legacy .env deferral works" "audio owner is busy (reply); deferring $short"
+}
+
+test_explicit_empty_busy_url_disables_the_probe() {
+	local repo
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	WATCH_BUSY_URL=""
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/voice-busy-body"
+	printf '{"busy":true,"reasons":["music"]}\n' >"$SCENARIO/busy-body"
+	run_watch "$repo"
+	assert_status 0 "an explicitly disabled busy probe deploys"
+	[[ ! -s "$SCENARIO/exec-calls" ]] && pass || fail "a disabled probe never runs docker exec"
+	assert_curl_not_contains "the legacy assistant is not probed" "127.0.0.1:8080/busy"
+	assert_calls_contains "a disabled probe does not defer" "docker compose up -d --no-build --remove-orphans"
 }
 
 test_busy_deferral_is_capped() {
@@ -757,6 +989,48 @@ test_bad_settle_window_is_rejected() {
 	assert_calls_empty "non-numeric settle window never reaches docker"
 }
 
+test_explicit_empty_process_port_uses_compose_default() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	printf 'CLANKA_VOICE_BUSY_PORT=9876\n' >"$repo/.env"
+	WATCH_BUSY_URL="__UNSET__"
+	WATCH_VOICE_PORT=""
+	: >"$SCENARIO/voice-running"
+	printf '{"busy":true,"reasons":["speaking"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "an explicitly empty process port uses Compose's default"
+	if grep -qF 'http://127.0.0.1:8789/busy' "$SCENARIO/exec-calls"; then
+		pass
+	else
+		fail "an explicitly empty CLANKA_VOICE_BUSY_PORT must fall back to 8789, not .env 9876"
+	fi
+	assert_out_contains "the deferral names the reason" "audio owner is busy (speaking); deferring $short"
+}
+
+test_running_voice_container_env_addr_wins() {
+	local repo short
+	repo=$(new_repo)
+	new_scenario
+	advance_origin "$repo" 1200
+	short="$(git -C "$repo" rev-parse --short "$NEW_SHA")"
+	printf 'CLANKA_VOICE_BUSY_PORT=9876\n' >"$repo/.env"
+	WATCH_BUSY_URL="__UNSET__"
+	: >"$SCENARIO/voice-running"
+	printf 'VOICE_BUSY_ADDR=127.0.0.1:9444\n' >"$SCENARIO/voice-env"
+	printf '{"busy":true,"reasons":["listening"]}\n' >"$SCENARIO/voice-busy-body"
+	run_watch "$repo"
+	assert_status 0 "container VOICE_BUSY_ADDR is probed without error"
+	if grep -qF 'http://127.0.0.1:9444/busy' "$SCENARIO/exec-calls"; then
+		pass
+	else
+		fail "running container VOICE_BUSY_ADDR must be preferred over .env"
+	fi
+	assert_out_contains "the container-addr deferral names the reason" "audio owner is busy (listening); deferring $short"
+}
+
 run_test() {
 	local name=$1
 	printf '== %s\n' "$name"
@@ -791,6 +1065,17 @@ run_test test_settle_window_can_be_disabled
 run_test test_fresh_tip_deploys_by_default
 run_test test_busy_assistant_defers_the_deploy
 run_test test_idle_assistant_deploys
+run_test test_voice_busy_probe_defers_by_default
+run_test test_idle_voice_probe_deploys_without_legacy_probe
+run_test test_voice_probe_unreachable_falls_back_to_assistant
+run_test test_both_busy_probes_unreachable_deploys
+run_test test_voice_busy_port_can_be_overridden
+run_test test_voice_busy_port_is_read_from_the_env_file
+run_test test_process_environment_port_wins_over_the_env_file
+run_test test_explicit_empty_process_port_uses_compose_default
+run_test test_running_voice_container_env_addr_wins
+run_test test_legacy_busy_port_is_read_from_the_env_file
+run_test test_explicit_empty_busy_url_disables_the_probe
 run_test test_busy_deferral_is_capped
 run_test test_force_ignores_a_busy_assistant
 run_test test_bad_max_defer_is_rejected

@@ -137,3 +137,39 @@ func TestLoadAcceptsTailoredAllowlistAndThresholds(t *testing.T) {
 		t.Fatalf("clanker threshold = %v", got)
 	}
 }
+
+func TestLoadRejectsExplicitEmptyWakeWord(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	t.Setenv("VOICE_WAKE_WORD", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an explicitly empty allowlist to fail")
+	}
+}
+
+func TestLoadRejectsExplicitEmptyThresholds(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	t.Setenv("VOICE_WAKEWORD_THRESHOLDS", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected explicitly empty thresholds to fail")
+	}
+}
+
+func TestLoadRejectsNaNThreshold(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	t.Setenv("VOICE_WAKEWORD_THRESHOLDS", "clanker:NaN,yo_dipshit:0.9,bitchbot:0.97")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected NaN to fail")
+	}
+}
+
+func TestLoadRejectsPartialThresholdMap(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	t.Setenv("VOICE_WAKEWORD_THRESHOLDS", "clanker:0.7")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected a missing model threshold to fail")
+	}
+}

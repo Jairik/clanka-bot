@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -76,7 +77,7 @@ func Load() (Config, error) {
 		WakeWordAddr: env("VOICE_WAKEWORD_ADDR", "wakeword:10400"),
 		// Comma-separated. The service is asked for every name, and only these
 		// names may start a turn; anything else it fires is ignored.
-		WakeWord:      env("VOICE_WAKE_WORD", "clanker,yo_dipshit,bitchbot"),
+		WakeWord:      envSet("VOICE_WAKE_WORD", "clanker,yo_dipshit,bitchbot"),
 		STTAddr:       env("VOICE_STT_ADDR", "stt:10300"),
 		STTLanguage:   env("VOICE_STT_LANGUAGE", "en"),
 		STTModel:      env("VOICE_STT_MODEL", ""),
@@ -104,7 +105,7 @@ func Load() (Config, error) {
 		BusyAddr:      env("VOICE_BUSY_ADDR", ""),
 		LogLevel:      env("VOICE_LOG_LEVEL", "info"),
 	}
-	thresholds, err := parseWakeThresholds(env("VOICE_WAKEWORD_THRESHOLDS", "clanker:0.7,yo_dipshit:0.9,bitchbot:0.97"))
+	thresholds, err := parseWakeThresholds(envSet("VOICE_WAKEWORD_THRESHOLDS", "clanker:0.7,yo_dipshit:0.9,bitchbot:0.97"))
 	if err != nil {
 		return Config{}, err
 	}
@@ -126,6 +127,11 @@ func Load() (Config, error) {
 		}
 		if !found {
 			return Config{}, fmt.Errorf("VOICE_WAKEWORD_THRESHOLDS names %q, which is not in VOICE_WAKE_WORD", name)
+		}
+	}
+	for _, word := range words {
+		if _, ok := cfg.WakeThresholds[word]; !ok {
+			return Config{}, fmt.Errorf("VOICE_WAKEWORD_THRESHOLDS has no entry for %q", word)
 		}
 	}
 	if strings.TrimSpace(cfg.HermesAPIKey) == "" {
@@ -172,6 +178,16 @@ func Load() (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// envSet is like env but distinguishes an unset variable from one that is set
+// to the empty string. A set-but-empty value reaches validation instead of
+// silently selecting the default.
+func envSet(key, fallback string) string {
+	if value, ok := os.LookupEnv(key); ok {
+		return value
+	}
+	return fallback
 }
 
 func env(key, fallback string) string {
@@ -245,7 +261,7 @@ func parseWakeThresholds(raw string) (map[string]float64, error) {
 		}
 		name = strings.TrimSpace(name)
 		threshold, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-		if name == "" || err != nil || threshold < 0 || threshold > 1 {
+		if name == "" || err != nil || math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold < 0 || threshold > 1 {
 			return nil, fmt.Errorf("VOICE_WAKEWORD_THRESHOLDS: invalid entry %q", entry)
 		}
 		out[name] = threshold

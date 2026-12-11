@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -19,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from lights import mcp as mcp_module  # noqa: E402
 from lights import protocol  # noqa: E402
-from lights.ble import BleSessions  # noqa: E402
+from lights.ble import BleSessions, _reason  # noqa: E402
 from lights.mcp import LightsMcp  # noqa: E402
 from lights.service import Device, LightService, LightsError, parse_devices, select  # noqa: E402
 
@@ -204,16 +205,46 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         # The dead client is already disconnected; no close I/O is attempted.
         self.assertFalse(factory.clients[0].connected)
 
-    async def test_retries_one_write_on_the_same_link(self):
+    async def test_does_not_resend_after_an_ambiguous_write_failure(self):
         factory = ClientFactory()
         sessions = BleSessions(client_factory=factory)
         await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
         factory.clients[0].fail_next_writes = 1
-        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"retry")
-        # The lost link is dropped, one new client is opened, and the write is
-        # retried on it rather than surfacing a transient failure.
-        self.assertEqual(len(factory.clients), 2)
-        self.assertEqual(factory.clients[1].writes, [("char", b"retry")])
+        with self.assertRaisesRegex(OSError, "synthetic lost link"):
+            await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"retry")
+        # The write may already have reached the controller; do not send it
+        # again. The link is dropped and the caller sees the failure.
+        self.assertEqual(len(factory.clients), 1)
+        self.assertEqual([data for _, data in factory.clients[0].writes], [b"first"])
+        self.assertEqual(sessions.sessions, {})
+
+    async def test_deadline_stops_before_another_attempt(self):
+        factory = ClientFactory()
+        factory.fail_connects = 3
+        sessions = BleSessions(client_factory=factory)
+        with self.assertRaises(TimeoutError):
+            await sessions.write(
+                "AA:BB:CC:DD:EE:FF", "char", b"first", deadline=time.monotonic() - 1
+            )
+        self.assertEqual(factory.clients, [])
+
+    def test_reason_masks_colon_hyphen_compact_and_dotted_addresses(self):
+        text = _reason(
+            OSError(
+                "failed AA:BB:CC:DD:EE:FF and AA-BB-CC-DD-EE-FF and "
+                "AABBCCDDEEFF and AA.BB.CC.DD.EE.FF"
+            )
+        )
+        self.assertNotIn("AA:BB", text)
+        self.assertNotIn("AA-BB", text)
+        self.assertNotIn("AABBCC", text)
+        self.assertNotIn("AA.BB", text)
+        self.assertEqual(text.count("<addr>"), 4)
+
+    def test_deeply_nested_legacy_json_is_rejected(self):
+        raw = json.dumps("[" * 20000 + "]" * 20000)
+        with self.assertRaises(LightsError):
+            parse_devices(raw)
 
     async def test_third_connect_attempt_recovers_a_flaky_controller(self):
         # Pi hardware: about half of the connects drop during service

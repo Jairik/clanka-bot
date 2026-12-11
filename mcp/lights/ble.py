@@ -22,7 +22,11 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 log = logging.getLogger("lights")
-_MAC = re.compile(r"(?:[0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}")
+_MAC = re.compile(
+    r"(?i)(?<![0-9a-f])(?:(?:[0-9a-f]{2}[:_-]){5}[0-9a-f]{2}"
+    r"|(?:[0-9a-f]{2}\.){5}[0-9a-f]{2}"
+    r"|[0-9a-f]{12})(?![0-9a-f])"
+)
 
 
 def _reason(exc: BaseException) -> str:
@@ -76,17 +80,26 @@ class BleSessions:
     def sessions(self) -> dict[str, Session]:
         return self._sessions
 
-    async def write(self, address: str, characteristic: str, payload: bytes) -> None:
+    async def write(
+        self, address: str, characteristic: str, payload: bytes, deadline: Optional[float] = None
+    ) -> None:
         if not address:
             raise ValueError("missing address")
         async with self._lock:
             last_error: Optional[BaseException] = None
             for attempt in range(self._attempts):
                 last = attempt == self._attempts - 1
+                timeout = 10.0
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("write budget exhausted")
+                    # Do not start a connect with more time than the caller has.
+                    timeout = min(timeout, max(1.0, remaining))
                 session = self._sessions.get(address)
                 if session is None or not connected(session.client):
                     await self._drop(address)
-                    client = self._factory(address, timeout=10)
+                    client = self._factory(address, timeout=timeout)
                     started = time.monotonic()
                     try:
                         await client.connect()
@@ -108,12 +121,13 @@ class BleSessions:
                     return
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:  # noqa: BLE001 - retried, then raised
-                    log.warning("lights: write attempt %d failed: %s", attempt + 1, _reason(exc))
-                    last_error = exc
+                except Exception as exc:  # noqa: BLE001 - a duplicate write is not safe
+                    # A write can fail after the controller received it. Retrying
+                    # would resend the command, so drop the link and report it;
+                    # the next request reconnects.
+                    log.warning("lights: write failed: %s", _reason(exc))
                     await self._drop(address)
-                    if last:
-                        raise
+                    raise
             if last_error is not None:
                 raise last_error
             raise OSError("disconnected")

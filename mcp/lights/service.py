@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 import unicodedata
 from dataclasses import dataclass
 from typing import Iterable, Optional
@@ -43,7 +44,7 @@ def parse_devices(raw: str) -> list[Device]:
         # copied straight from assistant.db is encoded twice. Accept that once.
         if isinstance(rows, str):
             rows = json.loads(rows)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise LightsError("lights.devices is not valid JSON") from exc
     if not isinstance(rows, list):
         raise LightsError("lights.devices must be a list")
@@ -136,6 +137,7 @@ class LightService:
         done = 0
         failures: list[str] = []
         try:
+            deadline = time.monotonic() + WRITE_BUDGET
             async with asyncio.timeout(WRITE_BUDGET):
                 for item in chosen:
                     async with self._lock(item.address):
@@ -145,7 +147,12 @@ class LightService:
                         except ValueError as exc:
                             raise LightsError(str(exc)) from exc
                         try:
-                            await self.sessions.write(item.address, protocol.characteristic(item.protocol), payload)
+                            await self.sessions.write(
+                                item.address,
+                                protocol.characteristic(item.protocol),
+                                payload,
+                                deadline=deadline,
+                            )
                         except Exception as exc:  # noqa: BLE001 - report the controller reason
                             failures.append(f"{item.name}: {reason(exc)}")
                             continue

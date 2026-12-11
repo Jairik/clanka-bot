@@ -20,3 +20,11 @@ We chose this because the deterministic pipeline was the main source of bugs, an
 - ADR-0001 (one owner of audio I/O) and ADR-0004 (Spotify plays through the Pi) survive in substance: `voice/` owns audio, `soloist` stays.
 - Hermes's terminal and file toolsets are on but confined to the container and one `workspace` volume. The API is tailnet-only behind `API_SERVER_KEY` and a Tailscale ACL, because it exposes every enabled toolset.
 - No Fast path means every request pays model latency. `voice/` streams replies into TTS sentence by sentence and plays an earcon on wake.
+
+## Amendment 2026-12-10: Hermes runs bare and owns voice
+
+Two choices above are reversed. Where they conflict, this section wins.
+
+- **Hermes runs bare on the Pi, not in a container.** It is installed and updated with Hermes's own tooling (`install.sh --channel stable`, `hermes update`) as a dedicated `hermes` user, under Hermes's generated `hermes-gateway-*` systemd unit. A clanka drop-in confines it: `NoNewPrivileges`, `ProtectHome=tmpfs`, `ProtectSystem=strict`, no `docker` group. The owner keeps a password and `sudo` for interactive logins; nothing the service starts can use them. The sandbox boundary moves from "the container" to "the `hermes` user's home". Container images, tags and image rebuilds no longer apply to Hermes. Runbook: [`deploy/hermes`](../../deploy/hermes/README.md).
+- **Voice uses Hermes's built-in pipeline; the Go `voice/` bridge is dropped.** Hermes v1.0 ships wake word (openWakeWord, which accepts the existing `clanker.tflite`), local STT (faster-whisper) and local TTS (Piper). Its always-on listener runs only on the CLI, TUI or GUI surface, so `hermes-voice.service` keeps the CLI running in tmux on the Pi mic and speaker. Audio reaches it through a second Pulse socket on `rbpi`'s PipeWire (`/run/clanka-audio`, group `audio`).
+- **Open items this amendment leaves:** Spotify ducking, the wake earcon (Hermes plays its own record beeps), and a way for cron to speak aloud. Each should use a Hermes primitive where one exists, before any custom MCP. Parakeet and Pocket TTS stay unused unless the latency or quality comparison says otherwise.

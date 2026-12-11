@@ -1,0 +1,21 @@
+[Unit]
+Description=Hermes voice (CLI wake-word surface on the Pi mic and speaker)
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+User=hermes
+Group=hermes
+WorkingDirectory=/home/hermes/workspace
+Environment=HOME=/home/hermes HERMES_HOME=/home/hermes/.hermes TERM=xterm-256color
+Environment=TMUX_TMPDIR=/home/hermes/.hermes/run
+ExecStartPre=/usr/bin/mkdir -p /home/hermes/.hermes/run
+# Attach to watch: sudo -iu hermes tmux -L voice attach   (TMUX_TMPDIR is set in ~hermes/.profile; detach: Ctrl-b d)
+ExecStart=/usr/bin/tmux -L voice new-session -d -s voice -x 160 -y 48 /home/hermes/.local/bin/hermes --cli
+ExecStop=/usr/bin/tmux -L voice kill-server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -111,15 +111,14 @@ class BleSessions:
                     # budget before starting a fresh connect.
                     timeout = remaining()
                     client = self._factory(address, timeout=timeout)
-                    # Constructing a Bleak client can take measurable time too.
+                    # Constructing a Bleak client captures its timeout, so a
+                    # later attribute write is ignored by the BlueZ backend.
+                    # Enforce what is left around the connect itself.
                     timeout = remaining()
-                    try:
-                        client.timeout = timeout
-                    except Exception:  # noqa: BLE001 - not every fake exposes it
-                        pass
                     started = time.monotonic()
                     try:
-                        await client.connect()
+                        async with asyncio.timeout(timeout):
+                            await client.connect()
                     except asyncio.CancelledError:
                         log.warning("lights: connect attempt %d cancelled after %.1fs", attempt + 1, time.monotonic() - started)
                         raise

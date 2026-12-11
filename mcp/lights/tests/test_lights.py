@@ -39,10 +39,13 @@ class FakeClient:
         self.write_started = asyncio.Event()
         self.disconnect_gate: Optional[asyncio.Event] = None
         self.disconnect_started = asyncio.Event()
+        self.connect_delay = 0.0
 
     async def connect(self):
         if self.fail_connect:
             raise OSError("synthetic connect failure")
+        if self.connect_delay:
+            await asyncio.sleep(self.connect_delay)
         self.connected = True
         self.connects += 1
 
@@ -83,12 +86,14 @@ class ClientFactory:
         self.clients: list[FakeClient] = []
         self.fail_writes = 0
         self.fail_connects = 0
+        self.connect_delay = 0.0
         self.write_gate = write_gate
         self.disconnect_gate = disconnect_gate
 
     def __call__(self, address, timeout=10):
         client = FakeClient(address, timeout)
         client.fail_next_writes = self.fail_writes
+        client.connect_delay = self.connect_delay
         if self.fail_connects:
             self.fail_connects -= 1
             client.fail_connect = True
@@ -235,6 +240,17 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             "AA:BB:CC:DD:EE:FF", "char", b"first", deadline=time.monotonic() + 0.05
         )
         self.assertLessEqual(factory.clients[0].timeout, 0.05)
+
+    async def test_connect_is_cancelled_when_the_budget_expires(self):
+        factory = ClientFactory()
+        factory.connect_delay = 0.2
+        sessions = BleSessions(client_factory=factory)
+        with self.assertRaises(TimeoutError):
+            await sessions.write(
+                "AA:BB:CC:DD:EE:FF", "char", b"first", deadline=time.monotonic() + 0.02
+            )
+        self.assertEqual(len(factory.clients), 1)
+        self.assertFalse(factory.clients[0].connected)
 
     def test_reason_masks_colon_hyphen_compact_and_dotted_addresses(self):
         text = _reason(

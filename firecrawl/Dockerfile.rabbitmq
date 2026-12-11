@@ -1,0 +1,4 @@
+# Upstream's queue broker, pinned by digest. The management UI stays unused;
+# only the private extract-backend bridge reaches it and no host port is
+# published.
+FROM rabbitmq:3.13-management@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69

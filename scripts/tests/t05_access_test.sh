@@ -65,7 +65,7 @@ unset CLANKA_CORE_API_KEY OPENCODE_GO_API_KEY VOICE_MCP_TOKEN LIGHTS_MCP_TOKEN \
 	CLANKA_CORE_WEBAPP_USERNAME CLANKA_CORE_WEBAPP_PASSWORD \
 	CLANKA_CORE_WEBAPP_SECRET CLANKA_CORE_WEBAPP_PUBLIC_URL \
 	CLANKA_CORE_API_PORT CLANKA_CORE_WEBAPP_PORT COMPOSE_PROFILES TZ \
-	SPOTIFY_DEVICE_NAME 2>/dev/null || true
+	SPOTIFY_DEVICE_NAME FIRECRAWL_POSTGRES_PASSWORD 2>/dev/null || true
 
 # Shell variables win over --env-file; pin the image reference explicitly.
 export GIT_SHA=dev CLANKA_TAG_CORE=dev
@@ -82,6 +82,7 @@ CLANKA_CORE_WEBAPP_SECRET=$WEB_SECRET
 CLANKA_CORE_WEBAPP_PUBLIC_URL=$PUBLIC_URL
 CLANKA_CORE_API_PORT=$API_PORT
 CLANKA_CORE_WEBAPP_PORT=$WEB_PORT
+FIRECRAWL_POSTGRES_PASSWORD=t05-firecrawl-postgres-pass-$$
 EOF
 
 COMPOSE=(docker compose --project-name "$PROJECT" --project-directory "$ROOT" \
@@ -99,7 +100,7 @@ python3 - "$WORK/config.json" <<'PY' || fail "resolved Compose violates the core
 import json, sys
 resolved = json.load(open(sys.argv[1]))
 config = resolved["services"]["core"]
-for name in ("core-search", "core-voice", "core-lights"):
+for name in ("core-search", "core-extract", "core-voice", "core-lights"):
     assert resolved["networks"][name]["internal"] is True, name
 assert not resolved["networks"]["core-egress"].get("internal")
 volumes = config["volumes"]
@@ -108,7 +109,7 @@ assert {v["source"] for v in volumes} == {"hermes-home", "hermes-workspace"}
 assert {v["target"] for v in volumes} == {"/opt/data", "/workspace"}
 assert {p["target"] for p in config["ports"]} == {8642, 9120}
 assert all(p["host_ip"] == "127.0.0.1" for p in config["ports"])
-assert set(config["networks"]) == {"core-egress", "core-search", "core-voice", "core-lights"}
+assert set(config["networks"]) == {"core-egress", "core-search", "core-extract", "core-voice", "core-lights"}
 assert config["security_opt"] == ["no-new-privileges:true"]
 assert config["cap_drop"] == ["ALL"]
 assert not config.get("cap_add") and not config.get("privileged")
@@ -117,7 +118,7 @@ assert config["read_only"] is True and config["init"] is True
 assert config["pids_limit"] == 256
 assert not config.get("network_mode") and not config.get("devices")
 PY
-pass "resolved Compose: two named volumes, four private networks, loopback ports, unprivileged read-only core"
+pass "resolved Compose: two named volumes, five private networks, loopback ports, unprivileged read-only core"
 
 # 2. Start the pinned image exactly as Compose resolves it.
 "${COMPOSE[@]}" up -d --no-build core >"$WORK/up.log" 2>&1 || {
@@ -184,10 +185,10 @@ for target in bindings.values():
     assert target[0]["HostIp"] == "127.0.0.1"
     assert int(target[0]["HostPort"]) > 0
 networks = set(data["NetworkSettings"]["Networks"])
-expected = {f"{project}_{name}" for name in ("core-egress", "core-search", "core-voice", "core-lights")}
+expected = {f"{project}_{name}" for name in ("core-egress", "core-search", "core-extract", "core-voice", "core-lights")}
 assert networks == expected, networks
 PY
-pass "running core: only the two named volumes, four core networks and loopback bindings"
+pass "running core: only the two named volumes, five core networks and loopback bindings"
 
 [[ "$(docker exec "$CID" id -u)" == "10000" ]] || fail "core is not running as uid 10000"
 [[ "$(docker exec "$CID" sh -c 'awk "/^NoNewPrivs:/ {print \$2}" /proc/self/status')" == "1" ]] ||
@@ -204,8 +205,10 @@ else
 fi
 docker exec "$CID" sh -c 'test -d /opt/data && test -d /workspace' ||
 	fail "core is missing its home or workspace volume"
-docker exec "$CID" sh -c 'test "$HERMES_WRITE_SAFE_ROOT" = /workspace && test "$HERMES_DASHBOARD_FILES_ROOT" = /workspace' ||
-	fail "the write-safe or Webapp file root is not the workspace"
+docker exec "$CID" sh -c 'test "$HERMES_WRITE_SAFE_ROOT" = /workspace:/opt/data && test "$HERMES_DASHBOARD_FILES_ROOT" = /workspace' ||
+	fail "the write-safe or Webapp file root is not the workspace and durable home"
+docker exec "$CID" sh -c 'test "$FIRECRAWL_API_URL" = http://firecrawl-api:3002' ||
+	fail "the extract backend URL is not the private firecrawl-api service"
 
 # 4. Provider, search and integration boundary from the durable home.
 docker exec -i "$CID" /opt/hermes/.venv/bin/python - <<'PY' || fail "core config violates the provider/search boundary"
@@ -217,13 +220,14 @@ assert config["fallback_providers"] == []
 for task, settings in config["auxiliary"].items():
     assert settings.get("provider") == "opencode-go", task
 assert config["web"]["search_backend"] == "searxng"
+assert config["web"]["extract_backend"] == "firecrawl"
 assert config["web"]["keyless_fallback"] is False
 assert config["web"]["keyless_rescue"] is False
 assert config["terminal"]["cwd"] == "/workspace"
 assert config["webapp"]["public_url"] == "https://pi.example.ts.net:8443"
 assert "mcp_servers" not in config and "platforms" not in config
 PY
-pass "provider/search: OpenCode Go only, SearXNG only, no fallback, no integration registered"
+pass "provider/search: OpenCode Go only, SearXNG search with local Firecrawl extract, no fallback, no integration registered"
 
 mode="$(docker exec "$CID" stat -c '%a %u:%g' /opt/data/.env)"
 [[ "$mode" == "600 10000:10000" ]] || fail "durable .env mode/owner is $mode"

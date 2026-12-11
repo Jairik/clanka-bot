@@ -45,19 +45,24 @@ auxiliary:
 fallback_providers: []
 
 web:
-  # The self-hosted web-search service. The keyless vendor ring and its one-shot
-  # rescue are both off: with no other backend key in the container, web_search
-  # can only reach SearXNG. web_extract has no configured backend and stays
-  # unavailable rather than falling through to a hosted vendor.
+  # Both backends are self-hosted. web_search stays on SearXNG; web_extract
+  # uses the local Firecrawl stack through FIRECRAWL_API_URL, which needs no
+  # API key. The keyless vendor ring and its one-shot rescue are both off, so
+  # a failed backend never falls through to Exa, Parallel, Firecrawl cloud or
+  # Keenable. Leaving SEARXNG_ENDPOINT unset keeps Firecrawl extract-only.
   search_backend: "searxng"
+  extract_backend: "firecrawl"
   keyless_fallback: false
   keyless_rescue: false
 
 terminal:
   # The container is the sandbox (ADR-0009). cwd is the separate workspace
-  # volume; HERMES_WRITE_SAFE_ROOT=/workspace bounds file writes. Reads and
-  # the terminal are not path-confined, so the container holds no host paths,
-  # Docker socket, D-Bus, Pulse socket or unrelated secrets.
+  # volume. HERMES_WRITE_SAFE_ROOT=/workspace:/opt/data also lets the agent
+  # maintain its own SOUL.md, memories and skills in HERMES_HOME; Hermes still
+  # hard-denies .env, OAuth/token files, vault/, mcp-tokens/, pairing/ and
+  # ~/.ssh inside that root. Reads and the terminal are not path-confined, so
+  # the container holds no host paths, Docker socket, D-Bus, Pulse socket or
+  # unrelated secrets.
   backend: "local"
   cwd: "/workspace"
   timeout: 180

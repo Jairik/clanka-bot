@@ -558,7 +558,7 @@ test_real_compose_file_passes() {
 	(cd "$REPO_ROOT" && bash scripts/check-compose.sh) >"$OUT" 2>&1
 	STATUS=$?
 	assert_status 0 "the checked-in compose file passes"
-	assert_out_contains "the full stack, including optional services, is checked" "12 service(s)"
+	assert_out_contains "the full stack, including optional services, is checked" "17 service(s)"
 }
 
 write_assistant_web_search_health_dep() {
@@ -626,7 +626,7 @@ write_voice_service() {
 YAML
 }
 
-# The T-05 core fixture: the two named volumes, four private networks, loopback
+# The T-05 core fixture: the two named volumes, five private networks, loopback
 # publications and the full credential mapping. Tests mutate one rule at a time.
 write_core_service() {
 	mkdir -p "$FIXTURE/core"
@@ -649,7 +649,7 @@ write_core_service() {
     tmpfs:
       - /tmp:mode=1777,size=256m
       - /run:mode=1777,size=32m
-    networks: [core-egress, core-search, core-voice, core-lights]
+    networks: [core-egress, core-search, core-extract, core-voice, core-lights]
     ports:
       - "127.0.0.1:${CLANKA_CORE_API_PORT:-8642}:8642"
       - "127.0.0.1:${CLANKA_CORE_WEBAPP_PORT:-9120}:9120"
@@ -661,7 +661,8 @@ write_core_service() {
       VOICE_MCP_TOKEN: ${VOICE_MCP_TOKEN:-}
       OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
       SEARXNG_URL: "http://web-search:8080"
-      HERMES_WRITE_SAFE_ROOT: "/workspace"
+      FIRECRAWL_API_URL: "http://firecrawl-api:3002"
+      HERMES_WRITE_SAFE_ROOT: "/workspace:/opt/data"
       HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${CLANKA_CORE_WEBAPP_USERNAME:-}
       HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${CLANKA_CORE_WEBAPP_PASSWORD:-}
       HERMES_DASHBOARD_BASIC_AUTH_SECRET: ${CLANKA_CORE_WEBAPP_SECRET:-}
@@ -677,11 +678,89 @@ networks:
   core-egress:
   core-search:
     internal: true
+  core-extract:
+    internal: true
   core-voice:
     internal: true
   core-lights:
     internal: true
 YAML
+}
+
+# The Firecrawl API fixture: the one Firecrawl service the core may reach.
+write_firecrawl_service() {
+	mkdir -p "$FIXTURE/firecrawl"
+	printf 'FROM scratch\n' >"$FIXTURE/firecrawl/Dockerfile.api"
+	# write_core_service ends with the top-level networks block, so the new
+	# service must be inserted before it, not appended after it.
+	cat >"$FIXTURE/firecrawl-block.yml" <<'YAML'
+  firecrawl-api:
+    build:
+      context: ./firecrawl
+      dockerfile: Dockerfile.api
+    image: clanka/firecrawl-api:${CLANKA_TAG_FIRECRAWL_API:-${GIT_SHA:-dev}}
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    networks: [core-extract, extract-backend, extract-egress]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3002/"]
+      interval: 15s
+YAML
+	awk -v block="$FIXTURE/firecrawl-block.yml" '
+		/^networks:[[:space:]]*$/ && !inserted {
+			while ((getline line < block) > 0) print line
+			inserted = 1
+		}
+		{ print }
+	' "$FIXTURE/docker-compose.yml" >"$FIXTURE/docker-compose.new"
+	mv "$FIXTURE/docker-compose.new" "$FIXTURE/docker-compose.yml"
+}
+
+test_accepts_firecrawl_extract_stack() {
+	new_fixture
+	write_valid_assistant_compose
+	write_core_service
+	write_firecrawl_service
+	run_check
+	assert_status 0 "core plus an internal Firecrawl API passes"
+	assert_out_contains "checker reports success" "OK"
+}
+
+test_rejects_firecrawl_host_port() {
+	new_fixture
+	write_valid_assistant_compose
+	write_core_service
+	write_firecrawl_service
+	sed -i '/^  firecrawl-api:/,$ s|^    pids_limit: 256$|    pids_limit: 256\n    ports:\n      - "127.0.0.1:3002:3002"|' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "a host publication on Firecrawl fails"
+	assert_out_contains "the private Firecrawl rule is named" "firecrawl-api: must publish no host ports"
+}
+
+test_rejects_core_depends_on_firecrawl() {
+	new_fixture
+	write_valid_assistant_compose
+	write_core_service
+	write_firecrawl_service
+	sed -i '/^    networks: \[core-egress, core-search, core-extract, core-voice, core-lights\]$/a\    depends_on:\n      firecrawl-api:\n        condition: service_started' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "core gated on Firecrawl fails"
+	assert_out_contains "the optional-extract rule is named" "core: Firecrawl must not be a depends_on entry"
+}
+
+test_requires_local_firecrawl_url_on_core() {
+	new_fixture
+	write_valid_assistant_compose
+	write_core_service
+	sed -i 's|FIRECRAWL_API_URL: "http://firecrawl-api:3002"|FIRECRAWL_API_URL: "https://api.firecrawl.dev"|' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "a hosted Firecrawl URL on core fails"
+	assert_out_contains "the private Firecrawl URL is named" "FIRECRAWL_API_URL must point at the private firecrawl-api service"
 }
 
 test_accepts_core_isolation_policy() {
@@ -788,7 +867,7 @@ test_rejects_core_extra_network() {
 	new_fixture
 	write_valid_assistant_compose
 	write_core_service
-	sed -i 's|networks: \[core-egress, core-search, core-voice, core-lights\]|networks: [default, core-egress, core-search, core-voice, core-lights]|' "$FIXTURE/docker-compose.yml"
+	sed -i 's|networks: \[core-egress, core-search, core-extract, core-voice, core-lights\]|networks: [default, core-egress, core-search, core-extract, core-voice, core-lights]|' "$FIXTURE/docker-compose.yml"
 	run_check
 	assert_status 1 "core on the default network fails"
 	assert_out_contains "the exact network set is named" "core: networks must be exactly"
@@ -1189,6 +1268,10 @@ run_test test_voice_requires_no_host_publications
 run_test test_rejects_voice_any_host_publication
 run_test test_rejects_voice_non_loopback_busy_addr
 run_test test_rejects_web_search_health_dependency
+run_test test_accepts_firecrawl_extract_stack
+run_test test_rejects_firecrawl_host_port
+run_test test_rejects_core_depends_on_firecrawl
+run_test test_requires_local_firecrawl_url_on_core
 run_test test_accepts_core_isolation_policy
 run_test test_rejects_core_host_bind
 run_test test_rejects_core_bluez_mount

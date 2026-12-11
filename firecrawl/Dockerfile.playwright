@@ -1,0 +1,5 @@
+# Firecrawl's Playwright scrape service. Upstream publishes only `latest` and
+# sha-<commit> tags for this image (no release tag), so the digest below pins
+# the newest multi-arch build at the time of writing. The manifest list
+# publishes linux/amd64 and linux/arm64.
+FROM ghcr.io/firecrawl/playwright-service:sha-37a85335cdd6@sha256:eacaf2c256a6ff7fd1869e470d2969e97a037ff6c75ac01d38784d138a33f8eb

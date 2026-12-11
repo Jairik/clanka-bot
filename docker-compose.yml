@@ -454,13 +454,197 @@ services:
       retries: 10
       start_period: 20s
 
+  # Self-hosted Firecrawl v2.11.162. It backs web_extract only (ADR-0010);
+  # web_search stays on SearXNG, so SEARXNG_ENDPOINT is deliberately unset
+  # here. The API is the one service on the internal core-extract link; the
+  # queue/database backends sit on a separate internal bridge, and only the
+  # API and Playwright join the egress bridge that fetches pages. Compose
+  # publishes no host port: the Pi's local override publishes 127.0.0.1:3002
+  # for the bare Hermes install, the same way web-search publishes :8888.
+  firecrawl-api:
+    build:
+      context: ./firecrawl
+      dockerfile: Dockerfile.api
+    image: clanka/firecrawl-api:${CLANKA_TAG_FIRECRAWL_API:-${GIT_SHA:-dev}}
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    # Pi-sized: one browser page and one queue worker. Five Node processes in
+    # the API image sit near 1.7 GiB after a few scrapes, so this needs real
+    # headroom; raise the FIRECRAWL_* overrides on a larger host.
+    mem_limit: 3g
+    networks: [core-extract, extract-backend, extract-egress]
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3002"
+      EXTRACT_WORKER_PORT: "3004"
+      WORKER_PORT: "3005"
+      ENV: "local"
+      # Self-hosted mode: no API key and no hosted auth or telemetry.
+      USE_DB_AUTHENTICATION: "false"
+      POSTGRES_USER: "postgres"
+      # The non-secret default keeps plain `docker compose build/up` working
+      # without a .env; the Pi overrides it with a private random value.
+      POSTGRES_PASSWORD: ${FIRECRAWL_POSTGRES_PASSWORD:-clanka-firecrawl-internal}
+      # The upstream image initializes this database name and expects it.
+      POSTGRES_DB: "postgres"
+      POSTGRES_HOST: "firecrawl-postgres"
+      POSTGRES_PORT: "5432"
+      REDIS_URL: "redis://firecrawl-redis:6379"
+      REDIS_RATE_LIMIT_URL: "redis://firecrawl-redis:6379"
+      PLAYWRIGHT_MICROSERVICE_URL: "http://firecrawl-playwright:3000/scrape"
+      NUQ_RABBITMQ_URL: "amqp://firecrawl-rabbitmq:5672"
+      HARNESS_STARTUP_TIMEOUT_MS: "60000"
+      NUM_WORKERS_PER_QUEUE: ${FIRECRAWL_WORKERS_PER_QUEUE:-1}
+      # Upstream defaults to 5 NUQ workers; that many Node processes do not
+      # fit a 1g container (and OOM-kill the harness on boot).
+      NUQ_WORKER_COUNT: ${FIRECRAWL_NUQ_WORKERS:-1}
+      CRAWL_CONCURRENT_REQUESTS: ${FIRECRAWL_CRAWL_CONCURRENT_REQUESTS:-1}
+      MAX_CONCURRENT_JOBS: ${FIRECRAWL_MAX_CONCURRENT_JOBS:-1}
+      BROWSER_POOL_SIZE: ${FIRECRAWL_BROWSER_POOL_SIZE:-1}
+      TZ: ${TZ:-UTC}
+    depends_on:
+      firecrawl-redis:
+        condition: service_started
+      firecrawl-playwright:
+        condition: service_started
+      firecrawl-postgres:
+        condition: service_healthy
+      firecrawl-rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      # Upstream exposes no /health route; `/` answers 200 once the API
+      # process listens and the harness has wired redis, RabbitMQ and Postgres.
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3002/"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+
+  # The browser backend that renders the pages API extraction fetches. It is
+  # read-only, drops every capability and writes only its tmpfs, mirroring the
+  # upstream image's own hardening.
+  firecrawl-playwright:
+    build:
+      context: ./firecrawl
+      dockerfile: Dockerfile.playwright
+    image: clanka/firecrawl-playwright:${CLANKA_TAG_FIRECRAWL_PLAYWRIGHT:-${GIT_SHA:-dev}}
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 1g
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+      - /tmp/.cache:noexec,nosuid,size=512m
+    networks: [extract-backend, extract-egress]
+    environment:
+      PORT: "3000"
+      # Text extraction does not need images or video.
+      BLOCK_MEDIA: ${FIRECRAWL_BLOCK_MEDIA:-true}
+      MAX_CONCURRENT_PAGES: ${FIRECRAWL_MAX_CONCURRENT_PAGES:-1}
+      HOME: /tmp
+      TZ: ${TZ:-UTC}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  # Ephemeral queue cache. Persistence is off: a restart loses only queued
+  # scrape jobs, never agent state.
+  firecrawl-redis:
+    build:
+      context: ./firecrawl
+      dockerfile: Dockerfile.redis
+    image: clanka/firecrawl-redis:${CLANKA_TAG_FIRECRAWL_REDIS:-${GIT_SHA:-dev}}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 256m
+    read_only: true
+    user: "999:999"
+    tmpfs:
+      - /data:mode=1777,size=64m
+    networks: [extract-backend]
+    command: ["redis-server", "--bind", "0.0.0.0", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+
+  # The queue broker. NNP_ONLY: the image entrypoint starts as root to chown
+  # its mnesia directory and then drops to the rabbitmq user, so cap_drop ALL
+  # would break first boot.
+  firecrawl-rabbitmq:
+    build:
+      context: ./firecrawl
+      dockerfile: Dockerfile.rabbitmq
+    image: clanka/firecrawl-rabbitmq:${CLANKA_TAG_FIRECRAWL_RABBITMQ:-${GIT_SHA:-dev}}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    tmpfs:
+      - /var/lib/rabbitmq:mode=1777,size=256m
+    networks: [extract-backend]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+      start_period: 40s
+
+  # The NUQ job store. The upstream entrypoint needs root to chown its data
+  # directory and drop to postgres, so this is NNP_ONLY rather than cap_drop
+  # ALL. The named volume is the only durable Firecrawl state.
+  firecrawl-postgres:
+    build:
+      context: ./firecrawl
+      dockerfile: Dockerfile.postgres
+    image: clanka/firecrawl-postgres:${CLANKA_TAG_FIRECRAWL_POSTGRES:-${GIT_SHA:-dev}}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    networks: [extract-backend]
+    environment:
+      POSTGRES_USER: "postgres"
+      POSTGRES_PASSWORD: ${FIRECRAWL_POSTGRES_PASSWORD:-clanka-firecrawl-internal}
+      POSTGRES_DB: "postgres"
+      TZ: ${TZ:-UTC}
+    volumes:
+      - firecrawl-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "postgres"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
   # Hermes Agent v1.0.0, the persistent core (ADR-0009). One gateway serves the
   # API (:8642) and the stock Webapp (:9120); both host publications are
   # loopback-only, and tailscale serve exposes the Webapp to the owner's
   # tailnet. The image is wrapped locally so a content-key tag exists for
   # rollback. The container is the sandbox: terminal/file toolsets are on, but
   # no host path, Docker socket, D-Bus or Pulse socket is mounted. T-05 pins the
-  # exact two volumes, four networks, loopback publications and credential
+  # exact two volumes, five networks, loopback publications and credential
   # allowlist in scripts/check-compose.sh; docs/deploy.md has the owner/denial
   # runbook.
   core:
@@ -486,11 +670,12 @@ services:
     tmpfs:
       - /tmp:mode=1777,size=256m
       - /run:mode=1777,size=32m
-    # core-egress reaches OpenCode Go and integrations; core-search is the only
-    # sibling network, so the gateway cannot reach assistant, TTS or Pulse.
-    # core-voice carries only the speaker MCP callbacks to the T-02 bridge;
-    # core-lights carries only the authenticated lights tools.
-    networks: [core-egress, core-search, core-voice, core-lights]
+    # core-egress reaches OpenCode Go and integrations; core-search and
+    # core-extract are the only sibling networks, so the gateway cannot reach
+    # assistant, TTS or Pulse. core-voice carries only the speaker MCP
+    # callbacks to the T-02 bridge; core-lights carries only the authenticated
+    # lights tools.
+    networks: [core-egress, core-search, core-extract, core-voice, core-lights]
     ports:
       # Loopback only. tailscale serve on the host proxies the Webapp (:9120)
       # and, when needed, the API (:8642) to the owner's tailnet. Never publish
@@ -535,9 +720,16 @@ services:
       # OPENROUTER_API_KEY or any other provider key to this container.
       OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
       SEARXNG_URL: "http://web-search:8080"
-      # File write and patch tools are confined to the workspace. Hermes owns
-      # its home volume and writes application state there directly.
-      HERMES_WRITE_SAFE_ROOT: "/workspace"
+      # Self-hosted Firecrawl fills web_extract only. With no key set and the
+      # keyless ring disabled in config.yaml, extract cannot reach a hosted
+      # vendor. Like SEARXNG_URL this is optional at runtime: core does not
+      # depend on the Firecrawl services.
+      FIRECRAWL_API_URL: "http://firecrawl-api:3002"
+      # File write and patch tools are confined to the workspace and the
+      # durable home, so the agent can edit SOUL.md, memories and skills.
+      # Hermes still hard-denies .env, OAuth/token files, vault/, mcp-tokens/,
+      # pairing/ and ~/.ssh inside those roots.
+      HERMES_WRITE_SAFE_ROOT: "/workspace:/opt/data"
       # Webapp sign-in. All three are required for a non-loopback bind; empty
       # values make the Webapp fail closed while the API/gateway keep running.
       HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${CLANKA_CORE_WEBAPP_USERNAME:-}
@@ -780,6 +972,16 @@ networks:
   # The only sibling network the core shares: SearXNG for web_search.
   core-search:
     internal: true
+  # Core and the Firecrawl API: web_extract only. Firecrawl's queue/database
+  # backends are on extract-backend, which core never joins.
+  core-extract:
+    internal: true
+  # Firecrawl's private queue, cache and database bridge.
+  extract-backend:
+    internal: true
+  # The only Firecrawl bridge that leaves the host: page fetches by the API
+  # and Playwright. No core or assistant service joins it.
+  extract-egress:
   # Core and voice share this link. The speaker requires its own bearer.
   core-voice:
     internal: true
@@ -792,6 +994,9 @@ networks:
     internal: true
 
 volumes:
+  # Firecrawl's NUQ job store. The only durable Firecrawl state; redis and
+  # rabbitmq are deliberately ephemeral.
+  firecrawl-postgres-data:
   voice-state:
   # Hermes core state (ADR-0009): state.db, sessions, memories, skills, cron and
   # the seeded config/.env. Only core mounts this; never run a second gateway

@@ -1,0 +1,5 @@
+# NUQ job store (Postgres 17 + pg_cron + nuq.sql). Upstream publishes only
+# `latest` and sha-<commit> tags for it, so this pins the newest multi-arch
+# build. The nuq.sql schema is additive; it stays compatible with the pinned
+# v2.11.162 API. The manifest list publishes linux/amd64 and linux/arm64.
+FROM ghcr.io/firecrawl/nuq-postgres:sha-9b966a6b56c0@sha256:c2e33ff3b8d462800132cb4d9d00ea0069fb046784a85b471293931386b35fc5

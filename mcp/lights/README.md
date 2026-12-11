@@ -57,5 +57,6 @@ python3 -m unittest discover -s mcp/lights/tests -p 'test_*.py'
 ```
 
 The tests use fake Bleak clients: two writes reuse one connection, a lost link
-reconnects once, an idle connection is dropped, and the MCP bearer and tool
+reconnects with up to three connect attempts, an idle connection is dropped,
+the MCP bearer and tool
 filter are enforced.

@@ -11,6 +11,7 @@ import asyncio
 import json
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 from typing import Optional
 
@@ -80,12 +81,16 @@ class ClientFactory:
     ):
         self.clients: list[FakeClient] = []
         self.fail_writes = 0
+        self.fail_connects = 0
         self.write_gate = write_gate
         self.disconnect_gate = disconnect_gate
 
     def __call__(self, address, timeout=10):
         client = FakeClient(address, timeout)
         client.fail_next_writes = self.fail_writes
+        if self.fail_connects:
+            self.fail_connects -= 1
+            client.fail_connect = True
         client.write_gate = self.write_gate
         client.disconnect_gate = self.disconnect_gate
         self.clients.append(client)
@@ -152,6 +157,13 @@ class DeviceTests(unittest.TestCase):
         with self.assertRaises(LightsError):
             select("nope", devices)
 
+    def test_accepts_the_legacy_double_encoded_row(self):
+        rows = [{"address": "AA:BB:CC:DD:EE:FF", "name": "Desk", "protocol": "lotus"}]
+        devices = parse_devices(json.dumps(json.dumps(rows)))
+        self.assertEqual([d.name for d in devices], ["Desk"])
+        with self.assertRaises(LightsError):
+            parse_devices(json.dumps("not a list"))
+
     def test_rejects_bad_rows(self):
         for raw in (
             "not json",
@@ -202,6 +214,25 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         # retried on it rather than surfacing a transient failure.
         self.assertEqual(len(factory.clients), 2)
         self.assertEqual(factory.clients[1].writes, [("char", b"retry")])
+
+    async def test_third_connect_attempt_recovers_a_flaky_controller(self):
+        # Pi hardware: about half of the connects drop during service
+        # discovery. Two failed connects must not fail the write.
+        factory = ClientFactory()
+        factory.fail_connects = 2
+        sessions = BleSessions(client_factory=factory)
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
+        self.assertEqual(len(factory.clients), 3)
+        self.assertEqual(factory.clients[2].writes, [("char", b"first")])
+
+    async def test_gives_up_after_three_connect_attempts(self):
+        factory = ClientFactory()
+        factory.fail_connects = 3
+        sessions = BleSessions(client_factory=factory)
+        with self.assertRaisesRegex(OSError, "synthetic connect failure"):
+            await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
+        self.assertEqual(len(factory.clients), 3)
+        self.assertEqual(sessions.sessions, {})
 
     async def test_idle_expiry_closes_the_client(self):
         factory = ClientFactory()
@@ -260,6 +291,26 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         result = await service.apply("", "power", "off")
         self.assertEqual(result, "Done for 1 of 2 lights.")
         self.assertIn("Shelf:", service.describe())
+
+    async def test_timeout_replaces_the_last_success_in_the_list(self):
+        gate = asyncio.Event()
+        factory = ClientFactory()
+        service = LightService(
+            parse_devices(
+                json.dumps([{"address": "AA:BB:CC:DD:EE:FF", "name": "Desk", "protocol": "lotus"}])
+            ),
+            BleSessions(client_factory=factory),
+        )
+        await service.apply("Desk", "power", "on")
+        self.assertIn("Last command sent", service.describe())
+        factory.clients[0].write_gate = gate
+        with (
+            unittest.mock.patch("lights.service.WRITE_BUDGET", 0.05),
+            self.assertRaisesRegex(LightsError, "no answer within"),
+        ):
+            await service.apply("Desk", "power", "off")
+        self.assertIn("0 of 1 answered; no answer within", service.describe())
+        gate.set()
 
     async def test_unknown_and_disabled(self):
         service = LightService([], BleSessions(client_factory=ClientFactory()))

@@ -39,6 +39,10 @@ def parse_devices(raw: str) -> list[Device]:
         return []
     try:
         rows = json.loads(raw)
+        # The legacy settings row stores the list as a JSON string, so a value
+        # copied straight from assistant.db is encoded twice. Accept that once.
+        if isinstance(rows, str):
+            rows = json.loads(rows)
     except json.JSONDecodeError as exc:
         raise LightsError("lights.devices is not valid JSON") from exc
     if not isinstance(rows, list):
@@ -149,6 +153,9 @@ class LightService:
                             self._colors[item.address] = protocol.canonical_color(value)
                         done += 1
         except TimeoutError as exc:
+            # Record the outcome so lights_list does not keep reporting the
+            # previous success after a write that ran out of time.
+            self._last = f"{done} of {len(chosen)} answered; no answer within {WRITE_BUDGET:g}s"
             raise LightsError(f"no answer within {WRITE_BUDGET:g}s") from exc
         if failures:
             detail = "; ".join(failures)

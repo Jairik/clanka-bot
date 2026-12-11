@@ -339,7 +339,7 @@ def main() -> int:
         log.info("lights: MCP disabled until opt-in, bearer and device list are configured")
     try:
         asyncio.run(serve(addr, token, devices, idle_s, enabled))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, LightsError) as exc:
         log.error("lights: %s", exc)
         return 1
     return 0

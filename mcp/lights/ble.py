@@ -2,7 +2,8 @@
 
 The legacy Go assistant already kept a long-lived ``ble.py`` helper and this
 module preserves its proven behaviour: a client stays connected after a write,
-a lost link is dropped and retried once, and idle clients are released. The
+a lost link is dropped and reconnected (up to three attempts in all), and idle
+clients are released. The
 difference is that there is no second process hop: the MCP server and the
 Bleak loop live in the same process, so two successive operations reuse one
 connection and a reconnect happens in place.
@@ -14,9 +15,20 @@ Bluetooth stack or the dependency installed.
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 import time
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable, Optional
+from typing import Callable, Optional
+
+log = logging.getLogger("lights")
+_MAC = re.compile(r"(?:[0-9A-Fa-f]{2}[:_-]){5}[0-9A-Fa-f]{2}")
+
+
+def _reason(exc: BaseException) -> str:
+    """One log-safe line: exception type and message with addresses masked."""
+    text = _MAC.sub("<addr>", str(exc).strip().splitlines()[-1] if str(exc).strip() else "")
+    return f"{type(exc).__name__}: {text}"[:200] if text else type(exc).__name__
 
 
 def _default_client(address: str, timeout: float = 10):
@@ -47,8 +59,14 @@ class BleSessions:
         client_factory: Optional[Callable[..., object]] = None,
         idle_s: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
+        attempts: int = 3,
     ) -> None:
         self._factory = client_factory or _default_client
+        # On the Pi about half of the connects to these controllers drop during
+        # service discovery within 2-5 s, so two attempts left one write in four
+        # unanswered. A third attempt still fits the service's write budget,
+        # which bounds the slow case where BlueZ keeps aborting the link.
+        self._attempts = max(1, attempts)
         self._idle_s = idle_s
         self._clock = clock
         self._sessions: dict[str, Session] = {}
@@ -63,20 +81,25 @@ class BleSessions:
             raise ValueError("missing address")
         async with self._lock:
             last_error: Optional[BaseException] = None
-            for attempt in range(2):
+            for attempt in range(self._attempts):
+                last = attempt == self._attempts - 1
                 session = self._sessions.get(address)
                 if session is None or not connected(session.client):
                     await self._drop(address)
                     client = self._factory(address, timeout=10)
+                    started = time.monotonic()
                     try:
                         await client.connect()
                     except asyncio.CancelledError:
+                        log.warning("lights: connect attempt %d cancelled after %.1fs", attempt + 1, time.monotonic() - started)
                         raise
                     except Exception as exc:  # noqa: BLE001 - the reason is reported
+                        log.warning("lights: connect attempt %d failed after %.1fs: %s", attempt + 1, time.monotonic() - started, _reason(exc))
                         last_error = exc
-                        if attempt:
+                        if last:
                             raise
                         continue
+                    log.info("lights: connected on attempt %d in %.1fs", attempt + 1, time.monotonic() - started)
                     session = Session(client, used=self._clock())
                     self._sessions[address] = session
                 session.used = self._clock()
@@ -85,10 +108,11 @@ class BleSessions:
                     return
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:  # noqa: BLE001 - retried once, then raised
+                except Exception as exc:  # noqa: BLE001 - retried, then raised
+                    log.warning("lights: write attempt %d failed: %s", attempt + 1, _reason(exc))
                     last_error = exc
                     await self._drop(address)
-                    if attempt:
+                    if last:
                         raise
             if last_error is not None:
                 raise last_error

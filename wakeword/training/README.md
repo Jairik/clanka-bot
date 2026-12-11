@@ -298,7 +298,7 @@ evaluation sweeps 0.3 to 0.7; pick from the table rather than guessing.
 
 `WAKEWORD_MODELS` is the comma-separated list of detectors the assistant asks
 for; the older `WAKEWORD_MODEL` still names one. The house default is
-`clanker,yo_dipshit,botbitch`, and each detector has its own threshold in
+`clanker,yo_dipshit,bitchbot`, and each detector has its own threshold in
 `WAKEWORD_THRESHOLDS`. `clanker` clears the bar that matters for a synthetic-only
 model: 96.7% recall on a voice it never heard, no wake on ordinary speech, and
 0.3 false wakes per hour of background audio. `okay_nabu`, `hey_jarvis`,
@@ -310,10 +310,11 @@ name is ignored by the assistant. Several models work in one service and share
 the feature extractor, but their false wakes add up; keep a model in the list
 only while it earns its keep.
 
-The `botbitch` recipe trains on prefixed positives ("hey botbitch", "okay
-botbitch", "listen botbitch", ...) so lead-in words do not hide the phrase, and
-puts bare "bot", "bitch" and "robot bitch" in the hard negatives so the second
-half alone should not wake it.
+The `bitchbot` recipe trains on prefixed positives ("hey bitchbot", "okay
+bitchbot", "listen bitchbot", ...) so lead-in words do not hide the phrase, and
+puts `botbitch`, bare "bot"/"bitch" and reversals in the hard negatives. The
+older `botbitch` detector is kept in the tree but is no longer in the default
+allowlist; re-add it only if its cross-trigger on `bitchbot` is acceptable.
 
 ## Not verified here
 

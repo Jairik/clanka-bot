@@ -73,7 +73,7 @@ func Load() (Config, error) {
 		WakeWordAddr: env("VOICE_WAKEWORD_ADDR", "wakeword:10400"),
 		// Comma-separated. The service is asked for every name, and only these
 		// names may start a turn; anything else it fires is ignored.
-		WakeWord:      env("VOICE_WAKE_WORD", "clanker,yo_dipshit,botbitch"),
+		WakeWord:      env("VOICE_WAKE_WORD", "clanker,yo_dipshit,bitchbot"),
 		STTAddr:       env("VOICE_STT_ADDR", "stt:10300"),
 		STTLanguage:   env("VOICE_STT_LANGUAGE", "en"),
 		STTModel:      env("VOICE_STT_MODEL", ""),
@@ -203,7 +203,7 @@ func duration(key string, fallback time.Duration) time.Duration {
 }
 
 // WakeWords splits the configured allowlist. A name may be a house-trained
-// detector ("clanker", "yo_dipshit", "botbitch") or an upstream one
+// detector ("clanker", "yo_dipshit", "bitchbot") or an upstream one
 // ("okay_nabu"). Empty entries are dropped so a trailing comma is harmless.
 func (c Config) WakeWords() []string {
 	var names []string

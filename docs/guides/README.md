@@ -465,7 +465,7 @@ level, produced no false barge-in; if that changes in a louder room,
 `WAKEWORD_MODELS` is an explicit, comma-separated wake-word allowlist; every
 model in it is requested from `wakeword`, and a detection from any other name is
 ignored before it can start a turn. The default is the house set
-(`clanker,yo_dipshit,botbitch`); each extra model adds its own false wakes, so
+(`clanker,yo_dipshit,bitchbot`); each extra model adds its own false wakes, so
 drop one if it stops earning its keep. To add an upstream model:
 
 ```sh

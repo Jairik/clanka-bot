@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Iterable, Optional
 
 from . import protocol
-from .ble import BleSessions
+from .ble import BleSessions, mask_addresses
 
 ADDRESS = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 WRITE_BUDGET = 14.0
@@ -179,7 +179,7 @@ class LightService:
 
 
 def reason(exc: BaseException) -> str:
-    text = str(exc).strip()
+    text = mask_addresses(str(exc).strip())
     if not text:
         text = exc.__class__.__name__
     lines = [line.strip() for line in text.splitlines() if line.strip()]

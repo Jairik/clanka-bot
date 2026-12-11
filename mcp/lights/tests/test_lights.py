@@ -22,7 +22,7 @@ from lights import mcp as mcp_module  # noqa: E402
 from lights import protocol  # noqa: E402
 from lights.ble import BleSessions, _reason  # noqa: E402
 from lights.mcp import LightsMcp  # noqa: E402
-from lights.service import Device, LightService, LightsError, parse_devices, select  # noqa: E402
+from lights.service import Device, LightService, LightsError, parse_devices, reason, select  # noqa: E402
 
 
 class FakeClient:
@@ -240,14 +240,36 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         text = _reason(
             OSError(
                 "failed AA:BB:CC:DD:EE:FF and AA-BB-CC-DD-EE-FF and "
-                "AABBCCDDEEFF and AA.BB.CC.DD.EE.FF"
+                "AABBCCDDEEFF and AA.BB.CC.DD.EE.FF and AABB.CCDD.EEFF"
             )
         )
         self.assertNotIn("AA:BB", text)
         self.assertNotIn("AA-BB", text)
         self.assertNotIn("AABBCC", text)
         self.assertNotIn("AA.BB", text)
-        self.assertEqual(text.count("<addr>"), 4)
+        self.assertNotIn("AABB.", text)
+        self.assertEqual(text.count("<addr>"), 5)
+
+    def test_list_reason_masks_addresses(self):
+        text = reason(OSError("controller AA:BB:CC:DD:EE:FF did not answer"))
+        self.assertNotIn("AA:BB", text)
+        self.assertIn("<addr>", text)
+
+    async def test_budget_is_rechecked_after_the_client_factory(self):
+        factory = ClientFactory()
+
+        def slow_factory(address, timeout=10):
+            time.sleep(0.05)
+            return factory(address, timeout)
+
+        sessions = BleSessions(client_factory=slow_factory)
+        with self.assertRaises(TimeoutError):
+            await sessions.write(
+                "AA:BB:CC:DD:EE:FF", "char", b"first", deadline=time.monotonic() + 0.01
+            )
+        # The factory ran, but the expired budget must stop the connect.
+        self.assertEqual(len(factory.clients), 1)
+        self.assertEqual(factory.clients[0].connects, 0)
 
     def test_deeply_nested_legacy_json_is_rejected(self):
         raw = json.dumps("[" * 20000 + "]" * 20000)

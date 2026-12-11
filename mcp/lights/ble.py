@@ -25,13 +25,19 @@ log = logging.getLogger("lights")
 _MAC = re.compile(
     r"(?i)(?<![0-9a-f])(?:(?:[0-9a-f]{2}[:_-]){5}[0-9a-f]{2}"
     r"|(?:[0-9a-f]{2}\.){5}[0-9a-f]{2}"
+    r"|(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}"
     r"|[0-9a-f]{12})(?![0-9a-f])"
 )
 
 
+def mask_addresses(text: str) -> str:
+    """Replace colon, hyphen, dotted and compact Bluetooth addresses."""
+    return _MAC.sub("<addr>", text)
+
+
 def _reason(exc: BaseException) -> str:
     """One log-safe line: exception type and message with addresses masked."""
-    text = _MAC.sub("<addr>", str(exc).strip().splitlines()[-1] if str(exc).strip() else "")
+    text = mask_addresses(str(exc).strip().splitlines()[-1] if str(exc).strip() else "")
     return f"{type(exc).__name__}: {text}"[:200] if text else type(exc).__name__
 
 
@@ -86,20 +92,31 @@ class BleSessions:
         if not address:
             raise ValueError("missing address")
         async with self._lock:
+            def remaining() -> float:
+                if deadline is None:
+                    return 10.0
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("write budget exhausted")
+                return min(10.0, left)
+
             last_error: Optional[BaseException] = None
             for attempt in range(self._attempts):
                 last = attempt == self._attempts - 1
-                timeout = 10.0
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("write budget exhausted")
-                    # Do not give a connect more time than the caller has left.
-                    timeout = min(timeout, remaining)
+                timeout = remaining()
                 session = self._sessions.get(address)
                 if session is None or not connected(session.client):
                     await self._drop(address)
+                    # Cleanup can await Bleak's disconnect reply; re-check the
+                    # budget before starting a fresh connect.
+                    timeout = remaining()
                     client = self._factory(address, timeout=timeout)
+                    # Constructing a Bleak client can take measurable time too.
+                    timeout = remaining()
+                    try:
+                        client.timeout = timeout
+                    except Exception:  # noqa: BLE001 - not every fake exposes it
+                        pass
                     started = time.monotonic()
                     try:
                         await client.connect()
@@ -116,6 +133,7 @@ class BleSessions:
                     session = Session(client, used=self._clock())
                     self._sessions[address] = session
                 session.used = self._clock()
+                remaining()
                 try:
                     await session.client.write_gatt_char(characteristic, payload, response=False)
                     return

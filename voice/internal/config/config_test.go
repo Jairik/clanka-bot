@@ -34,6 +34,9 @@ func TestLoadDefaults(t *testing.T) {
 	if got, want := cfg.WakeWords(), []string{"clanker", "yo_dipshit", "bitchbot"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("wake allowlist = %v, want %v", got, want)
 	}
+	if got, want := cfg.WakeThresholds, map[string]float64{"clanker": 0.7, "yo_dipshit": 0.9, "bitchbot": 0.97}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("wake thresholds = %v, want %v", got, want)
+	}
 	if cfg.StateDir != "/data" || !cfg.MicEnabled || cfg.SinkMode != "pulse" || !cfg.Duck {
 		t.Fatalf("audio/state defaults = %+v", cfg)
 	}
@@ -91,5 +94,46 @@ func TestBusyAddrRejectsAPublicHost(t *testing.T) {
 	t.Setenv("VOICE_BUSY_ADDR", "192.0.2.10:8789")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected a public busy address to fail")
+	}
+}
+
+func TestLoadRejectsEmptyWakeAllowlist(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	t.Setenv("VOICE_WAKE_WORD", ", ,")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an empty allowlist to fail")
+	}
+}
+
+func TestLoadRejectsThresholdOutsideAllowlist(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	t.Setenv("VOICE_WAKEWORD_THRESHOLDS", "clanker:0.7,okay_nabu:0.5")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected a threshold for an unlisted model to fail")
+	}
+}
+
+func TestLoadRejectsMalformedThreshold(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	t.Setenv("VOICE_WAKEWORD_THRESHOLDS", "clanker=0.7")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected a malformed threshold to fail")
+	}
+}
+
+func TestLoadAcceptsTailoredAllowlistAndThresholds(t *testing.T) {
+	t.Setenv("VOICE_HERMES_API_KEY", "api-key")
+	t.Setenv("VOICE_MCP_TOKEN", "long-enough-token-1234")
+	t.Setenv("VOICE_WAKE_WORD", "clanker")
+	t.Setenv("VOICE_WAKEWORD_THRESHOLDS", "clanker:0.6")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.WakeThresholds["clanker"]; got != 0.6 {
+		t.Fatalf("clanker threshold = %v", got)
 	}
 }

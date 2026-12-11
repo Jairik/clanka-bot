@@ -25,12 +25,15 @@ type Config struct {
 	// Wyoming services
 	WakeWordAddr string
 	WakeWord     string
-	STTAddr      string
-	STTLanguage  string
-	STTModel     string
-	TTSAddr      string
-	TTSVoice     string
-	TTSRate      float64
+	// WakeThresholds is the per-model detection threshold map sent with every
+	// detect request. The service's global threshold is only a fallback.
+	WakeThresholds map[string]float64
+	STTAddr        string
+	STTLanguage    string
+	STTModel       string
+	TTSAddr        string
+	TTSVoice       string
+	TTSRate        float64
 
 	// Pulse / audio
 	MicEnabled  bool
@@ -100,6 +103,30 @@ func Load() (Config, error) {
 		MCPToken:      os.Getenv("VOICE_MCP_TOKEN"),
 		BusyAddr:      env("VOICE_BUSY_ADDR", ""),
 		LogLevel:      env("VOICE_LOG_LEVEL", "info"),
+	}
+	thresholds, err := parseWakeThresholds(env("VOICE_WAKEWORD_THRESHOLDS", "clanker:0.7,yo_dipshit:0.9,bitchbot:0.97"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.WakeThresholds = thresholds
+	if len(cfg.WakeThresholds) == 0 {
+		return Config{}, errors.New("VOICE_WAKEWORD_THRESHOLDS must name at least one model")
+	}
+	words := cfg.WakeWords()
+	if len(words) == 0 {
+		return Config{}, errors.New("VOICE_WAKE_WORD must name at least one model")
+	}
+	for name := range cfg.WakeThresholds {
+		found := false
+		for _, word := range words {
+			if word == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return Config{}, fmt.Errorf("VOICE_WAKEWORD_THRESHOLDS names %q, which is not in VOICE_WAKE_WORD", name)
+		}
 	}
 	if strings.TrimSpace(cfg.HermesAPIKey) == "" {
 		return Config{}, errors.New("VOICE_HERMES_API_KEY is required")
@@ -200,6 +227,30 @@ func duration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+// parseWakeThresholds reads name:value pairs. Empty entries are dropped; a
+// malformed pair or a value outside 0..1 fails startup instead of silently
+// falling back to the service's global threshold.
+func parseWakeThresholds(raw string) (map[string]float64, error) {
+	out := make(map[string]float64)
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		name, value, ok := strings.Cut(entry, ":")
+		if !ok {
+			return nil, fmt.Errorf("VOICE_WAKEWORD_THRESHOLDS: want name:value, got %q", entry)
+		}
+		name = strings.TrimSpace(name)
+		threshold, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		if name == "" || err != nil || threshold < 0 || threshold > 1 {
+			return nil, fmt.Errorf("VOICE_WAKEWORD_THRESHOLDS: invalid entry %q", entry)
+		}
+		out[name] = threshold
+	}
+	return out, nil
 }
 
 // WakeWords splits the configured allowlist. A name may be a house-trained

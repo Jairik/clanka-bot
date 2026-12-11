@@ -163,7 +163,7 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	// unavailable; keep its handshake/read timeout short so a slow or wedged
 	// VAD service never outlasts the capture window.
 	vadClient := wyoming.NewClient(cfg.STTAddr, wyoming.WithTimeout(500*time.Millisecond))
-	wake := wyomingadapter.NewWake(wakeClient, cfg.WakeWords(), captureWire)
+	wake := wyomingadapter.NewWake(wakeClient, cfg.WakeWords(), cfg.WakeThresholds, captureWire)
 	stt := wyomingadapter.NewSTT(sttClient, wyoming.TranscribeOptions{
 		Language: cfg.STTLanguage,
 		Name:     cfg.STTModel,

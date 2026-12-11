@@ -660,6 +660,10 @@ services:
       VOICE_STATE_DIR: /data
       VOICE_WAKEWORD_ADDR: "wakeword:10400"
       VOICE_WAKE_WORD: ${VOICE_WAKE_WORDS:-${WAKEWORD_MODELS:-${WAKEWORD_MODEL:-clanker,yo_dipshit,bitchbot}}}
+      # Per-model thresholds sent with every Detect request. Without this the
+      # bridge would inherit the service's global 0.5, where bitchbot has
+      # measured false accepts.
+      VOICE_WAKEWORD_THRESHOLDS: ${VOICE_WAKEWORD_THRESHOLDS:-${WAKEWORD_THRESHOLDS:-clanker:0.7,yo_dipshit:0.9,bitchbot:0.97}}
       VOICE_STT_ADDR: "stt:10300"
       VOICE_STT_MODEL: ${STT_MODEL:-parakeet-tdt-0.6b-v2}
       VOICE_STT_LANGUAGE: ${STT_LANGUAGE:-en}

@@ -104,7 +104,7 @@ const defaultVADOpenTimeout = 500 * time.Millisecond
 // AllowsWake reports whether a detection may start (or interrupt) a turn.
 func (c LoopConfig) AllowsWake(name string) bool {
 	if len(c.WakeWords) == 0 {
-		return true
+		return false
 	}
 	for _, allowed := range c.WakeWords {
 		if allowed == name {

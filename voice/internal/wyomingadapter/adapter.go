@@ -13,25 +13,26 @@ import (
 
 // Wake adapts the Wyoming detect client to bridge.WakeService.
 type Wake struct {
-	client  *wyoming.Client
-	names   []string
-	allowed map[string]bool
-	format  wyoming.Format
+	client     *wyoming.Client
+	names      []string
+	thresholds map[string]float64
+	allowed    map[string]bool
+	format     wyoming.Format
 }
 
 // NewWake builds a wake service. names is the explicit allowlist sent with
 // every detect request and enforced again on the reply.
-func NewWake(client *wyoming.Client, names []string, format wyoming.Format) *Wake {
+func NewWake(client *wyoming.Client, names []string, thresholds map[string]float64, format wyoming.Format) *Wake {
 	allowed := make(map[string]bool, len(names))
 	for _, name := range names {
 		allowed[name] = true
 	}
-	return &Wake{client: client, names: names, allowed: allowed, format: format}
+	return &Wake{client: client, names: names, thresholds: thresholds, allowed: allowed, format: format}
 }
 
 // Open starts a detection stream.
 func (w *Wake) Open(ctx context.Context) (bridge.WakeStream, error) {
-	stream, err := w.client.Detect(ctx, w.names, w.format)
+	stream, err := w.client.Detect(ctx, w.names, w.format, wyoming.WithDetectThresholds(w.thresholds))
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +56,7 @@ func (s *wakeStream) pump() {
 	s.mu.Lock()
 	s.err = err
 	s.mu.Unlock()
-	if err == nil && detected && (len(s.allowed) == 0 || s.allowed[detection.Name]) {
+	if err == nil && detected && len(s.allowed) > 0 && s.allowed[detection.Name] {
 		s.detections <- bridge.Detection{Name: detection.Name}
 	}
 }

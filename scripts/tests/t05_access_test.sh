@@ -205,7 +205,7 @@ else
 fi
 docker exec "$CID" sh -c 'test -d /opt/data && test -d /workspace' ||
 	fail "core is missing its home or workspace volume"
-docker exec "$CID" sh -c 'test "$HERMES_WRITE_SAFE_ROOT" = /workspace:/opt/data && test "$HERMES_DASHBOARD_FILES_ROOT" = /workspace' ||
+docker exec "$CID" sh -c 'test "$HERMES_WRITE_SAFE_ROOT" = /workspace:/opt/data/SOUL.md:/opt/data/memories:/opt/data/skills && test "$HERMES_DASHBOARD_FILES_ROOT" = /workspace' ||
 	fail "the write-safe or Webapp file root is not the workspace and durable home"
 docker exec "$CID" sh -c 'test "$FIRECRAWL_API_URL" = http://firecrawl-api:3002' ||
 	fail "the extract backend URL is not the private firecrawl-api service"

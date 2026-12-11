@@ -554,6 +554,16 @@ check_firecrawl_isolation() {
 		if [[ "$port_count" -ne 0 ]]; then
 			fail "$svc: must publish no host ports; Firecrawl is reached only on core-extract/extract-backend"
 		fi
+		# Firecrawl parses untrusted pages. rabbitmq and postgres are NNP_ONLY
+		# (their entrypoints need root to chown), so check_privileges does not
+		# cover them; these host escapes are refused for every firecrawl-*
+		# service here instead. network_mode: host would bypass every network
+		# rule above while exposing the unauthenticated API on the LAN.
+		for key in privileged cap_add network_mode pid ipc userns_mode devices volumes_from; do
+			if [[ "$(key_count "$key" "$block")" -ne 0 ]]; then
+				fail "$svc: $key is not allowed on a Firecrawl service"
+			fi
+		done
 		case "$svc" in
 		firecrawl-redis | firecrawl-rabbitmq | firecrawl-postgres)
 			nets="$(network_names "$block")"
@@ -733,8 +743,8 @@ check_core_isolation() {
 	# The workspace is always writable; the durable home is a second root so the
 	# agent can edit SOUL.md, memories and skills. Hermes keeps its own hard
 	# denials for secrets inside those roots.
-	[[ "$(unquote "$(environment_value HERMES_WRITE_SAFE_ROOT "$block")")" == "/workspace:/opt/data" ]] ||
-		fail "core: HERMES_WRITE_SAFE_ROOT must be /workspace:/opt/data"
+	[[ "$(unquote "$(environment_value HERMES_WRITE_SAFE_ROOT "$block")")" == "/workspace:/opt/data/SOUL.md:/opt/data/memories:/opt/data/skills" ]] ||
+		fail "core: HERMES_WRITE_SAFE_ROOT must be /workspace:/opt/data/SOUL.md:/opt/data/memories:/opt/data/skills"
 	[[ "$(unquote "$(environment_value HERMES_DASHBOARD_FILES_ROOT "$block")")" == "/workspace" ]] ||
 		fail "core: HERMES_DASHBOARD_FILES_ROOT must be /workspace so the Webapp Files panel cannot browse the durable home"
 	for envkey in HERMES_DASHBOARD_BASIC_AUTH_USERNAME \

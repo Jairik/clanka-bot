@@ -82,9 +82,10 @@ first-boot entrypoint; it does not fork the runtime.
   `core-lights`; both host publications stay on `127.0.0.1`. It runs as uid
   `10000:10000` with `cap_drop: ALL`, `no-new-privileges`, `pids_limit: 256`,
   `init` and a read-only root. `HERMES_WRITE_SAFE_ROOT` covers
-  `/workspace:/opt/data`, so the agent can maintain its own `SOUL.md`,
-  memories and skills; Hermes still hard-denies `.env`, token, vault, pairing
-  and SSH paths, and the Webapp file browser stays rooted at `/workspace`.
+  `/workspace` plus exactly `/opt/data/SOUL.md`, `/opt/data/memories` and
+  `/opt/data/skills`, so the agent can maintain its persona without
+  `config.yaml`, `cron/`, `hooks/` or `plugins/` becoming writable; the Webapp
+  file browser stays rooted at `/workspace`.
 - `scripts/check-compose.sh` enforces that boundary, including the credential
   allowlist and the Webapp's `/workspace` file root. The black-box suite is
   `bash scripts/tests/check_compose_test.sh`; the disposable pinned-runtime

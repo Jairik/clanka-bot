@@ -57,10 +57,10 @@ web:
 
 terminal:
   # The container is the sandbox (ADR-0009). cwd is the separate workspace
-  # volume. HERMES_WRITE_SAFE_ROOT=/workspace:/opt/data also lets the agent
-  # maintain its own SOUL.md, memories and skills in HERMES_HOME; Hermes still
-  # hard-denies .env, OAuth/token files, vault/, mcp-tokens/, pairing/ and
-  # ~/.ssh inside that root. Reads and the terminal are not path-confined, so
+  # volume. HERMES_WRITE_SAFE_ROOT (docker-compose.yml) also lists SOUL.md,
+  # memories/ and skills/ in HERMES_HOME, and nothing else there, so the agent
+  # can maintain its persona without config.yaml, cron/, hooks/ or plugins/
+  # becoming writable through the file tools. Reads and the terminal are not path-confined, so
   # the container holds no host paths, Docker socket, D-Bus, Pulse socket or
   # unrelated secrets.
   backend: "local"

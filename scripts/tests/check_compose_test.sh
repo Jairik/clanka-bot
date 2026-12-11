@@ -662,7 +662,7 @@ write_core_service() {
       OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
       SEARXNG_URL: "http://web-search:8080"
       FIRECRAWL_API_URL: "http://firecrawl-api:3002"
-      HERMES_WRITE_SAFE_ROOT: "/workspace:/opt/data"
+      HERMES_WRITE_SAFE_ROOT: "/workspace:/opt/data/SOUL.md:/opt/data/memories:/opt/data/skills"
       HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${CLANKA_CORE_WEBAPP_USERNAME:-}
       HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${CLANKA_CORE_WEBAPP_PASSWORD:-}
       HERMES_DASHBOARD_BASIC_AUTH_SECRET: ${CLANKA_CORE_WEBAPP_SECRET:-}
@@ -740,6 +740,38 @@ test_rejects_firecrawl_host_port() {
 	run_check
 	assert_status 1 "a host publication on Firecrawl fails"
 	assert_out_contains "the private Firecrawl rule is named" "firecrawl-api: must publish no host ports"
+}
+
+test_rejects_firecrawl_host_network() {
+	new_fixture
+	write_valid_assistant_compose
+	write_core_service
+	write_firecrawl_service
+	sed -i '/^  firecrawl-api:/,$ s|^    pids_limit: 256$|    pids_limit: 256\n    network_mode: host|' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "host networking on Firecrawl fails"
+	assert_out_contains "the Firecrawl host-escape rule is named" "firecrawl-api: network_mode is not allowed on a Firecrawl service"
+}
+
+test_rejects_firecrawl_privileged() {
+	new_fixture
+	write_valid_assistant_compose
+	write_core_service
+	write_firecrawl_service
+	sed -i '/^  firecrawl-api:/,$ s|^    pids_limit: 256$|    pids_limit: 256\n    privileged: true|' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "a privileged Firecrawl service fails"
+	assert_out_contains "the Firecrawl host-escape rule is named" "firecrawl-api: privileged is not allowed on a Firecrawl service"
+}
+
+test_rejects_whole_home_write_root() {
+	new_fixture
+	write_valid_assistant_compose
+	write_core_service
+	sed -i 's|HERMES_WRITE_SAFE_ROOT: "/workspace:/opt/data/SOUL.md:/opt/data/memories:/opt/data/skills"|HERMES_WRITE_SAFE_ROOT: "/workspace:/opt/data"|' "$FIXTURE/docker-compose.yml"
+	run_check
+	assert_status 1 "a whole-home write root fails"
+	assert_out_contains "the narrow write-root rule is named" "core: HERMES_WRITE_SAFE_ROOT must be"
 }
 
 test_rejects_core_depends_on_firecrawl() {
@@ -1270,6 +1302,9 @@ run_test test_rejects_voice_non_loopback_busy_addr
 run_test test_rejects_web_search_health_dependency
 run_test test_accepts_firecrawl_extract_stack
 run_test test_rejects_firecrawl_host_port
+run_test test_rejects_firecrawl_host_network
+run_test test_rejects_firecrawl_privileged
+run_test test_rejects_whole_home_write_root
 run_test test_rejects_core_depends_on_firecrawl
 run_test test_requires_local_firecrawl_url_on_core
 run_test test_accepts_core_isolation_policy

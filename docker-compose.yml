@@ -473,10 +473,16 @@ services:
     cap_drop:
       - ALL
     pids_limit: 256
-    # Pi-sized: one browser page and one queue worker. Five Node processes in
-    # the API image sit near 1.7 GiB after a few scrapes, so this needs real
-    # headroom; raise the FIRECRAWL_* overrides on a larger host.
+    # Pi-sized: one queue worker (NUQ_WORKER_COUNT) and one Playwright page.
+    # The API image's Node processes sit near 1.7 GiB after a few scrapes, so
+    # this needs real headroom. memswap_limit equal to mem_limit disables swap,
+    # so a runaway scrape is OOM-killed instead of thrashing the SD card.
     mem_limit: 3g
+    memswap_limit: 3g
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
     networks: [core-extract, extract-backend, extract-egress]
     environment:
       HOST: "0.0.0.0"
@@ -499,13 +505,9 @@ services:
       PLAYWRIGHT_MICROSERVICE_URL: "http://firecrawl-playwright:3000/scrape"
       NUQ_RABBITMQ_URL: "amqp://firecrawl-rabbitmq:5672"
       HARNESS_STARTUP_TIMEOUT_MS: "60000"
-      NUM_WORKERS_PER_QUEUE: ${FIRECRAWL_WORKERS_PER_QUEUE:-1}
       # Upstream defaults to 5 NUQ workers; that many Node processes do not
       # fit a 1g container (and OOM-kill the harness on boot).
       NUQ_WORKER_COUNT: ${FIRECRAWL_NUQ_WORKERS:-1}
-      CRAWL_CONCURRENT_REQUESTS: ${FIRECRAWL_CRAWL_CONCURRENT_REQUESTS:-1}
-      MAX_CONCURRENT_JOBS: ${FIRECRAWL_MAX_CONCURRENT_JOBS:-1}
-      BROWSER_POOL_SIZE: ${FIRECRAWL_BROWSER_POOL_SIZE:-1}
       TZ: ${TZ:-UTC}
     depends_on:
       firecrawl-redis:
@@ -541,6 +543,7 @@ services:
       - ALL
     pids_limit: 256
     mem_limit: 1g
+    memswap_limit: 1g
     read_only: true
     tmpfs:
       - /tmp:mode=1777,size=256m
@@ -574,6 +577,7 @@ services:
       - ALL
     pids_limit: 256
     mem_limit: 256m
+    memswap_limit: 256m
     read_only: true
     user: "999:999"
     tmpfs:
@@ -600,6 +604,7 @@ services:
       - no-new-privileges:true
     pids_limit: 256
     mem_limit: 512m
+    memswap_limit: 512m
     tmpfs:
       - /var/lib/rabbitmq:mode=1777,size=256m
     networks: [extract-backend]
@@ -623,6 +628,7 @@ services:
       - no-new-privileges:true
     pids_limit: 256
     mem_limit: 512m
+    memswap_limit: 512m
     networks: [extract-backend]
     environment:
       POSTGRES_USER: "postgres"
@@ -725,11 +731,11 @@ services:
       # vendor. Like SEARXNG_URL this is optional at runtime: core does not
       # depend on the Firecrawl services.
       FIRECRAWL_API_URL: "http://firecrawl-api:3002"
-      # File write and patch tools are confined to the workspace and the
-      # durable home, so the agent can edit SOUL.md, memories and skills.
-      # Hermes still hard-denies .env, OAuth/token files, vault/, mcp-tokens/,
-      # pairing/ and ~/.ssh inside those roots.
-      HERMES_WRITE_SAFE_ROOT: "/workspace:/opt/data"
+      # File write and patch tools are confined to the workspace plus exactly
+      # SOUL.md, memories/ and skills/ in the durable home. config.yaml, cron/,
+      # hooks/ and plugins/ stay outside, so the agent cannot rewrite its own
+      # settings or add code that runs without review.
+      HERMES_WRITE_SAFE_ROOT: "/workspace:/opt/data/SOUL.md:/opt/data/memories:/opt/data/skills"
       # Webapp sign-in. All three are required for a non-loopback bind; empty
       # values make the Webapp fail closed while the API/gateway keep running.
       HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${CLANKA_CORE_WEBAPP_USERNAME:-}

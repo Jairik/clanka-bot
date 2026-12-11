@@ -286,6 +286,7 @@ OPENCODE_GO_API_KEY=synthetic-provider-key
 CLANKA_CORE_WEBAPP_USERNAME=owner
 CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
 CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
+FIRECRAWL_POSTGRES_PASSWORD=synthetic-firecrawl-postgres-password
 EOF
 
 	# Pulse socket and cookie
@@ -406,6 +407,7 @@ OPENCODE_GO_API_KEY=synthetic-provider-key
 CLANKA_CORE_WEBAPP_USERNAME=owner
 CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
 CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
+FIRECRAWL_POSTGRES_PASSWORD=synthetic-firecrawl-postgres-password
 EOF
 run_doctor "$REPO" \
 	XDG_RUNTIME_DIR="$RUN_USER" \
@@ -429,6 +431,7 @@ OPENCODE_GO_API_KEY=synthetic-provider-key
 CLANKA_CORE_WEBAPP_USERNAME=owner
 CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
 CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
+FIRECRAWL_POSTGRES_PASSWORD=synthetic-firecrawl-postgres-password
 EOF
 run_doctor "$REPO" \
 	XDG_RUNTIME_DIR="$RUN_USER" \
@@ -479,6 +482,7 @@ OPENCODE_GO_API_KEY=synthetic-provider-key
 CLANKA_CORE_WEBAPP_USERNAME=owner
 CLANKA_CORE_WEBAPP_PASSWORD=synthetic-webapp-password
 CLANKA_CORE_WEBAPP_SECRET=synthetic-webapp-secret
+FIRECRAWL_POSTGRES_PASSWORD=synthetic-firecrawl-postgres-password
 EOF
 echo "1005" >"$SCENARIO/id-u"
 echo "1005" >"$SCENARIO/id-g"
@@ -840,6 +844,19 @@ run_doctor "$REPO" \
 	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
 assert_nonzero "check 11: quoted-empty value with a comment fails"
 assert_out_contains "check 11: names the quoted-empty provider key" "missing or empty: OPENCODE_GO_API_KEY"
+
+# Check 11 warns, without failing, when the Firecrawl password is a placeholder.
+new_scenario
+REPO="$(new_repo)"
+setup_passing_fixture "$REPO"
+RUN_USER="$SCENARIO/run_user"
+sed -i 's/^FIRECRAWL_POSTGRES_PASSWORD=.*/FIRECRAWL_POSTGRES_PASSWORD=change-me-32-plus-random-characters/' "$REPO/.env"
+run_doctor "$REPO" \
+	XDG_RUNTIME_DIR="$RUN_USER" \
+	HOME="$SCENARIO/home" \
+	DOCTOR_DBUS_SOCKET="$SCENARIO/system_bus_socket"
+assert_status 0 "check 11: placeholder Firecrawl password only warns"
+assert_out_contains "check 11: names the placeholder password" "FIRECRAWL_POSTGRES_PASSWORD is unset or a known placeholder"
 
 # Clean dev box passes all checks and exits 0.
 new_scenario

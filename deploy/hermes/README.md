@@ -71,9 +71,14 @@ sudo systemctl daemon-reload && sudo systemctl enable --now $U hermes-voice
 `HERMES_HOME/.env` also needs `API_SERVER_ENABLED=true`,
 `API_SERVER_HOST=127.0.0.1`, `API_SERVER_PORT=8642`,
 `SEARXNG_URL=http://127.0.0.1:8888`, `HERMES_WRITE_SAFE_ROOT=/home/hermes/workspace`,
-the Webapp `HERMES_DASHBOARD_BASIC_AUTH_*` values and the provider keys.
+and the provider keys.
 `web-search` publishes `127.0.0.1:8888` through the Pi's local
 `docker-compose.override.yml`.
+
+Webapp sign-in: as `hermes`, run `hermes webapp password` (it prompts for the
+password and stores only a scrypt hash in `config.yaml`), then
+`sudo systemctl restart 'hermes-gateway-*'`. Don't set
+`HERMES_DASHBOARD_BASIC_AUTH_*` in `.env`: those override the hash.
 
 Voice config, set with `hermes config set`:
 

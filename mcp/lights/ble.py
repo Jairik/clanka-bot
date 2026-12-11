@@ -80,7 +80,11 @@ class BleSessions:
         self._idle_s = idle_s
         self._clock = clock
         self._sessions: dict[str, Session] = {}
-        self._lock = asyncio.Lock()
+        # One lock per controller: a slow connect or Bleak cleanup on one light
+        # must not block a write to another. The registry lock only guards the
+        # short lock/session bookkeeping, never an await on a device.
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._registry = asyncio.Lock()
 
     @property
     def sessions(self) -> dict[str, Session]:
@@ -91,7 +95,8 @@ class BleSessions:
     ) -> None:
         if not address:
             raise ValueError("missing address")
-        async with self._lock:
+        lock = await self._lock_for(address)
+        async with lock:
             def remaining() -> float:
                 if deadline is None:
                     return 10.0
@@ -164,21 +169,36 @@ class BleSessions:
                 raise last_error
             raise OSError("disconnected")
 
+    async def _lock_for(self, address: str) -> asyncio.Lock:
+        async with self._registry:
+            lock = self._locks.get(address)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._locks[address] = lock
+            return lock
+
     async def close(self, address: str) -> None:
-        async with self._lock:
+        async with await self._lock_for(address):
             await self._drop(address)
 
     async def close_all(self) -> None:
-        async with self._lock:
-            for address in list(self._sessions):
+        async with self._registry:
+            addresses = list(self._sessions)
+        for address in addresses:
+            async with await self._lock_for(address):
                 await self._drop(address)
 
     async def expire(self) -> None:
         """Drop sessions idle past the limit. A missing clock tick is harmless."""
         cutoff = self._clock() - self._idle_s
-        async with self._lock:
-            for address, session in list(self._sessions.items()):
-                if session.used <= cutoff:
+        async with self._registry:
+            rows = list(self._sessions.items())
+        for address, session in rows:
+            if session.used > cutoff:
+                continue
+            async with await self._lock_for(address):
+                current = self._sessions.get(address)
+                if current is not None and current.used <= cutoff:
                     await self._drop(address)
 
     async def run_idle_expiry(self, interval: float = 1.0) -> None:

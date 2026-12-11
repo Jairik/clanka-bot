@@ -289,6 +289,24 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         # not lead to a retry that could race the cleanup's device disconnect.
         self.assertEqual(len(factory.clients), 1)
 
+    async def test_a_slow_connect_does_not_block_another_controller(self):
+        slow = "AA:BB:CC:DD:EE:FF"
+        fast = "BB:CC:DD:EE:FF:AA"
+
+        def factory(address, timeout=10):
+            client = FakeClient(address, timeout)
+            if address == slow:
+                client.connect_delay = 0.3
+            return client
+
+        sessions = BleSessions(client_factory=factory)
+        first = asyncio.create_task(sessions.write(slow, "char", b"slow"))
+        await asyncio.sleep(0.02)
+        started = time.monotonic()
+        await sessions.write(fast, "char", b"fast")
+        self.assertLess(time.monotonic() - started, 0.2)
+        await first
+
     def test_reason_masks_colon_hyphen_compact_and_dotted_addresses(self):
         text = _reason(
             OSError(

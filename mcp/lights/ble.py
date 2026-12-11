@@ -94,8 +94,8 @@ class BleSessions:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("write budget exhausted")
-                    # Do not start a connect with more time than the caller has.
-                    timeout = min(timeout, max(1.0, remaining))
+                    # Do not give a connect more time than the caller has left.
+                    timeout = min(timeout, remaining)
                 session = self._sessions.get(address)
                 if session is None or not connected(session.client):
                     await self._drop(address)

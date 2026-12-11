@@ -228,6 +228,14 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(factory.clients, [])
 
+    async def test_connect_timeout_is_capped_by_the_remaining_budget(self):
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory)
+        await sessions.write(
+            "AA:BB:CC:DD:EE:FF", "char", b"first", deadline=time.monotonic() + 0.05
+        )
+        self.assertLessEqual(factory.clients[0].timeout, 0.05)
+
     def test_reason_masks_colon_hyphen_compact_and_dotted_addresses(self):
         text = _reason(
             OSError(

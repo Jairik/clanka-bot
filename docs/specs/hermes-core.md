@@ -10,9 +10,9 @@ Say **clanker** on the Pi, or open a browser anywhere on the tailnet, and you re
 
 | Decision | Choice |
 | --- | --- |
-| Hermes version | **v1.0.0**, digest-pinned. v1.0.0 shipped 2026-12-08; re-check the spike's v0.23.3 config keys and endpoints against it while building `core`. |
-| Voice bridge language | Go, salvaged from `assistant/`; free to adapt later |
-| Hermes toolsets | Terminal and file on; the container is the sandbox (accepted, see Core) |
+| Hermes version | Stable channel, installed bare with Hermes's own installer; **v1.0.1** on the Pi since 2026-12-10. Updates go through `hermes update` (amended 2026-12-10). |
+| Voice | Hermes's built-in wake word, STT and TTS on the CLI surface; no Go bridge (amended 2026-12-10) |
+| Hermes toolsets | Terminal and file on; the `hermes` user plus a systemd sandbox drop-in is the sandbox (amended 2026-12-10, see Core) |
 | Browser client | Hermes Webapp, no custom build |
 | Pi RAM | Accepted; no budget gate |
 | Delivery | One PR: core, voice, integrations, then deletion |
@@ -24,16 +24,12 @@ Say **clanker** on the Pi, or open a browser anywhere on the tailnet, and you re
 flowchart LR
   subgraph Pi["Pi (Tailscale)"]
     H["core: Hermes Agent<br/>SOUL.md, memory, skills, cron<br/>API :8642"]
-    V["voice (Go): wake → STT → Hermes → TTS<br/>+ speaker MCP"]
-    W[wakeword] --- V
-    S[stt Parakeet] --- V
-    T[tts Pocket] --- V
+    V["hermes-voice: Hermes CLI wake surface<br/>openWakeWord → faster-whisper → Piper"]
     M["mcp/*: github, spotify,<br/>lights, ntfy"]
     X[SearXNG]
     SO[soloist]
-    V -->|/v1 stream + session key| H
+    V -->|same HERMES_HOME| H
     H -->|MCP| M
-    H -->|MCP: speak, play_sound, set_volume| V
     H --> X
     M --> SO
   end
@@ -46,13 +42,13 @@ flowchart LR
 
 | Path | Language | Responsibility |
 | --- | --- | --- |
-| `core/` | config | Hermes image pin, `config.yaml`, `SOUL.md`, `skills/`, MCP server list, persistent `HERMES_HOME` volume, API on `:8642` |
-| `voice/` | Go | Pulse mic → `clanker` wake → Parakeet STT → Hermes `/v1` stream → Pocket TTS, Spotify ducking, earcons. Serves a speaker MCP (`speak`, `play_sound`, `set_volume`) so Hermes cron and tools can talk aloud. Salvaged from `assistant/internal/{wyoming,audio,playback,sound}`. |
-| `services/` | existing | `wakeword`, `stt`, `tts`, `searxng`, `soloist`, unchanged |
+| `core/` | config | Hermes `config.yaml`, `SOUL.md`, `skills/` and MCP server list, applied to the bare install's `HERMES_HOME` (`/home/hermes/.hermes`); API on `127.0.0.1:8642` |
+| `voice/` | none | Dropped (amended 2026-12-10). Hermes's built-in voice runs as `hermes-voice.service`, see [`deploy/hermes`](../../deploy/hermes/README.md). |
+| `services/` | existing | `searxng` and `soloist`, unchanged. `wakeword`, `stt` and `tts` retire once native voice is accepted. |
 | `mcp/` | mixed | Only where Hermes has no built-in. Official `github-mcp-server`; a resident Python BLE lights MCP (one long-lived Bleak process, fixing the per-write cold start). Spotify uses Hermes's official `spotify` plugin and ntfy is a native Hermes platform, so neither needs an MCP. |
 | `clients/web/` | adopted | Hermes's own **Webapp** (gateway `:9120`, basic-auth provider), served with `tailscale serve`. Config only. Fallback: Open WebUI `main-slim`. |
 | `clients/apple/` | later | iPhone and Watch app on the same `/v1` API |
-| `deploy/` | existing | Compose, `deploy.sh`, Tailscale config, `check-compose.sh` least-privilege rules |
+| `deploy/` | existing | Compose for the remaining containers, `deploy/hermes` (bare Hermes units, sandbox drop-in, shared Pulse socket), Tailscale config |
 
 ## Removed
 
@@ -69,16 +65,17 @@ flowchart LR
 - Hermes boots from `core/` with a persistent `HERMES_HOME` volume (memory, sessions, skills survive redeploy).
 - Provider `opencode-go`, zero-retention models only; key in the Pi's private `.env`.
 - `web_search` backed by the self-hosted SearXNG, with `web.keyless_fallback: false` so queries never reach external search vendors.
-- Terminal and file toolsets on. The container is the sandbox: `terminal.cwd` and `HERMES_WRITE_SAFE_ROOT` limit writes to the workspace, but reads are not path-confined, so the container holds no host paths, docker socket, D-Bus, or secrets beyond what Hermes itself needs.
+- Terminal and file toolsets on. The sandbox is the dedicated `hermes` user under systemd (`NoNewPrivileges`, `ProtectHome=tmpfs`, `ProtectSystem=strict`, no `docker` group). `terminal.cwd` and `HERMES_WRITE_SAFE_ROOT` point at `/home/hermes/workspace`. Reads are confined to `/home/hermes` only by the hidden homes, so nothing else of value lives there. Runbook: [`deploy/hermes`](../../deploy/hermes/README.md).
 - API reachable only over the tailnet, behind `API_SERVER_KEY` and a Tailscale ACL limited to the owner's devices (absorbs #128).
 
 ### Voice
 
-- One wake word, `clanker`. Earcon on wake.
-- Silero VAD endpointing, Parakeet transcription, unchanged.
-- Replies stream from Hermes and are spoken one sentence at a time; Spotify ducks while speaking.
-- Voice streams through `/v1/chat/completions` (or `/api/sessions/{id}/chat/stream` for typed tool events) with a fixed `X-Hermes-Session-Id`, so it continues the same conversation the browser sees. Memory is profile-wide either way.
-- Speaker MCP lets Hermes speak unprompted. Cron jobs call `speak` during their run (`enabled_toolsets: [mcp-voice]`, `deliver: local`); Hermes has no MCP delivery target.
+Amended 2026-12-10: Hermes's own voice pipeline replaces the Go bridge.
+
+- One wake word, `clanker`, through Hermes's openWakeWord engine with the existing `clanker.tflite` (`wake_word.sensitivity: 0.7`).
+- STT: Hermes local (faster-whisper `base`, Silero VAD). TTS: Hermes Piper (`en_US-lessac-medium`), streamed by sentence.
+- `hermes-voice.service` runs the Hermes CLI wake surface in tmux on the Pi mic and speaker, with `wake_word.start_new_session: false` so follow-ups continue the same conversation.
+- Still open: Spotify ducking, a wake earcon, and speaking from cron. Use a Hermes primitive first; add a small MCP only if none exists.
 
 ### Browser client
 
@@ -95,9 +92,9 @@ flowchart LR
 
 One PR on `feat/hermes-core`, one commit (or small series) per checkbox, deletion last so the diff reads as "new things, then old things removed".
 
-- [ ] `core`: Hermes boots with persistent memory, OpenCode Go and SearXNG, answers `/v1` over the tailnet
-- [ ] `voice`: "clanker, what's the weather" is answered aloud with streamed TTS and the wake earcon
-- [ ] A Hermes cron job ("remind me in 2 minutes") speaks through the speaker MCP
+- [x] `core`: Hermes boots bare with persistent memory, OpenCode Go and SearXNG, answers `/v1` on the Pi (2026-12-10)
+- [ ] `voice`: "clanker, what's the weather" is answered aloud through Hermes's native voice
+- [ ] A Hermes cron job ("remind me in 2 minutes") speaks aloud on the Pi
 - [ ] A voice turn shows up in the Hermes Webapp and can be continued there (same `X-Hermes-Session-Id`); if API-created sessions don't appear in the sidebar, note it in the PR and keep the shared session id
 - [ ] GitHub, Spotify and lights work through MCP
 - [ ] Old Go assistant, `embed`, Dashboard, extra wake models, `demo/` and dead scripts deleted; ADRs archived
@@ -110,7 +107,9 @@ One PR on `feat/hermes-core`, one commit (or small series) per checkbox, deletio
 | One very large PR | Commit per checkbox, deletion last, before/after diagram in the PR body |
 | Voice latency with no Fast path | Sentence-streamed TTS, wake earcon, compare against the current Pi baseline |
 | Hermes releases move fast; spike researched v0.23.3 | Digest-pin v1.0.0; verify config keys, Webapp and API endpoints against the v1.0.0 docs first |
-| Terminal toolset means shell inside the container | Container confinement plus tailnet-only API and ACL |
+| Terminal toolset means a shell as `hermes` on the Pi | systemd sandbox drop-in, no sudo or docker from the service, loopback-only API and Webapp behind `tailscale serve` |
+| Native voice runs on the CLI surface, not the gateway | `hermes-voice.service` keeps it in tmux; voice turns are a CLI session, so check they appear in the Webapp |
+| faster-whisper `base` is slower than Parakeet (3.8 s warm for a 3 s clip on the Pi) | Compare against the Parakeet baseline; switch to a `command` STT provider only if it loses |
 
 ## Spike results
 

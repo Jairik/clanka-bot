@@ -11,6 +11,10 @@ even inside single quotes. Encode each literal `${` as `${:-$}{` as in
 `core/provision.py`. Keep the file mode 0600. The project-level Compose
 environment and host Hermes profiles are separate and do not configure this plugin.
 
+**Credential access.** The container stores the password in plaintext.
+Tools running as the Hermes user can read it, even with mode 0600. Use a
+unique password and enable this plugin only if you trust that access.
+
 From the deployed checkout, run `docker compose restart core` to enable the
 bundled plugin. Both values are required. An explicit `plugins.disabled`
 entry for `monster` takes precedence. Remove the credentials and restart core
@@ -19,7 +23,8 @@ to make the tools unavailable. The plugin stays installed.
 Start with `monster_list` to read cloud state. Use `monster_power`,
 `monster_brightness`, `monster_color`, `monster_white` or `monster_scene`
 for the selected bar. Cloud acceptance does not verify a physical change.
-The separate BLE tools do not control Wi-Fi devices.
+The separate BLE tools do not control Wi-Fi devices. In Hermes, a group
+BLE command leaves the Monster bar unchanged.
 
 ## Legacy Go assistant and dashboard
 
@@ -37,7 +42,7 @@ Scanning for it in the Bluetooth section will find nothing useful, and no GATT
 write can turn it on. The two sections load independently: a cloud read that is
 slow or failing never hides the Bluetooth controls.
 
-## Setup
+### Setup
 
 The bar must already be added to the Monster Smart Lighting app and online on
 the 2.4 GHz network. Then:
@@ -55,7 +60,7 @@ the 2.4 GHz network. Then:
 where they are used verbatim; a value stored on the Secrets page wins, matching
 every other secret in the assistant.
 
-## What the page controls
+### What the page controls
 
 | Control | Wire property | Notes |
 | --- | --- | --- |
@@ -69,7 +74,7 @@ A write is two Ayla datapoints when it changes mode (mode first, then the
 value), and one when it does not. A successful cloud write does not prove the
 bar changed; the next page load reads the cloud's reported state.
 
-## How authentication works
+### How authentication works
 
 The Monster app's public application identifiers are compiled in. The owner's
 email and password are exchanged for:
@@ -108,7 +113,7 @@ Endpoints, the sign-in chain and the property names follow the
 which reverse-engineered them from the Android app and verified them on
 hardware.
 
-## Limits
+### Limits
 
 - **Cloud only.** The Ayla LAN protocol needs each device's `lanip_key` from
   the account plus a callback HTTP port the device can reach. Neither is
@@ -120,7 +125,7 @@ hardware.
 - The cloud reports state asynchronously. A write can take a second or two to
   appear on the next read; the page does not pretend the physical bar changed.
 
-## Voice control
+### Legacy voice control
 
 Voice control is exposed to both Fast and Agent paths through five Tools in `tools/monster`:
 
@@ -144,13 +149,13 @@ partial result is spoken, for example "Light command sent. The PC light did not
 answer."; an account that was never set up is skipped without a word. Modes stay
 Bluetooth-only, and white and scenes stay on the `monster.*` Tools.
 
-### Device resolution
+#### Device resolution
 
 Device resolution matches spoken device names case-insensitively and through `namematch` against the cloud device names on the account. To avoid adding an extra network round trip per voice command, `Service` caches the device list for 60 seconds.
 
 A generic target — `"pc light"`, `"pc lights"`, `"monitor light"`, `"light bar"`, `"duo"` or an omitted device — resolves the account's one bar-like device by name or model when the account also holds strips or bulbs. When exactly one device is configured it is that device. Two bar-like devices stay ambiguous and ask which one, rather than guessing. The Fast path's name lookup for extraction gets its own two-second budget, so a cold sign-in cannot spend the Tool's deadline before the write starts.
 
-### Routing separation
+#### Routing separation
 
 Routing distinguishes between the group and one specific light:
 - Plural `"lights"` phrases (e.g. `"turn the lights on"`, `"dim the lights to 20 percent"`) stay with `lights.*`, which fans a general command out to both transports.
@@ -161,7 +166,7 @@ seam whether an utterance names the PC light, so the two transports cannot drift
 apart on who owns `"light bar"`. A saved Bluetooth controller literally called
 "Light Bar" still wins its exact name over that alias.
 
-## Verification
+### Verification
 
 ```sh
 cd assistant

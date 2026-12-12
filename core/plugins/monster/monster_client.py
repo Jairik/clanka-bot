@@ -380,8 +380,7 @@ def _auth_object(raw: bytes) -> dict:
 
 
 def _decode(raw: bytes) -> Any:
-    if not raw:
-        return {}
+    # Empty responses are transient protocol failures, including during login.
     try:
         return json.loads(raw)
     except (ValueError, UnicodeDecodeError) as exc:

@@ -360,6 +360,17 @@ class AuthChainTests(MonsterTestBase):
             client.devices("owner@example.test", "s3cret")
         self.assertEqual(self.fake.count("POST", LOGIN_PATH), 2)
 
+    def test_empty_login_response_uses_transient_backoff(self):
+        self.fake.add("POST", LOGIN_PATH, 200, None)
+        self.add_auth()
+        client = self.client()
+        for _ in range(2):
+            with self.assertRaises(client_mod.MonsterUpstreamError):
+                client.ensure_token("owner@example.test", "fixture")
+        self.assertEqual(self.fake.count("POST", LOGIN_PATH), 1)
+        self.clock.advance(31)
+        self.assertEqual(client.ensure_token("owner@example.test", "fixture"), "ayla-1")
+
     def test_new_credentials_bypass_a_running_backoff(self) -> None:
         self.fake.add("POST", LOGIN_PATH, 401, None)
         self.add_auth()
@@ -536,6 +547,22 @@ class SceneAndDeviceTests(MonsterTestBase):
         svc = self.service()
         with self.assertRaises(service_mod.MonsterValidationError):
             svc.resolve_device("")
+
+    def test_missing_readings_are_distinct_from_zero(self):
+        state = service_mod.device_state({})
+        for key in ("on", "kelvin", "brightness", "color"):
+            self.assertNotIn(key, state)
+        state = service_mod.device_state({"color_temp": 0, "color_select": 0, "brightness": 0})
+        self.assertEqual(state["kelvin"], 2700)
+        self.assertEqual(state["color"], "#000000")
+        self.assertEqual(state["brightness"], 0)
+
+    def test_invalid_active_dimmer_uses_other_reading(self):
+        for invalid in (None, "unknown"):
+            state = service_mod.device_state(
+                {"mode": "color", "color_bright": invalid, "brightness": 80}
+            )
+            self.assertEqual(state["brightness"], 80)
 
     def test_list_view_maps_state_and_isolates_a_failing_device(self) -> None:
         self.fake.replace("GET", "/apiv1/dsns/DSN2/properties.json", 500, None)

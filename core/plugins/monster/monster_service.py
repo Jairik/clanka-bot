@@ -299,24 +299,27 @@ class MonsterService:
 
 def device_state(props: dict[str, Any]) -> dict[str, Any]:
     mode = _string_prop(props, "mode")
-    brightness_name = "brightness" if mode == "white" else "color_bright"
-    brightness = 0
-    for name in (brightness_name, "color_bright", "brightness"):
-        if name in props:
-            brightness = _clamp(_int_prop(props, name), 0, 100)
-            break
-    color = "#ffffff"
-    packed = _int_prop(props, "color_select")
-    if "color_select" in props:
-        color = f"#{packed >> 16 & 0xff:02x}{packed >> 8 & 0xff:02x}{packed & 0xff:02x}"
-    return {
-        "on": _int_prop(props, "power") != 0,
+    dimmers = ("brightness", "color_bright") if mode == "white" else ("color_bright", "brightness")
+    state = {
         "mode": mode,
-        "brightness": brightness,
-        "color": color,
-        "kelvin": ct_to_kelvin(_int_prop(props, "color_temp")),
         "scenes": [{"id": effect.id, "name": effect.name} for effect in effects(props)],
     }
+    # A missing reading is different from a valid zero.
+    power = _int_prop(props, "power")
+    if power is not None:
+        state["on"] = bool(power)
+    for name in dimmers:
+        value = _int_prop(props, name)
+        if value is not None:
+            state["brightness"] = _clamp(value, 0, 100)
+            break
+    packed = _int_prop(props, "color_select")
+    if packed is not None:
+        state["color"] = f"#{packed & 0xffffff:06x}"
+    temperature = _int_prop(props, "color_temp")
+    if temperature is not None:
+        state["kelvin"] = ct_to_kelvin(temperature)
+    return state
 
 
 def effects(props: dict[str, Any]) -> list[Effect]:
@@ -416,7 +419,7 @@ def _string_prop(props: dict[str, Any], name: str) -> str:
     return ""
 
 
-def _int_prop(props: dict[str, Any], name: str) -> int:
+def _int_prop(props: dict[str, Any], name: str) -> int | None:
     raw = props.get(name)
     if isinstance(raw, bool):
         return 1 if raw else 0
@@ -431,8 +434,8 @@ def _int_prop(props: dict[str, Any], name: str) -> int:
         try:
             return int(value)
         except ValueError:
-            return 0
-    return 0
+            return None
+    return None
 
 
 def _clamp(number: int, low: int, high: int) -> int:

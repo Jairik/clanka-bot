@@ -5,14 +5,16 @@
 Pair the desk bar in Monster Smart Lighting first. In the **container's**
 private Hermes profile (`/opt/data/.env` on the core volume), set
 `MONSTER_EMAIL` to the app account email and `MONSTER_PASSWORD` to its exact
-password. Preserve surrounding password spaces with quotes. Keep the file
-mode 0600. The project-level Compose environment and host Hermes profiles
-are separate and do not configure this plugin.
+password. Use double quotes to preserve surrounding spaces, escaping each
+backslash as `\\` and each double quote as `\"`. Hermes interpolates variables
+even inside single quotes. Encode each literal `${` as `${:-$}{` as in
+`core/provision.py`. Keep the file mode 0600. The project-level Compose
+environment and host Hermes profiles are separate and do not configure this plugin.
 
 From the deployed checkout, run `docker compose restart core` to enable the
 bundled plugin. Both values are required. An explicit `plugins.disabled`
 entry for `monster` takes precedence. Remove the credentials and restart core
-to stop registering its tools.
+to make the tools unavailable. The plugin stays installed.
 
 Start with `monster_list` to read cloud state. Use `monster_power`,
 `monster_brightness`, `monster_color`, `monster_white` or `monster_scene`

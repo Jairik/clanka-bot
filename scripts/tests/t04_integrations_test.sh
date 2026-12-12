@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # T-04 integration fixtures. Requires Docker and the local images:
 #
+#   python3 -m pip install ruamel.yaml==0.18.6 python-dotenv==1.2.4
 #   docker compose build core lights
 #   bash scripts/tests/t04_integrations_test.sh
 #
@@ -37,6 +38,9 @@ fail() {
 }
 
 pass() { printf 't04-check: %s\n' "$*"; }
+
+python3 -c 'import ruamel.yaml, dotenv' 2>/dev/null ||
+	fail "install ruamel.yaml==0.18.6 and python-dotenv==1.2.4 in the host test environment"
 
 for image in "$CORE_IMAGE" "$LIGHTS_IMAGE"; do
 	docker image inspect "$image" >/dev/null 2>&1 || fail "missing $image; run: docker compose build core lights"

@@ -5,7 +5,8 @@ The entrypoint calls this once per boot, before the gateway starts. It is the
 one place that turns a private environment value into a durable Hermes
 setting, so first boot and later upgrades agree and operator edits survive.
 
-Opt-in rule: a real integration is registered only when its own
+Monster opts in through both credentials in the private Hermes profile only.
+For Compose integrations, a real integration is registered only when its own
 ``CLANKA_<NAME>_ENABLED`` switch is truthy. The legacy names the old assistant
 used (``GITHUB_TOKEN``, ``SPOTIFY_CLIENT_ID``, ``NTFY_TOPIC``) are never read
 here: Compose does not pass them to the core container, and a topic or token
@@ -23,6 +24,7 @@ import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from dotenv import dotenv_values
 from ruamel.yaml import YAML
 
 TRUTHY = {"1", "true", "yes", "on"}
@@ -133,15 +135,15 @@ def add_server(config: dict, name: str, server: dict) -> bool:
     return True
 
 
-def enable_spotify(config: dict, source: Path, home: Path) -> bool:
-    """Seed Spotify for stock Webapp and voice API sessions."""
+def enable_plugin(name: str, config: dict, source: Path, home: Path) -> bool:
+    """Seed a bundled plugin for stock Webapp and voice API sessions."""
     plugins = config.get("plugins")
     if plugins is None:
         config["plugins"] = plugins = {}
     if not isinstance(plugins, dict):
         raise ValueError("plugins must be a mapping")
     disabled = plugins.get("disabled")
-    if isinstance(disabled, list) and "spotify" in disabled:
+    if isinstance(disabled, list) and name in disabled:
         # An explicit operator disable wins over the integration switch.
         return False
     enabled = plugins.get("enabled")
@@ -150,13 +152,13 @@ def enable_spotify(config: dict, source: Path, home: Path) -> bool:
     if not isinstance(enabled, list):
         raise ValueError("plugins.enabled must be a list")
     changed = False
-    if "spotify" not in enabled:
-        enabled.append("spotify")
+    if name not in enabled:
+        enabled.append(name)
         changed = True
 
-    destination = home / "plugins" / "spotify"
+    destination = home / "plugins" / name
     if not destination.exists():
-        shutil.copytree(source / "plugins" / "spotify", destination)
+        shutil.copytree(source / "plugins" / name, destination)
 
     toolset = config.get("platform_toolsets")
     if toolset is None:
@@ -171,8 +173,8 @@ def enable_spotify(config: dict, source: Path, home: Path) -> bool:
             current = [current]
         if not isinstance(current, list):
             raise ValueError(f"platform_toolsets.{platform} must be a list")
-        if "spotify" not in current:
-            toolset[platform] = [*current, "spotify"]
+        if name not in current:
+            toolset[platform] = [*current, name]
             changed = True
     return changed
 
@@ -248,6 +250,11 @@ def provision(home: Path, source: Path, env: dict[str, str]) -> None:
             },
         )
 
+    # Only the durable container profile opts in, never the legacy Compose env.
+    profile = dotenv_values(env_file, interpolate=False) if env_file.exists() else {}
+    if (profile.get("MONSTER_EMAIL") or "").strip() and profile.get("MONSTER_PASSWORD"):
+        changed |= enable_plugin("monster", config, source, home)
+
     # Spotify (T-04): the official plugin at the pinned catalog revision. The
     # plugin owns its own PKCE tokens in auth.json; the receiver keeps its
     # separate Soloist key and data directory.
@@ -258,7 +265,7 @@ def provision(home: Path, source: Path, env: dict[str, str]) -> None:
             set_env(env_file, "HERMES_SPOTIFY_CLIENT_ID", client_id)
         if redirect:
             set_env(env_file, "HERMES_SPOTIFY_REDIRECT_URI", redirect)
-        changed |= enable_spotify(config, source, home)
+        changed |= enable_plugin("spotify", config, source, home)
         device_name = clean(env, "CLANKA_SPOTIFY_DEVICE_NAME")
         if device_name:
             spotify = config.get("spotify")

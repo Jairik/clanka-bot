@@ -149,6 +149,28 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(set(server["tools"]["include"]), {"lights_list", "lights_set"})
         self.assertNotIn("lights-fixture-token", self.config_path.read_text())
 
+    def test_monster_requires_both_profile_credentials(self):
+        config = self.run_provision(MONSTER_EMAIL="ignored", MONSTER_PASSWORD="ignored")
+        self.assertNotIn("plugins", config)
+        profile = self.home / ".env"
+        profile.write_text("MONSTER_EMAIL=owner@example.invalid\n")
+        self.assertNotIn("plugins", self.run_provision())
+        profile.write_text(self.env_file() + 'MONSTER_PASSWORD=" fixture "  \n')
+        self.run_provision()
+        config = self.run_provision()
+        self.assertEqual(config["plugins"]["enabled"], ["monster"])
+        for platform in ("cli", "api_server"):
+            self.assertEqual(config["platform_toolsets"][platform].count("monster"), 1)
+        self.assertTrue((self.home / "plugins/monster/plugin.yaml").is_file())
+        self.assertNotIn("fixture", self.config_path.read_text())
+
+    def test_monster_respects_explicit_disable(self):
+        (self.home / ".env").write_text("MONSTER_EMAIL=x\nMONSTER_PASSWORD=y\n")
+        with self.config_path.open("a") as config:
+            config.write("\nplugins:\n  disabled: [monster]\n")
+        self.assertNotIn("enabled", self.run_provision()["plugins"])
+        self.assertFalse((self.home / "plugins/monster").exists())
+
     def test_spotify_seeds_the_pinned_plugin_and_one_toolset_entry(self):
         config = self.run_provision(
             CLANKA_SPOTIFY_ENABLED="true",

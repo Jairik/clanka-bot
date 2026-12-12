@@ -1,5 +1,26 @@
 # Monster lights
 
+## Hermes core
+
+Pair the desk bar in Monster Smart Lighting first. In the **container's**
+private Hermes profile (`/opt/data/.env` on the core volume), set
+`MONSTER_EMAIL` to the app account email and `MONSTER_PASSWORD` to its exact
+password. Preserve surrounding password spaces with quotes. Keep the file
+mode 0600. The project-level Compose environment and host Hermes profiles
+are separate and do not configure this plugin.
+
+From the deployed checkout, run `docker compose restart core` to enable the
+bundled plugin. Both values are required. An explicit `plugins.disabled`
+entry for `monster` takes precedence. Remove the credentials and restart core
+to stop registering its tools.
+
+Start with `monster_list` to read cloud state. Use `monster_power`,
+`monster_brightness`, `monster_color`, `monster_white` or `monster_scene`
+for the selected bar. Cloud acceptance does not verify a physical change.
+The separate BLE tools do not control Wi-Fi devices.
+
+## Legacy Go assistant and dashboard
+
 The Dashboard has one lighting page, **Lights** (`/lights`), with two sections:
 
 - **Room lights**: the **Bluetooth** controllers, see `docs/ble-lights.md`.

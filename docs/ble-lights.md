@@ -29,8 +29,8 @@ the wire format, and the CLI never accepts the suggestion as the choice: type
 vendor phone app first, because it holds the controller.
 
 Without `--save-to`, a confirmed selection prints the paste-ready line.
-On the host, `--confirm --save-to .env` replaces only the last `CLANKA_LIGHTS_DEVICES=` line (or
-appends it), leaves every other line alone, writes atomically, keeps an
+On the host, `--confirm --save-to .env` replaces the last device assignment
+or appends it. It leaves other lines alone, writes atomically, keeps an
 existing file's mode and creates a new one as `0600`. The value is
 single-quoted JSON with each `'` written as `\u0027`, so Compose treats `$`
 literally and the quote cannot be closed early. The result is validated with
@@ -42,7 +42,20 @@ Keep the private project file outside the container.
 
 Set `COMPOSE_PROFILES=hermes,lights`, `CLANKA_LIGHTS_ENABLED=true` and a
 fresh `LIGHTS_MCP_TOKEN` from 32 random bytes in the private project file.
-Run `scripts/deploy.sh` to recreate services with updated configuration.
+The legacy assistant and lights cannot own BlueZ together. For a persistent
+Hermes voice deployment, also set
+`COMPOSE_FILE=docker-compose.yml:docker-compose.voice.yml` and configure
+`CLANKA_CORE_API_KEY` and a separate `VOICE_MCP_TOKEN` (at least 16 bytes).
+This switches microphone ownership and excludes the legacy dashboard and
+embed service. When ready to switch, run the following from the checkout.
+
+```sh
+# Release BlueZ before starting the resident service and voice bridge.
+docker compose -f docker-compose.yml stop assistant
+scripts/deploy.sh --check-audio-owner && scripts/deploy.sh
+```
+
+For later changes, run `scripts/deploy.sh` to reload the Compose environment.
 Use `lights_list` before a targeted `lights_set`. A successful write only
 confirms the GATT transaction.
 

@@ -178,7 +178,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install wire-format and test dependencies
-        run: pip install "wyoming==1.11.0" numpy pytest "ruamel.yaml==0.18.6"
+        run: pip install "wyoming==1.11.0" numpy pytest "ruamel.yaml==0.18.6" "python-dotenv==1.2.4"
       - name: scripts/tests Python suites
         run: python -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - name: scripts/prototype-run/tests Python suites

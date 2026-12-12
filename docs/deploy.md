@@ -522,9 +522,9 @@ connection release and one-shot reconnect. It is the only new-stack service
 with the host BlueZ system bus, and `scripts/check-compose.sh` fails if another
 service adds that mount.
 
-1. Copy the legacy saved devices from the Dashboard's `lights.devices` row
-   (Settings → Lights) into `CLANKA_LIGHTS_DEVICES` as the JSON array shown in
-   `.env.example`.
+1. Use the [operator scan](ble-lights.md#hermes-operator-scan-and-saved-devices)
+   to select and confirm controllers, or copy the legacy Dashboard's
+   `lights.devices` JSON array into `CLANKA_LIGHTS_DEVICES`.
 2. Generate a service-local bearer (`openssl rand -hex 32`) into
    `LIGHTS_MCP_TOKEN`; keep it out of git. Set
    `CLANKA_LIGHTS_ENABLED=true`. The service is behind the `lights` Compose

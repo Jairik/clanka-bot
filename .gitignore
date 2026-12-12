@@ -1,4 +1,7 @@
 .env
+# Interrupted atomic environment updates may contain secrets.
+.env.*
+!.env.example
 assistant/assistant
 __pycache__/
 .pytest_cache/

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # T-04 integration fixtures. Requires Docker and the local images:
 #
+#   python3 -m pip install ruamel.yaml==0.18.6 python-dotenv==1.2.4
 #   docker compose build core lights
 #   bash scripts/tests/t04_integrations_test.sh
 #
@@ -37,6 +38,9 @@ fail() {
 }
 
 pass() { printf 't04-check: %s\n' "$*"; }
+
+python3 -c 'import ruamel.yaml, dotenv' 2>/dev/null ||
+	fail "install ruamel.yaml==0.18.6 and python-dotenv==1.2.4 in the host test environment"
 
 for image in "$CORE_IMAGE" "$LIGHTS_IMAGE"; do
 	docker image inspect "$image" >/dev/null 2>&1 || fail "missing $image; run: docker compose build core lights"
@@ -153,6 +157,31 @@ print(sorted(registry.get_tool_names_for_toolset("spotify")))
 	pass "Spotify: pinned plugin loaded offline and registered the seven tools"
 }
 
+monster_fixture() {
+	# Use a disposable profile inside the container with no network access.
+	docker run --rm --network none -e HERMES_HOME=/tmp/monster-home \
+		--entrypoint /opt/hermes/.venv/bin/python "$CORE_IMAGE" -c '
+import os, sys
+from pathlib import Path
+sys.path.insert(0, "/opt/clanka")
+from provision import provision
+from dotenv import load_dotenv
+home = Path(os.environ["HERMES_HOME"])
+home.mkdir()
+(home / ".env").write_text("MONSTER_EMAIL=test@example.invalid\nMONSTER_PASSWORD=fixture\n")
+provision(home, Path("/opt/clanka"), {})
+load_dotenv(home / ".env")
+from hermes_cli.plugins import discover_plugins
+from tools.registry import registry
+discover_plugins()
+assert set(registry.get_tool_names_for_toolset("monster")) == {
+    "monster_list", "monster_power", "monster_brightness", "monster_color",
+    "monster_white", "monster_scene",
+}
+'
+	pass "Monster: six tools registered offline from a private profile"
+}
+
 lights_fixture() {
 	docker run -d --rm --name "$LIGHTS" --network "$NET" -p "127.0.0.1::8790" \
 		-e CLANKA_LIGHTS_ENABLED=true -e LIGHTS_MCP_TOKEN="$LIGHTS_TOKEN" \
@@ -184,5 +213,6 @@ lights_fixture() {
 github_fixture
 ntfy_fixture
 spotify_fixture
+monster_fixture
 lights_fixture
 printf 't04-check: all integration fixtures passed\n'

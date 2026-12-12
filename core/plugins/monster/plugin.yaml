@@ -1,0 +1,29 @@
+name: monster
+label: Monster Lights
+kind: standalone
+version: 0.1.0
+author: Jairik
+description: >
+  Monster Smart Lighting for Hermes Agent: list the account's lights and
+  control power, brightness, colour, white temperature and saved scenes
+  through the Ayla cloud the Monster app uses. Needs MONSTER_EMAIL and
+  MONSTER_PASSWORD in the profile environment; both tools and the plugin
+  stay unavailable when either is absent.
+requires_hermes: ">=1.0.0"
+provides_tools:
+  - monster_list
+  - monster_power
+  - monster_brightness
+  - monster_color
+  - monster_white
+  - monster_scene
+provides_hooks: []
+optional_env:
+  - name: MONSTER_EMAIL
+    description: "Monster Smart Lighting app account email"
+    prompt: "Monster email"
+    password: false
+  - name: MONSTER_PASSWORD
+    description: "Monster Smart Lighting app account password"
+    prompt: "Monster password"
+    password: true

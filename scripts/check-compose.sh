@@ -872,14 +872,16 @@ check_core_network_definitions() {
 	if grep -qE '^    (external|name):' <<<"$block"; then
 		fail "core-egress: external or custom network overrides are not allowed"
 	fi
-	block="$(network_definition lights-egress)"
-	if ! network_defined lights-egress; then
-		fail "lights-egress: network definition is required for the OpenRGB SDK path"
-	elif grep -qE '^    internal:[[:space:]]*true' <<<"$block"; then
-		fail "lights-egress: must not be internal; it carries the OpenRGB SDK connection"
-	fi
-	if grep -qE '^    (external|name):' <<<"$block"; then
-		fail "lights-egress: external or custom network overrides are not allowed"
+	if grep -qw lights-egress <<<"$(network_names "$(service_block lights)")"; then
+		block="$(network_definition lights-egress)"
+		if ! network_defined lights-egress; then
+			fail "lights-egress: network definition is required for the OpenRGB SDK path"
+		elif grep -qE '^    internal:[[:space:]]*true' <<<"$block"; then
+			fail "lights-egress: must not be internal; it carries the OpenRGB SDK connection"
+		fi
+		if grep -qE '^    (external|name):' <<<"$block"; then
+			fail "lights-egress: external or custom network overrides are not allowed"
+		fi
 	fi
 }
 

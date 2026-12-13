@@ -243,20 +243,6 @@ class Client:
             if got_packet == packet and (device is None or got_device == device):
                 return got_device, data
 
-    async def _ack(self, packet: int) -> None:
-        while True:
-            _, got_packet, data = await self._recv()
-            if got_packet != ACK:
-                continue
-            if len(data) < 8:
-                raise OpenRgbError("invalid OpenRGB acknowledgement")
-            acked, status = struct.unpack_from("<II", data, 0)
-            if acked != packet:
-                continue
-            if status != 0:
-                raise OpenRgbError(f"OpenRGB rejected the command (status {status})")
-            return
-
     async def _choose(self, count: int) -> int:
         if not self.wanted:
             return 0
@@ -289,4 +275,6 @@ class Client:
         payload = struct.pack("<IH", 4 + 2 + count * 4, count)
         payload += b"".join(struct.pack("<I", _color_int(rgb)) for _ in range(count))
         await self._send(self.controller.index, UPDATELEDS, payload)
-        await self._ack(UPDATELEDS)
+        # SDK protocol 3 does not send ACKs (they start at protocol 6). A
+        # completed write to the socket is the only transport confirmation;
+        # the caller must still say "command sent", never "the case changed".

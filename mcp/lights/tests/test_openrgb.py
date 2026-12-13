@@ -55,6 +55,7 @@ def controller_data(name: str = "Fake Controller", zones: tuple[int, ...] = (3,)
 class FakeServer:
     def __init__(self) -> None:
         self.updates: list[bytes] = []
+        self.updated = asyncio.Event()
         self.port = 0
         self.server: asyncio.AbstractServer | None = None
 
@@ -86,6 +87,7 @@ class FakeServer:
                     self.send(writer, device, openrgb.ACK, struct.pack("<II", 1100, 0))
                 elif packet == openrgb.UPDATELEDS:
                     self.updates.append(data)
+                    self.updated.set()
                     self.send(writer, device, openrgb.ACK, struct.pack("<II", 1050, 0))
                 else:
                     self.send(writer, device, openrgb.ACK, struct.pack("<II", packet, 0))
@@ -151,6 +153,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         async with openrgb.Client("127.0.0.1", self.server.port, "Fake") as client:
             self.assertEqual(client.controller.zone_leds, (3,))
             await client.set_color((255, 0, 0))
+        await asyncio.wait_for(self.server.updated.wait(), 1)
         self.assertEqual(len(self.server.updates), 1)
         payload = self.server.updates[0]
         total, count = struct.unpack_from("<IH", payload, 0)

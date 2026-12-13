@@ -223,8 +223,11 @@ class App:
     def choose(self, stdscr: "curses.window", label: str, choices: list[tuple[str, str]]) -> str | None:
         height, width = stdscr.getmaxyx()
         text = f"{label}: " + "  ".join(
-            f"{index + 1} {name}" for index, (name, _) in enumerate(choices)
+            f"{'0' if index == 9 else index + 1} {name}"
+            for index, (name, _) in enumerate(choices)
         )
+        if label == "Color":
+            text += "  h hex"
         stdscr.move(max(0, height - 2), 0)
         stdscr.clrtoeol()
         stdscr.addnstr(max(0, height - 2), 0, text, max(1, width - 1))
@@ -312,7 +315,7 @@ class App:
                     self.status = "Modes are BLE-only; use color/brightness for OpenRGB."
                 else:
                     value = self.choose(stdscr, "Mode", MODES)
-                    if value:
+                    if value and value != "hex":
                         self.apply("mode", value)
                     else:
                         self.status = "Mode cancelled."

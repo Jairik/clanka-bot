@@ -199,6 +199,9 @@ class Client:
         except asyncio.TimeoutError as exc:
             await self.close()
             raise OpenRgbError(f"OpenRGB did not answer within {self.timeout:g}s") from exc
+        except asyncio.CancelledError:
+            await self.close()
+            raise
         except (OSError, asyncio.IncompleteReadError, struct.error) as exc:
             await self.close()
             raise OpenRgbError(f"OpenRGB connection failed: {type(exc).__name__}") from exc

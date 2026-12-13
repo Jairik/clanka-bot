@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -144,6 +145,41 @@ def set_light(args: argparse.Namespace) -> tuple[dict, int]:
     return {"ok": ok, "message": reply["text"]}, 0 if ok else 1
 
 
+def running_image_tag() -> str | None:
+    """Return the running lights image suffix, so a reload keeps that build.
+
+    ``docker compose up`` without the deploy's ``CLANKA_TAG_LIGHTS`` falls back
+    to ``dev``. A rename must not silently downgrade the service to an older
+    image, so capture the tag that is actually running.
+    """
+    try:
+        container = subprocess.run(
+            ["docker", "compose", "ps", "-q", "lights"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        container_id = container.stdout.strip()
+        if container.returncode != 0 or not container_id:
+            return None
+        image = subprocess.run(
+            ["docker", "inspect", "-f", "{{.Config.Image}}", container_id],
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if image.returncode != 0:
+        return None
+    name = image.stdout.strip()
+    prefix = "clanka/lights:"
+    return name[len(prefix) :] if name.startswith(prefix) else None
+
+
 def reload_lights() -> None:
     command = [
         "docker",
@@ -152,15 +188,22 @@ def reload_lights() -> None:
         "lights",
         "up",
         "-d",
+        "--no-build",
+        "--force-recreate",
         "--wait",
         "--wait-timeout",
         "60",
         "lights",
     ]
+    env = os.environ.copy()
+    tag = running_image_tag()
+    if tag:
+        env["CLANKA_TAG_LIGHTS"] = tag
     try:
         proc = subprocess.run(
             command,
             cwd=ROOT,
+            env=env,
             text=True,
             capture_output=True,
             timeout=90,
@@ -170,6 +213,32 @@ def reload_lights() -> None:
         raise CtlError("lights reload timed out") from exc
     if proc.returncode != 0:
         raise CtlError(one_line(proc.stderr) or "lights reload failed")
+
+
+def wait_for_name(name: str, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    last = "no response"
+    while time.monotonic() < deadline:
+        try:
+            reply = mcp_call("lights_list", {})
+            last = reply["text"]
+            if not reply["isError"] and name in last:
+                return
+        except CtlError as exc:
+            last = str(exc)
+        time.sleep(0.5)
+    raise CtlError(f"service did not report {name!r}: {last[:160]}")
+
+
+def restore_env(backup: Path) -> None:
+    shutil.copy2(backup, ENV)
+    os.chmod(ENV, 0o600)
+    try:
+        reload_lights()
+    except CtlError:
+        # The file is already back; a later deploy can still recover the
+        # container if this second reload fails.
+        pass
 
 
 def rename_light(args: argparse.Namespace) -> tuple[dict, int]:
@@ -232,26 +301,12 @@ def rename_light(args: argparse.Namespace) -> tuple[dict, int]:
     lights_env.write_assignment(ENV, lights_env.assignment(rows, key), pattern)
     try:
         reload_lights()
+        wait_for_name(name)
     except CtlError as exc:
         # Put the private file back so it never claims a name the running
-        # service does not have.
-        shutil.copy2(saved_backup, ENV)
-        os.chmod(ENV, 0o600)
+        # service does not have, then reload the old registry.
+        restore_env(saved_backup)
         raise CtlError(f"{exc}; restored {ENV.name}; backup: {saved_backup.name}") from exc
-
-    try:
-        reply = mcp_call("lights_list", {})
-    except CtlError as exc:
-        shutil.copy2(saved_backup, ENV)
-        os.chmod(ENV, 0o600)
-        raise CtlError(f"{exc}; restored {ENV.name}; backup: {saved_backup.name}") from exc
-    if reply["isError"] or name not in reply["text"]:
-        shutil.copy2(saved_backup, ENV)
-        os.chmod(ENV, 0o600)
-        raise CtlError(
-            f"reloaded but the service did not report {name!r}; restored {ENV.name}; "
-            f"backup: {saved_backup.name}"
-        )
     return {
         "ok": True,
         "message": f"Renamed {target.name} to {name}.",

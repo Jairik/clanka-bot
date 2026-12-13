@@ -47,6 +47,7 @@ class HelperTests(unittest.TestCase):
             encoding="utf-8",
         )
         os.chmod(self.env, 0o600)
+        self.real_reload = ctl.reload_lights
         self.patches = [
             unittest.mock.patch.object(ctl, "ENV", self.env),
             unittest.mock.patch.object(ctl, "mcp_call", self.mcp),
@@ -98,6 +99,26 @@ class HelperTests(unittest.TestCase):
     def test_rename_rejects_duplicate_name(self):
         with self.assertRaises(ctl.CtlError):
             ctl.rename_light(argparse.Namespace(device="Lotus", name="PC case"))
+
+    def test_reload_pins_the_running_image_tag(self):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append((command, kwargs))
+            if "ps" in command:
+                return unittest.mock.Mock(returncode=0, stdout="container-id\n", stderr="")
+            if "inspect" in command:
+                return unittest.mock.Mock(
+                    returncode=0, stdout="clanka/lights:key-abc\n", stderr=""
+                )
+            return unittest.mock.Mock(returncode=0, stdout="", stderr="")
+
+        with unittest.mock.patch("subprocess.run", side_effect=run):
+            self.real_reload()
+        up = calls[-1]
+        self.assertIn("--no-build", up[0])
+        self.assertIn("--force-recreate", up[0])
+        self.assertEqual(up[1]["env"]["CLANKA_TAG_LIGHTS"], "key-abc")
 
 
 if __name__ == "__main__":

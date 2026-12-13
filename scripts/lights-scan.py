@@ -24,13 +24,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import re
 import sys
-import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lights_env import ASSIGNMENT, KEY, assignment, schema, write_assignment  # noqa: E402
 
 DEFAULT_SECONDS = 8.0
 MIN_SECONDS = 1.0
@@ -38,7 +39,6 @@ MAX_SECONDS = 30.0
 # The scanner's own timeout should fire first. This is only a backstop for a
 # backend that accepts the call and then stops answering.
 SCAN_GRACE = 5.0
-KEY = "CLANKA_LIGHTS_DEVICES"
 PROTOCOLS = ("lotus", "happy")
 LOTUS_HINTS = ("elk", "bledom", "lotus")
 HAPPY_HINTS = ("happy", "triones", "ledble")
@@ -46,7 +46,6 @@ HAPPY_HINTS = ("happy", "triones", "ledble")
 # copy is used to reject platform identifiers (for example macOS UUIDs) before
 # asking the operator to confirm a device that cannot be saved.
 MAC = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
-ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?CLANKA_LIGHTS_DEVICES\s*=")
 
 CONTAINER_HINT = """\
 On the Pi run it through the existing lights container:
@@ -170,71 +169,6 @@ def parse_selection(text: str, count: int) -> list[int]:
 
 def confirmed(answer: str) -> bool:
     return answer.strip().casefold() in {"y", "yes"}
-
-
-def assignment(devices: list[dict]) -> str:
-    """One Compose-safe line: single-quoted JSON, no literal single quote.
-
-    Compose interpolates unquoted and double-quoted .env values but not single
-    quoted ones, so a literal ``$`` in a name survives. JSON is single-line and
-    every ``'`` is written as ``\\u0027`` so it cannot close the quote.
-    """
-    payload = json.dumps(devices, separators=(",", ":"), ensure_ascii=True)
-    payload = payload.replace("'", "\\u0027")
-    return f"{KEY}='{payload}'"
-
-
-def write_assignment(path: Path, line: str) -> None:
-    """Replace the last CLANKA_LIGHTS_DEVICES line, or append one.
-
-    Every other line is preserved. A new file is mode 0600; an existing file
-    keeps its mode. The write is atomic within the destination directory.
-    """
-    path = Path(path).expanduser()
-    try:
-        original = path.read_text(encoding="utf-8")
-        mode = path.stat().st_mode & 0o777
-    except FileNotFoundError:
-        original = ""
-        mode = 0o600
-    lines = original.splitlines()
-    index = None
-    for position, existing in enumerate(lines):
-        if ASSIGNMENT.match(existing):
-            index = position
-    if index is None:
-        if lines and lines[-1].strip():
-            lines.append("")
-        lines.append(line)
-    else:
-        lines[index] = line
-    text = "\n".join(lines) + "\n"
-
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
-    ) as draft:
-        try:
-            draft.write(text)
-            draft.flush()
-            os.chmod(draft.name, mode)
-            os.replace(draft.name, path)
-        finally:
-            Path(draft.name).unlink(missing_ok=True)
-
-
-def schema():
-    """Load the service's validator so this CLI cannot drift from it."""
-    repository = Path(__file__).resolve().parent.parent
-    for base in (repository / "mcp", Path("/app")):
-        if (base / "lights" / "service.py").is_file():
-            if str(base) not in sys.path:
-                sys.path.insert(0, str(base))
-            break
-    else:
-        raise RuntimeError("lights service package not found; run from the repository or the lights container")
-    from lights.service import parse_devices
-
-    return parse_devices
 
 
 def bounded_seconds(value: str) -> float:

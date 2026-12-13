@@ -23,7 +23,7 @@ import signal
 from typing import Any, Optional
 
 from .ble import BleSessions
-from .service import LightService, LightsError, parse_devices
+from .service import LightService, LightsError, parse_devices, parse_openrgb
 
 VERSION = "1.0.0"
 MAX_BODY = 1 << 20
@@ -33,15 +33,15 @@ LATEST_PROTOCOL = "2025-03-26"
 TOOLS = [
     {
         "name": "lights_list",
-        "description": "List the saved BLE lights on the Pi and the last command result.",
+        "description": "List the saved BLE and OpenRGB lights and the last command result.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "lights_set",
         "description": (
-            "Send one operation to a saved BLE light: power on/off, color #rrggbb, "
-            "brightness 0-100, or rainbow/pulse/strobe mode. Omit device for all "
-            "lights. The controller does not report physical state."
+            "Send one operation to a saved light: power on/off, color #rrggbb, "
+            "brightness 0-100, or rainbow/pulse/strobe mode (BLE only). Omit "
+            "device for all lights. Controllers do not report physical state."
         ),
         "inputSchema": {
             "type": "object",
@@ -279,14 +279,24 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, mcp
         writer.close()
 
 
-async def serve(addr: str, token: str, devices_raw: str, idle_s: float, enabled: bool) -> None:
+async def serve(
+    addr: str,
+    token: str,
+    devices_raw: str,
+    openrgb_raw: str,
+    idle_s: float,
+    enabled: bool,
+) -> None:
     host, _, port_text = addr.rpartition(":")
     host = host or "0.0.0.0"
     port = int(port_text)
     service: Optional[LightService] = None
     mcp: Optional[LightsMcp] = None
     if enabled:
-        service = LightService(parse_devices(devices_raw), BleSessions(idle_s=idle_s))
+        devices = parse_devices(devices_raw) + parse_openrgb(openrgb_raw)
+        if len(devices) > 20:
+            raise LightsError("at most 20 lights")
+        service = LightService(devices, BleSessions(idle_s=idle_s))
         mcp = LightsMcp(service, token)
     server = await asyncio.start_server(
         lambda r, w: handle(r, w, mcp, token), host=host, port=port, limit=MAX_BODY + 65536
@@ -327,6 +337,11 @@ def main() -> int:
         from pathlib import Path
 
         devices = Path(devices[1:]).read_text(encoding="utf-8")
+    openrgb = os.environ.get("LIGHTS_OPENRGB_DEVICES", "").strip()
+    if openrgb.startswith("@"):
+        from pathlib import Path
+
+        openrgb = Path(openrgb[1:]).read_text(encoding="utf-8")
     addr = os.environ.get("LIGHTS_MCP_ADDR", ":8790")
     try:
         idle_s = float(os.environ.get("LIGHTS_IDLE_SECONDS", "60"))
@@ -334,11 +349,11 @@ def main() -> int:
         idle_s = 60.0
     # Never expose an unauthenticated endpoint: a short token leaves it off.
     opted_in = os.environ.get("CLANKA_LIGHTS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
-    enabled = opted_in and len(token) >= 16 and bool(devices)
+    enabled = opted_in and len(token) >= 16 and bool(devices or openrgb)
     if not enabled:
         log.info("lights: MCP disabled until opt-in, bearer and device list are configured")
     try:
-        asyncio.run(serve(addr, token, devices, idle_s, enabled))
+        asyncio.run(serve(addr, token, devices, openrgb, idle_s, enabled))
     except (OSError, ValueError, LightsError) as exc:
         log.error("lights: %s", exc)
         return 1

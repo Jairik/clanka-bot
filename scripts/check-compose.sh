@@ -806,6 +806,10 @@ check_core_network_membership() {
 				*) fail "$svc: core-lights is reserved for core and lights" ;;
 				esac
 				;;
+			lights-egress)
+				[[ "$svc" == lights ]] ||
+					fail "$svc: lights-egress is reserved for the lights service"
+				;;
 			extract-backend)
 				case "$svc" in
 				firecrawl-*) ;;
@@ -867,6 +871,17 @@ check_core_network_definitions() {
 	fi
 	if grep -qE '^    (external|name):' <<<"$block"; then
 		fail "core-egress: external or custom network overrides are not allowed"
+	fi
+	if grep -qw lights-egress <<<"$(network_names "$(service_block lights)")"; then
+		block="$(network_definition lights-egress)"
+		if ! network_defined lights-egress; then
+			fail "lights-egress: network definition is required for the OpenRGB SDK path"
+		elif grep -qE '^    internal:[[:space:]]*true' <<<"$block"; then
+			fail "lights-egress: must not be internal; it carries the OpenRGB SDK connection"
+		fi
+		if grep -qE '^    (external|name):' <<<"$block"; then
+			fail "lights-egress: external or custom network overrides are not allowed"
+		fi
 	fi
 }
 

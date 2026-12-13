@@ -16,11 +16,12 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
-from . import protocol
+from . import openrgb, protocol
 from .ble import BleSessions, mask_addresses
 
 ADDRESS = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 WRITE_BUDGET = 14.0
+OPENRGB_BUDGET = 3.0
 ALL = "all"
 
 
@@ -33,6 +34,9 @@ class Device:
     address: str
     name: str
     protocol: str
+    host: str = ""
+    port: int = 0
+    controller: str = ""
 
 
 def parse_devices(raw: str) -> list[Device]:
@@ -66,6 +70,62 @@ def parse_devices(raw: str) -> list[Device]:
             raise LightsError("invalid protocol")
         seen.add(address.lower())
         devices.append(Device(address=address, name=name, protocol=device_protocol))
+    return devices
+
+
+def parse_openrgb(raw: str) -> list[Device]:
+    """Parse the optional OpenRGB controller list.
+
+    Example: ``[{"host":"100.64.0.2","port":6742,"name":"PC case",
+    "controller":"ASRock B360M IB-R1"}]``. The controller is optional; an empty
+    value selects the first controller on that server.
+    """
+    if not raw.strip():
+        return []
+    try:
+        rows = json.loads(raw)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise LightsError("lights.openrgb is not valid JSON") from exc
+    if not isinstance(rows, list):
+        raise LightsError("lights.openrgb must be a list")
+    if len(rows) > 20:
+        raise LightsError("at most 20 lights")
+    seen: set[tuple[str, int, str]] = set()
+    devices: list[Device] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise LightsError("invalid OpenRGB light entry")
+        host = str(row.get("host", "")).strip()
+        name = str(row.get("name", "")).strip()
+        controller = str(row.get("controller", "")).strip()
+        port = row.get("port", openrgb.DEFAULT_PORT)
+        try:
+            port = int(port)
+        except (TypeError, ValueError) as exc:
+            raise LightsError("invalid OpenRGB port") from exc
+        if not host or len(host) > 255 or any(ch.isspace() for ch in host) or "://" in host:
+            raise LightsError("invalid OpenRGB host")
+        if not 1 <= port <= 65535:
+            raise LightsError("invalid OpenRGB port")
+        if not name or len(name) > 80:
+            raise LightsError("invalid light name")
+        if len(controller) > 200:
+            raise LightsError("invalid OpenRGB controller")
+        key = (host.casefold(), port, controller.casefold())
+        if key in seen:
+            raise LightsError("duplicate OpenRGB light")
+        seen.add(key)
+        address = f"{host}:{port}" + (f"/{controller}" if controller else "")
+        devices.append(
+            Device(
+                address=address,
+                name=name,
+                protocol=openrgb.PROTOCOL_NAME,
+                host=host,
+                port=port,
+                controller=controller,
+            )
+        )
     return devices
 
 
@@ -123,8 +183,11 @@ class LightService:
         return lock
 
     @classmethod
-    def from_env(cls, raw: str) -> "LightService":
-        return cls(parse_devices(raw))
+    def from_env(cls, raw: str, openrgb_raw: str = "") -> "LightService":
+        devices = parse_devices(raw) + parse_openrgb(openrgb_raw)
+        if len(devices) > 20:
+            raise LightsError("at most 20 lights")
+        return cls(devices)
 
     def describe(self) -> str:
         if not self.devices:
@@ -132,13 +195,49 @@ class LightService:
         names = ", ".join(f"{d.name} ({d.protocol})" for d in self.devices)
         return f"{len(self.devices)} saved light(s): {names}. {self._last}"
 
-    async def apply(self, device: str, operation: str, value: str) -> str:
-        chosen = select(device, self.devices)
+    @staticmethod
+    def _validate_value(operation: str, value: str) -> None:
+        if operation == "power":
+            if value not in protocol.POWER_VALUES:
+                raise LightsError("invalid power value")
+        elif operation == "color":
+            try:
+                openrgb.canonical_color(value)
+            except openrgb.OpenRgbError as exc:
+                raise LightsError(str(exc)) from exc
+        elif operation == "brightness":
+            try:
+                percent = int(value)
+            except (TypeError, ValueError) as exc:
+                raise LightsError("invalid brightness value") from exc
+            if percent < 0 or percent > 100:
+                raise LightsError("invalid brightness value")
+        elif operation == "mode":
+            if value not in protocol.MODE_VALUES:
+                raise LightsError("invalid mode value")
+        else:
+            raise LightsError(f"invalid {operation} value")
+
+    def _openrgb_rgb(self, item: Device, operation: str, value: str) -> tuple[int, int, int]:
+        if operation == "power":
+            if value == "off":
+                return 0, 0, 0
+            self._colors.setdefault(item.address, "#ffffff")
+            return openrgb.canonical_color(self._colors[item.address])
+        if operation == "color":
+            return openrgb.canonical_color(value)
+        if operation == "brightness":
+            colour = self._colors.get(item.address, "#ffffff")
+            return openrgb.scale_color(openrgb.canonical_color(colour), int(value))
+        raise LightsError("mode is not supported for OpenRGB lights")
+
+    async def _apply_ble(
+        self, chosen: list[Device], operation: str, value: str, deadline: float
+    ) -> tuple[int, list[str]]:
         done = 0
         failures: list[str] = []
         try:
-            deadline = time.monotonic() + WRITE_BUDGET
-            async with asyncio.timeout(WRITE_BUDGET):
+            async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
                 for item in chosen:
                     async with self._lock(item.address):
                         colour = self._colors.get(item.address, "") if operation == "brightness" else ""
@@ -159,17 +258,79 @@ class LightService:
                         if operation == "color":
                             self._colors[item.address] = protocol.canonical_color(value)
                         done += 1
-        except TimeoutError as exc:
-            # Record the outcome so lights_list does not keep reporting the
-            # previous success after a write that ran out of time.
-            self._last = f"{done} of {len(chosen)} answered; no answer within {WRITE_BUDGET:g}s"
-            raise LightsError(f"no answer within {WRITE_BUDGET:g}s") from exc
+        except TimeoutError:
+            failures.append(f"no answer within {WRITE_BUDGET:g}s")
+        return done, failures
+
+    async def _apply_openrgb(
+        self, chosen: list[Device], operation: str, value: str
+    ) -> tuple[int, list[str]]:
+        done = 0
+        failures: list[str] = []
+        try:
+            async with asyncio.timeout(OPENRGB_BUDGET):
+                for item in chosen:
+                    async with self._lock(item.address):
+                        try:
+                            rgb = self._openrgb_rgb(item, operation, value)
+                            async with openrgb.Client(
+                                item.host,
+                                item.port,
+                                item.controller,
+                                timeout=min(openrgb.DEFAULT_TIMEOUT, OPENRGB_BUDGET),
+                            ) as client:
+                                await client.set_color(rgb)
+                        except Exception as exc:  # noqa: BLE001 - report the desktop reason
+                            failures.append(f"{item.name}: {reason(exc)}")
+                            continue
+                        if operation == "color":
+                            self._colors[item.address] = protocol.canonical_color(value)
+                        done += 1
+        except TimeoutError:
+            failures.append(f"no answer within {OPENRGB_BUDGET:g}s")
+        return done, failures
+
+    async def apply(self, device: str, operation: str, value: str) -> str:
+        chosen = select(device, self.devices)
+        ble = [item for item in chosen if item.protocol != openrgb.PROTOCOL_NAME]
+        desktop = [item for item in chosen if item.protocol == openrgb.PROTOCOL_NAME]
+        if desktop and operation == "mode":
+            raise LightsError("mode is not supported for OpenRGB lights")
+        self._validate_value(operation, value)
+        if ble:
+            try:
+                protocol.encode(ble[0].protocol, operation, value, "")
+            except ValueError as exc:
+                raise LightsError(str(exc)) from exc
+
+        deadline = time.monotonic() + WRITE_BUDGET
+        tasks = []
+        if ble:
+            tasks.append(self._apply_ble(ble, operation, value, deadline))
+        if desktop:
+            tasks.append(self._apply_openrgb(desktop, operation, value))
+        results = await asyncio.gather(*tasks)
+        done = 0
+        failures: list[str] = []
+        for result in results:
+            if isinstance(result, Exception):
+                if isinstance(result, LightsError):
+                    raise result
+                failures.append(reason(result))
+                continue
+            count, reasons = result
+            done += count
+            failures.extend(reasons)
         if failures:
             detail = "; ".join(failures)
             self._last = f"{done} of {len(chosen)} answered; {detail}"[:300]
             if done == 0:
                 if len(chosen) == 1:
-                    raise LightsError("the light did not answer")
+                    timeout = next(
+                        (failure for failure in failures if failure.startswith("no answer within")),
+                        None,
+                    )
+                    raise LightsError(timeout or "the light did not answer")
                 raise LightsError("none of the lights answered")
         else:
             self._last = "Last command sent; physical state unverified"

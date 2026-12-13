@@ -96,6 +96,8 @@ On Arch, from a clone of this repo:
 
 ```sh
 python3 scripts/lights-tui.py --host rbpi@pi.tail9fc2ef.ts.net
+# If you have no plain SSH key for the Pi:
+python3 scripts/lights-tui.py --ssh "tailscale ssh"
 ```
 
 The TUI runs the Pi helper over SSH. It needs no token, Bluetooth access or

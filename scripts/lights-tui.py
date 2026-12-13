@@ -52,7 +52,10 @@ def remote_argv(host: str, directory: str, args: list[str], local: bool, ssh: st
         + " && python3 scripts/lights-ctl.py "
         + " ".join(shlex.quote(arg) for arg in args)
     )
-    return [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, command]
+    base = shlex.split(ssh) or ["ssh"]
+    if base[0] == "tailscale":
+        return [*base, host, command]
+    return [*base, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, command]
 
 
 def parse_reply(stdout: str) -> dict:
@@ -324,7 +327,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default=DEFAULT_HOST, help=f"SSH destination (default {DEFAULT_HOST})")
     parser.add_argument("--dir", default=DEFAULT_DIR, help=f"Pi checkout (default {DEFAULT_DIR})")
-    parser.add_argument("--ssh", default="ssh", help="ssh executable")
+    parser.add_argument(
+        "--ssh",
+        default="ssh",
+        help='ssh transport command, for example ssh or "tailscale ssh"',
+    )
     parser.add_argument("--local", action="store_true", help="run the helper on this machine (Pi only)")
     parser.add_argument("--check", action="store_true", help="print the saved list as JSON and exit")
     return parser

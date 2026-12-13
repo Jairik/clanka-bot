@@ -436,7 +436,7 @@ in the durable `$HERMES_HOME/.env` with mode 0600. Spotify uses Hermes's
 | --- | --- | --- |
 | GitHub | `CLANKA_GITHUB_MCP_ENABLED=true` | Fine-grained PAT in `CLANKA_GITHUB_MCP_TOKEN`, read-only and limited to the repositories Hermes may read. The official hosted endpoint runs `/readonly` with `X-MCP-Readonly`; Hermes registers only the tools in `core/provision.py`. |
 | Spotify | `CLANKA_SPOTIFY_ENABLED=true` | The official plugin's PKCE login in the Hermes home, with the app's client ID in `CLANKA_SPOTIFY_CLIENT_ID`. The receiver keeps its own Soloist key in `~/.cache/clanka/soloist`; the two credentials are never shared. |
-| Lights | `CLANKA_LIGHTS_ENABLED=true` and a 16+ byte `LIGHTS_MCP_TOKEN` | The saved-device JSON in `CLANKA_LIGHTS_DEVICES`; the bearer is private to `core-lights`. |
+| Lights | `CLANKA_LIGHTS_ENABLED=true` and a 16+ byte `LIGHTS_MCP_TOKEN` | The saved BLE JSON in `CLANKA_LIGHTS_DEVICES`; optional OpenRGB controllers in `CLANKA_LIGHTS_OPENRGB_DEVICES` (see [openrgb.md](openrgb.md)). The bearer is private to `core-lights`. |
 | ntfy | `CLANKA_NTFY_ENABLED=true` and a configured `CLANKA_NTFY_TOPIC` | Optional server-issued `CLANKA_NTFY_TOKEN`; the topic is the channel identity. |
 
 Once provisioned, the integration settings stay in the durable home. To

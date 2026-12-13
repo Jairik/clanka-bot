@@ -1,5 +1,12 @@
 # BLE lights (experimental)
 
+## OpenRGB and the TUI
+
+The same service can also drive OpenRGB controllers on the desktop; see
+[openrgb.md](openrgb.md). The Arch-side TUI (`scripts/lights-tui.py`) talks to
+the Pi over SSH and can list, power, colour, brighten and rename every saved
+light without exposing the bearer or BlueZ to the desktop.
+
 ## Hermes operator scan and saved devices
 
 The lights MCP service deliberately has no scan tool: a model cannot enumerate

@@ -1,7 +1,8 @@
 # lights
 
-One resident Bleak process that drives the saved BLE controllers for Hermes.
-It replaces the Go assistant's per-write Python helper with the same wire
+One resident Bleak process that drives the saved BLE controllers for Hermes,
+plus an optional minimal OpenRGB SDK client for a desktop controller. It
+replaces the Go assistant's per-write Python helper with the same wire
 protocols and the same saved-device model.
 
 ## Why a service
@@ -16,7 +17,7 @@ exposes only two operations to Hermes.
 | Tool | Purpose |
 | --- | --- |
 | `lights_list` | Names, protocols and the last transport outcome. Addresses stay out of tool results. |
-| `lights_set` | `power` (`on`/`off`), `color` (`#rrggbb`), `brightness` (`0`-`100`), `mode` (`rainbow`/`pulse`/`strobe`); `device` is a saved name or omitted for all. |
+| `lights_set` | `power` (`on`/`off`), `color` (`#rrggbb`), `brightness` (`0`-`100`), `mode` (`rainbow`/`pulse`/`strobe`, BLE only); `device` is a saved name or omitted for all. |
 
 There is deliberately no scan tool. A model cannot enumerate nearby devices or
 reach an address that is not in the configured list.
@@ -33,13 +34,16 @@ flap.
 | --- | --- |
 | `LIGHTS_MCP_TOKEN` | Required service-local bearer (16+ bytes). |
 | `LIGHTS_DEVICES` | JSON array of `{address, name, protocol}`. `protocol` is `lotus` or `happy`; at most 20; canonical `AA:BB:...` addresses. |
-| `LIGHTS_IDLE_SECONDS` | Drop an idle client after this many seconds (default 60). |
+| `LIGHTS_OPENRGB_DEVICES` | Optional JSON array of `{host, port, name, controller}`. The host must be reachable from the `lights-egress` bridge; port defaults to 6742. |
+| `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). |
 | `LIGHTS_MCP_ADDR` | Listen address, default `:8790`. |
 
 Copy the legacy `lights.devices` setting into `CLANKA_LIGHTS_DEVICES` in the
-private Compose `.env`; see `.env.example`. The container mounts the host
-BlueZ system bus and runs as the same host UID the legacy assistant used. The
-Compose policy allows that mount only for `assistant` and `lights`.
+private Compose `.env`; see `.env.example`. OpenRGB controllers go in
+`CLANKA_LIGHTS_OPENRGB_DEVICES`; see [docs/openrgb.md](../../docs/openrgb.md).
+The container mounts the host BlueZ system bus and runs as the same host UID
+the legacy assistant used. The Compose policy allows that mount only for
+`assistant` and `lights`.
 
 ## Protocol parity
 

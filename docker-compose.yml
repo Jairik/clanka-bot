@@ -800,7 +800,10 @@ services:
     # The same host UID the legacy assistant uses for BlueZ access. The image
     # has no writable application state.
     user: "${ASSISTANT_UID:-1000}:${ASSISTANT_GID:-1000}"
-    networks: [core-lights]
+    # core-lights carries only the authenticated MCP link; lights-egress is
+    # the one non-internal bridge this service needs to reach an OpenRGB SDK
+    # server on the desktop tailnet address. Keep it separate from core-egress.
+    networks: [core-lights, lights-egress]
     environment:
       LIGHTS_MCP_ADDR: ":8790"
       CLANKA_LIGHTS_ENABLED: ${CLANKA_LIGHTS_ENABLED:-}
@@ -809,6 +812,9 @@ services:
       # JSON array copied from the legacy lights.devices setting:
       # [{"address":"AA:BB:CC:DD:EE:FF","name":"Desk","protocol":"lotus"}]
       LIGHTS_DEVICES: ${CLANKA_LIGHTS_DEVICES:-}
+      # Optional OpenRGB SDK controllers:
+      # [{"host":"100.x.y.z","port":6742,"name":"PC case","controller":"ASRock B360M IB-R1"}]
+      LIGHTS_OPENRGB_DEVICES: ${CLANKA_LIGHTS_OPENRGB_DEVICES:-}
       LIGHTS_IDLE_SECONDS: ${CLANKA_LIGHTS_IDLE_SECONDS:-60}
       TZ: ${TZ:-UTC}
     volumes:
@@ -995,6 +1001,9 @@ networks:
   # service-local bearer and is never published on the host.
   core-lights:
     internal: true
+  # Only the lights service joins this bridge. It carries the OpenRGB SDK
+  # connection to the desktop tailnet address; no other service needs it.
+  lights-egress:
   # Voice and its three Wyoming services share this link.
   voice-models:
     internal: true

@@ -23,8 +23,10 @@ There is deliberately no scan tool. A model cannot enumerate nearby devices or
 reach an address that is not in the configured list.
 
 The HTTP endpoint is a stateless Streamable HTTP MCP implementation with a
-bearer token of at least 16 bytes. Compose publishes no port; only `core`
-joins the internal `core-lights` network. A missing token leaves the MCP
+bearer token of at least 16 bytes. Compose publishes it on host loopback
+(`127.0.0.1:8790`) for bare Hermes, and the internal `core-lights` network
+still carries it for the Docker `core`. The optional web page on `:8791` is
+also loopback-only; see [deploy/hermes/README.md](../../deploy/hermes/README.md#lights). A missing token leaves the MCP
 endpoint disabled while `/healthz` stays green, so a non-BLE deploy does not
 flap.
 
@@ -37,6 +39,7 @@ flap.
 | `LIGHTS_OPENRGB_DEVICES` | Optional JSON array of `{host, port, name, controller}`. The host must be reachable from the `lights-egress` bridge; port defaults to 6742. |
 | `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). |
 | `LIGHTS_MCP_ADDR` | Listen address, default `:8790`. |
+| `LIGHTS_WEB_ADDR` | Optional browser page and JSON API (`/`, `GET /api/lights`, `POST /api/set`), off when empty. Compose sets `:8791`. No login: publish it on loopback and reach it through `tailscale serve`. |
 
 Copy the legacy `lights.devices` setting into `CLANKA_LIGHTS_DEVICES` in the
 private Compose `.env`; see `.env.example`. OpenRGB controllers go in

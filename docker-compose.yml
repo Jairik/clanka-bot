@@ -746,8 +746,8 @@ services:
   # The T-04 resident BLE lights service (ADR-0009). One long-lived Bleak
   # process owns the saved controllers, replacing the Go assistant's per-write
   # python helper with the same wire protocol and reconnect behaviour. It is
-  # the only new-stack service with the host BlueZ system bus, and it lives
-  # only on the internal core-lights network with a service-local bearer.
+  # the only new-stack service with the host BlueZ system bus. /mcp needs a
+  # service-local bearer; it and the web page are published on loopback only.
   # A missing token or device list leaves the MCP endpoint disabled and the
   # health check green, so a plain deploy does not flap.
   lights:
@@ -773,8 +773,16 @@ services:
     # the one non-internal bridge this service needs to reach an OpenRGB SDK
     # server on the desktop tailnet address. Keep it separate from core-egress.
     networks: [core-lights, lights-egress]
+    # Loopback only. Bare Hermes on the host reaches /mcp (bearer) on :8790;
+    # :8791 is the no-login web page that `tailscale serve` exposes to the
+    # tailnet (deploy/hermes/README.md). Docker can publish these because
+    # lights-egress is not internal.
+    ports:
+      - "127.0.0.1:${CLANKA_LIGHTS_MCP_PORT:-8790}:8790"
+      - "127.0.0.1:${CLANKA_LIGHTS_WEB_PORT:-8791}:8791"
     environment:
       LIGHTS_MCP_ADDR: ":8790"
+      LIGHTS_WEB_ADDR: ":8791"
       CLANKA_LIGHTS_ENABLED: ${CLANKA_LIGHTS_ENABLED:-}
       # Shared with core. Empty or shorter than 16 bytes disables the endpoint.
       LIGHTS_MCP_TOKEN: ${LIGHTS_MCP_TOKEN:-}
@@ -967,7 +975,7 @@ networks:
   core-voice:
     internal: true
   # Core and the resident BLE service share this link. The endpoint requires a
-  # service-local bearer and is never published on the host.
+  # service-local bearer; the host sees it only on loopback.
   core-lights:
     internal: true
   # Only the lights service joins this bridge. It carries the OpenRGB SDK

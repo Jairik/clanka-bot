@@ -12,5 +12,5 @@ COPY . /app/lights
 # UID the legacy assistant used. The image has no writable application state.
 USER 1000:1000
 ENV HOME=/tmp PYTHONUNBUFFERED=1
-EXPOSE 8790
+EXPOSE 8790 8791
 ENTRYPOINT ["python", "-m", "lights.mcp"]

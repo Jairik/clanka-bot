@@ -12,6 +12,7 @@ replace (`soloist`, `web-search`). See [ADR-0009](../../docs/adr/0009-hermes-is-
 | Gateway: API `127.0.0.1:8642`, Webapp `127.0.0.1:9120`, cron, platforms | `hermes-gateway-<id>.service` (Hermes-generated) + `10-clanka-sandbox.conf` |
 | Voice: wake → STT → agent → TTS on the Pi mic and speaker | `hermes-voice.service` (Hermes CLI wake surface in tmux) |
 | Webapp on the tailnet | `tailscale serve --bg --https=8443 9120` |
+| Lights: MCP `127.0.0.1:8790`, web page `127.0.0.1:8791` | `lights` Compose service; page on the tailnet via `tailscale serve --bg --https=8444 8791` |
 
 ## Sandbox
 
@@ -143,6 +144,40 @@ sudo install -m 644 deploy/hermes/stt/clanka-stt.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now clanka-stt
 curl -s 127.0.0.1:8178/health    # ok
 ```
+
+### Lights
+
+The `lights` container owns BlueZ and publishes two loopback ports. Hermes
+calls `lights_list` and `lights_set` on `/mcp` (`:8790`, bearer); the web page
+(`:8791`) is a no-login control page for any device on the tailnet.
+
+Copy `LIGHTS_MCP_TOKEN` from `~/clanka-bot/.env` into `/home/hermes/.hermes/.env`
+(mode 0600, owner `hermes`), then add to `/home/hermes/.hermes/config.yaml`:
+
+```yaml
+mcp_servers:
+  lights:
+    url: http://127.0.0.1:8790/mcp
+    headers:
+      Authorization: Bearer ${LIGHTS_MCP_TOKEN}
+    timeout: 30
+    enabled: true
+    tools:
+      include: [lights_list, lights_set]
+      prompts: false
+      resources: false
+```
+
+```sh
+cd ~/clanka-bot && docker compose --profile lights up -d --build lights
+sudo systemctl restart 'hermes-gateway-*' hermes-voice
+sudo tailscale serve --bg --https=8444 8791   # https://pi.<tailnet>.ts.net:8444
+```
+
+The page has no login: anyone on the tailnet can switch the lights, which is
+the same reach the Webapp's tailnet listener already has. It accepts writes
+only as `application/json` and sends no CORS headers, so another site cannot
+drive it through your browser.
 
 ## Update
 

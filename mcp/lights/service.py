@@ -189,6 +189,10 @@ class LightService:
             raise LightsError("at most 20 lights")
         return cls(devices)
 
+    @property
+    def status(self) -> str:
+        return self._last
+
     def describe(self) -> str:
         if not self.devices:
             return "No lights configured."

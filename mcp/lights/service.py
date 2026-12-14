@@ -238,33 +238,34 @@ class LightService:
     async def _apply_ble(
         self, chosen: list[Device], operation: str, value: str, deadline: float
     ) -> tuple[int, list[str]]:
-        done = 0
-        failures: list[str] = []
-        try:
-            async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
-                for item in chosen:
-                    async with self._lock(item.address):
-                        colour = self._colors.get(item.address, "") if operation == "brightness" else ""
-                        try:
-                            payload = protocol.encode(item.protocol, operation, value, colour)
-                        except ValueError as exc:
-                            raise LightsError(str(exc)) from exc
-                        try:
-                            await self.sessions.write(
-                                item.address,
-                                protocol.characteristic(item.protocol),
-                                payload,
-                                deadline=deadline,
-                            )
-                        except Exception as exc:  # noqa: BLE001 - report the controller reason
-                            failures.append(f"{item.name}: {reason(exc)}")
-                            continue
-                        if operation == "color":
-                            self._colors[item.address] = protocol.canonical_color(value)
-                        done += 1
-        except TimeoutError:
-            failures.append(f"no answer within {WRITE_BUDGET:g}s")
-        return done, failures
+        # Each controller gets the whole budget in parallel: one slow connect
+        # must not starve the lights after it in a group command.
+        async def one(item: Device) -> Optional[str]:
+            async with self._lock(item.address):
+                colour = self._colors.get(item.address, "") if operation == "brightness" else ""
+                try:
+                    payload = protocol.encode(item.protocol, operation, value, colour)
+                except ValueError as exc:
+                    raise LightsError(str(exc)) from exc
+                try:
+                    async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
+                        await self.sessions.write(
+                            item.address,
+                            protocol.characteristic(item.protocol),
+                            payload,
+                            deadline=deadline,
+                        )
+                except TimeoutError:
+                    return f"{item.name}: no answer within {WRITE_BUDGET:g}s"
+                except Exception as exc:  # noqa: BLE001 - report the controller reason
+                    return f"{item.name}: {reason(exc)}"
+                if operation == "color":
+                    self._colors[item.address] = protocol.canonical_color(value)
+                return None
+
+        results = await asyncio.gather(*(one(item) for item in chosen))
+        failures = [r for r in results if r]
+        return len(chosen) - len(failures), failures
 
     async def _apply_openrgb(
         self, chosen: list[Device], operation: str, value: str
@@ -294,8 +295,20 @@ class LightService:
             failures.append(f"no answer within {OPENRGB_BUDGET:g}s")
         return done, failures
 
+    def select_many(self, names: list[str]) -> list[Device]:
+        chosen: list[Device] = []
+        for name in names:
+            for item in select(name, self.devices):
+                if item not in chosen:
+                    chosen.append(item)
+        if not chosen:
+            raise LightsError("no lights selected")
+        return chosen
+
     async def apply(self, device: str, operation: str, value: str) -> str:
-        chosen = select(device, self.devices)
+        return await self.apply_to(select(device, self.devices), operation, value)
+
+    async def apply_to(self, chosen: list[Device], operation: str, value: str) -> str:
         ble = [item for item in chosen if item.protocol != openrgb.PROTOCOL_NAME]
         desktop = [item for item in chosen if item.protocol == openrgb.PROTOCOL_NAME]
         if desktop and operation == "mode":
@@ -331,10 +344,12 @@ class LightService:
             if done == 0:
                 if len(chosen) == 1:
                     timeout = next(
-                        (failure for failure in failures if failure.startswith("no answer within")),
+                        (failure for failure in failures if "no answer within" in failure),
                         None,
                     )
-                    raise LightsError(timeout or "the light did not answer")
+                    raise LightsError(
+                        f"no answer within {WRITE_BUDGET:g}s" if timeout else "the light did not answer"
+                    )
                 raise LightsError("none of the lights answered")
         else:
             self._last = "Last command sent; physical state unverified"

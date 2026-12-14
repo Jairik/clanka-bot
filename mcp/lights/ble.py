@@ -195,8 +195,47 @@ class BleSessions:
             async with await self._lock_for(address):
                 await self._drop(address)
 
+    async def maintain(self, addresses: list[str], interval: float = 20.0, timeout: float = 10.0) -> None:
+        """Keep every saved controller connected (``idle_s <= 0``).
+
+        Some controllers only accept a fraction of connects, so paying for one
+        on every command loses most commands. This loop makes one attempt per
+        disconnected controller per interval, skipping any controller a write
+        is already using, so a command usually finds an open link.
+        """
+        while not self._closing:
+            for address in addresses:
+                session = self._sessions.get(address)
+                if session is not None and connected(session.client):
+                    continue
+                lock = await self._lock_for(address)
+                if lock.locked():
+                    continue
+                async with lock:
+                    if self._closing:
+                        return
+                    session = self._sessions.get(address)
+                    if session is not None and connected(session.client):
+                        continue
+                    await self._drop(address)
+                    client = self._factory(address, timeout=timeout)
+                    started = time.monotonic()
+                    try:
+                        async with asyncio.timeout(timeout):
+                            await client.connect()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - retried next interval
+                        log.info("lights: keepalive connect failed after %.1fs: %s", time.monotonic() - started, _reason(exc))
+                        continue
+                    log.info("lights: keepalive connected in %.1fs", time.monotonic() - started)
+                    self._sessions[address] = Session(client, used=self._clock())
+            await asyncio.sleep(interval)
+
     async def expire(self) -> None:
         """Drop sessions idle past the limit. A missing clock tick is harmless."""
+        if self._idle_s <= 0:
+            return
         cutoff = self._clock() - self._idle_s
         async with self._registry:
             rows = list(self._sessions.items())

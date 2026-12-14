@@ -6,15 +6,20 @@ import asyncio
 import json
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import tempfile  # noqa: E402
+
+from lights import service as service_module  # noqa: E402
 from lights.ble import BleSessions  # noqa: E402
+from lights.presets import PresetStore  # noqa: E402
 from lights.service import LightService, parse_devices  # noqa: E402
 from lights.web import handle_web  # noqa: E402
-from test_lights import ClientFactory  # noqa: E402
+from test_lights import ClientFactory, FakeClient  # noqa: E402
 
 DEVICES = json.dumps(
     [
@@ -25,14 +30,17 @@ DEVICES = json.dumps(
 
 
 class WebTests(unittest.IsolatedAsyncioTestCase):
-    async def start(self, service):
-        self.server = await asyncio.start_server(lambda r, w: handle_web(r, w, service), "127.0.0.1", 0)
+    async def start(self, service, store=None):
+        self.server = await asyncio.start_server(lambda r, w: handle_web(r, w, service, store), "127.0.0.1", 0)
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def asyncSetUp(self):
         self.factory = ClientFactory()
         self.service = LightService(parse_devices(DEVICES), BleSessions(client_factory=self.factory))
-        await self.start(self.service)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = PresetStore(Path(self.tmp.name) / "presets.json")
+        await self.start(self.service, self.store)
 
     async def asyncTearDown(self):
         self.server.close()
@@ -90,6 +98,55 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         status, _, _ = await self.request("GET", "/api/set")
         self.assertEqual(status, 405)
 
+    async def post(self, path, payload):
+        status, _, body = await self.request("POST", path, json.dumps(payload).encode())
+        return status, json.loads(body)
+
+    def writes(self, address):
+        return [w for c in self.factory.clients if c.address == address for w in c.writes]
+
+    async def test_set_selected_devices(self):
+        status, data = await self.post("/api/set", {"devices": ["Shelf"], "operation": "power", "value": "off"})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual({c.address for c in self.factory.clients}, {"11:22:33:44:55:66"})
+
+    async def test_set_rejects_bad_device_list(self):
+        status, _ = await self.post("/api/set", {"devices": "Shelf", "operation": "power", "value": "off"})
+        self.assertEqual(status, 400)
+
+    async def test_preset_round_trip_and_apply(self):
+        presets = [
+            {"name": "Night", "lights": {"Desk": {"color": "#FFA94D", "brightness": 30}, "Shelf": {"power": "off"}}}
+        ]
+        status, data = await self.post("/api/presets", presets)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["presets"][0]["lights"]["Desk"]["color"], "#ffa94d")
+        _, _, body = await self.request("GET", "/api/lights")
+        self.assertEqual(json.loads(body)["presets"][0]["name"], "Night")
+        status, data = await self.post("/api/preset", {"name": "Night"})
+        self.assertTrue(data["ok"], data)
+        # Desk: power on, colour, brightness. Shelf: power off.
+        self.assertEqual(len(self.writes("AA:BB:CC:DD:EE:FF")), 3)
+        self.assertEqual(len(self.writes("11:22:33:44:55:66")), 1)
+
+    async def test_preset_validation(self):
+        for bad in (
+            [{"name": "", "lights": {"Desk": {"power": "off"}}}],
+            [{"name": "X", "lights": {}}],
+            [{"name": "X", "lights": {"Desk": {"color": "red"}}}],
+            [{"name": "X", "lights": {"Desk": {"mode": "disco"}}}],
+            [{"name": "X", "lights": {"Desk": {"power": "off"}}}, {"name": "x", "lights": {"Desk": {"power": "off"}}}],
+        ):
+            with self.subTest(bad=bad):
+                _, data = await self.post("/api/presets", bad)
+                self.assertFalse(data["ok"])
+        self.assertFalse(self.store.path.exists())
+
+    async def test_unknown_preset(self):
+        _, data = await self.post("/api/preset", {"name": "Nope"})
+        self.assertFalse(data["ok"])
+
     async def test_disabled_service(self):
         await self.asyncTearDown()
         await self.start(None)
@@ -97,6 +154,44 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 503)
         status, _, _ = await self.request("GET", "/")
         self.assertEqual(status, 200)
+
+
+class SlowFirstLight(ClientFactory):
+    """The first light never finishes connecting; the second is healthy."""
+
+    def __call__(self, address, timeout=10):
+        client = super().__call__(address, timeout)
+        if address == "AA:BB:CC:DD:EE:FF":
+            client.connect_delay = 60
+        return client
+
+
+class GroupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_light_does_not_starve_the_next(self):
+        factory = SlowFirstLight()
+        service = LightService(parse_devices(DEVICES), BleSessions(client_factory=factory))
+        with unittest.mock.patch.object(service_module, "WRITE_BUDGET", 0.3):
+            text = await service.apply("all", "power", "on")
+        self.assertEqual(text, "Done for 1 of 2 lights.")
+        shelf = [c for c in factory.clients if c.address == "11:22:33:44:55:66"]
+        self.assertEqual(len(shelf[0].writes), 1)
+        self.assertIn("Desk", service.status)
+
+    async def test_keepalive_connects_and_write_reuses_it(self):
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory, idle_s=0)
+        task = asyncio.create_task(sessions.maintain(["AA:BB:CC:DD:EE:FF"], interval=0.01))
+        for _ in range(100):
+            if sessions.sessions:
+                break
+            await asyncio.sleep(0.01)
+        await sessions.expire()
+        self.assertIn("AA:BB:CC:DD:EE:FF", sessions.sessions)
+        await sessions.write("AA:BB:CC:DD:EE:FF", "fff3", b"x")
+        self.assertEqual(len(factory.clients), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
 
 
 if __name__ == "__main__":

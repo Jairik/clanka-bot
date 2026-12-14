@@ -452,7 +452,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertRaisesRegex(LightsError, "no answer within"),
         ):
             await service.apply("Desk", "power", "off")
-        self.assertIn("0 of 1 answered; no answer within", service.describe())
+        self.assertIn("0 of 1 answered; Desk: no answer within", service.describe())
         gate.set()
 
     async def test_unknown_and_disabled(self):

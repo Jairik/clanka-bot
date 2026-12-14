@@ -37,9 +37,10 @@ flap.
 | `LIGHTS_MCP_TOKEN` | Required service-local bearer (16+ bytes). |
 | `LIGHTS_DEVICES` | JSON array of `{address, name, protocol}`. `protocol` is `lotus` or `happy`; at most 20; canonical `AA:BB:...` addresses. |
 | `LIGHTS_OPENRGB_DEVICES` | Optional JSON array of `{host, port, name, controller}`. The host must be reachable from the `lights-egress` bridge; port defaults to 6742. |
-| `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). |
+| `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). `0` keeps every BLE light connected and retries a lost link every 20 s; Compose defaults to `0`. |
+| `LIGHTS_STATE_DIR` | Writable directory for the web page presets (`presets.json`). Empty hides presets. Compose mounts the `lights-state` volume at `/state`. |
 | `LIGHTS_MCP_ADDR` | Listen address, default `:8790`. |
-| `LIGHTS_WEB_ADDR` | Optional browser page and JSON API (`/`, `GET /api/lights`, `POST /api/set`), off when empty. Compose sets `:8791`. No login: publish it on loopback and reach it through `tailscale serve`. |
+| `LIGHTS_WEB_ADDR` | Optional browser page and JSON API (`/`, `GET /api/lights`, `POST /api/set`, `/api/presets`, `/api/preset`), off when empty. Compose sets `:8791`. No login: publish it on loopback and reach it through `tailscale serve`. |
 
 Copy the legacy `lights.devices` setting into `CLANKA_LIGHTS_DEVICES` in the
 private Compose `.env`; see `.env.example`. OpenRGB controllers go in

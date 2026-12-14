@@ -174,6 +174,11 @@ sudo systemctl restart 'hermes-gateway-*' hermes-voice
 sudo tailscale serve --bg --https=8444 8791   # https://pi.<tailnet>.ts.net:8444
 ```
 
+The page controls one light, a chosen group, or a saved preset (one setting
+per light, stored in the `lights-state` volume). The service keeps every BLE
+light connected, so a command does not pay for a fresh connect; that also
+means the vendor phone app cannot connect while the service runs.
+
 The page has no login: anyone on the tailnet can switch the lights, which is
 the same reach the Webapp's tailnet listener already has. It accepts writes
 only as `application/json` and sends no CORS headers, so another site cannot

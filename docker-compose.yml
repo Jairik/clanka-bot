@@ -792,13 +792,19 @@ services:
       # Optional OpenRGB SDK controllers:
       # [{"host":"100.x.y.z","port":6742,"name":"PC case","controller":"ASRock B360M IB-R1"}]
       LIGHTS_OPENRGB_DEVICES: ${CLANKA_LIGHTS_OPENRGB_DEVICES:-}
-      LIGHTS_IDLE_SECONDS: ${CLANKA_LIGHTS_IDLE_SECONDS:-60}
+      # 0 keeps every BLE light connected and reconnects in the background:
+      # some controllers accept only a fraction of connects, so a fresh
+      # connect per command loses most commands.
+      LIGHTS_IDLE_SECONDS: ${CLANKA_LIGHTS_IDLE_SECONDS:-0}
+      # Web page presets (presets.json); the only writable state.
+      LIGHTS_STATE_DIR: /state
       TZ: ${TZ:-UTC}
     volumes:
       # BLE uses the host BlueZ daemon; never run a second bluetoothd. This is
       # the host system bus, so the service keeps the same trust boundary as
       # the legacy assistant. No D-Bus mount belongs on any other T-04 service.
       - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+      - lights-state:/state
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=2)"]
       interval: 10s
@@ -986,6 +992,8 @@ networks:
     internal: true
 
 volumes:
+  # Web page presets for the lights service. Nothing else mounts it.
+  lights-state:
   voice-state:
   # Hermes core state (ADR-0009): state.db, sessions, memories, skills, cron and
   # the seeded config/.env. Only core mounts this; never run a second gateway

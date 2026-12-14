@@ -100,11 +100,48 @@ password and stores only a scrypt hash in `config.yaml`), then
 Voice config, set with `hermes config set`:
 
 ```yaml
-wake_word: {enabled: true, surface: cli, provider: openwakeword, phrase: clanker,
-            sensitivity: 0.7, start_new_session: false,
-            openwakeword: {model: /home/hermes/.hermes/wake/clanker.tflite}}
-stt: {provider: local, local: {model: base}}   # faster-whisper
+wake_word: {enabled: true, surface: cli, provider: openwakeword, phrase: hey hermes,
+            sensitivity: 0.7, confirmation_frames: 3, start_new_session: false,
+            openwakeword: {model: hey_hermes}}   # bundled model
+stt:
+  provider: parakeet                            # clanka-stt below
+  providers:
+    parakeet:
+      type: command
+      command: curl -sf --max-time 30 --data-binary @{input_path} http://127.0.0.1:8178/transcribe
+      timeout: 40
 tts: {provider: piper}                          # en_US-lessac-medium
+```
+
+The nested `stt.providers.*` keys need `hermes config set --force`. The
+custom `clanker.tflite` model also works; it needs `confirmation_frames: 1`
+because the word is too short to hold three frames.
+
+### Parakeet STT (`clanka-stt`)
+
+Hermes's command STT provider starts one process per utterance, so the model
+lives in a small loopback service instead:
+[`stt/server.py`](stt/server.py) loads Parakeet TDT 0.6B v2 (int8, onnx-asr,
+3 threads) once, serves `POST /transcribe` and `GET /health` on
+`127.0.0.1:8178`, and runs the transcript through the repo's vocabulary
+corrector (`stt/correct.py`), so "Flanker" comes back as "Clanker".
+Transcripts are not logged. It uses about 1.1 GiB of RAM and takes about 0.3 s
+per short command on the Pi 5.
+
+```sh
+cd ~/clanka-bot
+sudo install -d /opt/clanka-stt/models
+sudo install -m 644 deploy/hermes/stt/server.py deploy/hermes/stt/requirements.txt \
+  stt/correct.py stt/vocab.json /opt/clanka-stt/
+sudo python3 -m venv /opt/clanka-stt/venv
+sudo /opt/clanka-stt/venv/bin/pip install -r /opt/clanka-stt/requirements.txt
+sudo /opt/clanka-stt/venv/bin/python -c 'from huggingface_hub import snapshot_download; \
+  snapshot_download("istupakov/parakeet-tdt-0.6b-v2-onnx", \
+  local_dir="/opt/clanka-stt/models/parakeet-tdt-0.6b-v2", allow_patterns=["config.json", \
+  "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx", "nemo128.onnx", "vocab.txt"])'
+sudo install -m 644 deploy/hermes/stt/clanka-stt.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now clanka-stt
+curl -s 127.0.0.1:8178/health    # ok
 ```
 
 ## Update

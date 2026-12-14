@@ -1,0 +1,29 @@
+[Unit]
+Description=Parakeet STT for bare Hermes (loopback :8178)
+After=network-online.target
+Wants=network-online.target
+Before=hermes-voice.service
+
+[Service]
+User=hermes
+Group=hermes
+WorkingDirectory=/opt/clanka-stt
+Environment=HF_HOME=/opt/clanka-stt/hf
+Environment=STT_MODEL_DIR=/opt/clanka-stt/models/parakeet-tdt-0.6b-v2
+ExecStart=/opt/clanka-stt/venv/bin/python -s /opt/clanka-stt/server.py
+Restart=on-failure
+RestartSec=5
+MemoryMax=1800M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/opt/clanka-stt
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

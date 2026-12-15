@@ -1383,7 +1383,6 @@ class EffectsTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertEqual(self.hexes_for(DESK), [])
 
-    @unittest.expectedFailure
     async def test_catch_up_does_not_write_after_deadline(self):
         await self.connect_light(SHELF)
         self.factory.fail_connects = 3
@@ -1400,7 +1399,6 @@ class EffectsTests(unittest.IsolatedAsyncioTestCase):
         # The deadline passed while the poll slept; it must not write now.
         self.assertEqual(self.hexes_for(DESK), [])
 
-    @unittest.expectedFailure
     async def test_preset_scene_catch_up_delivers_missed_light(self):
         self.store.save(
             [

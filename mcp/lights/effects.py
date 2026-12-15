@@ -26,6 +26,7 @@ from . import protocol
 from .ble import mask_addresses
 from .presets import PresetStore
 from .service import LightService, LightsError, reason
+from .service import select as select_lights
 
 log = logging.getLogger("lights")
 
@@ -684,7 +685,7 @@ class EffectEngine:
         devices = {item.address: item for item in self.service.devices}
         while pending and valid() and self._clock() < deadline:
             await self._sleep(CATCH_UP_POLL_SECONDS)
-            if not valid():
+            if not valid() or self._clock() >= deadline:
                 return
             for address in [a for a in pending if self.service.sessions.is_connected(a)]:
                 item = devices.get(address)

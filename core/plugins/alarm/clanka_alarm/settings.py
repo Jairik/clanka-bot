@@ -213,7 +213,7 @@ def load() -> dict[str, Any]:
         return merged
     if isinstance(raw, dict):
         for key, value in raw.items():
-            if key == "debrief_prompt" and value in OLD_DEBRIEF_PROMPTS:
+            if key == "debrief_prompt" and isinstance(value, str) and value in OLD_DEBRIEF_PROMPTS:
                 continue
             if key in DEFAULTS:
                 try:

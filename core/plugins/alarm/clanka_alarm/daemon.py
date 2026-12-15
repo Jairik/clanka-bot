@@ -152,6 +152,7 @@ class AlarmService:
         self._lights_dismissals[owner_for(alarm)] = {
             "event": event,
             "had_sunrise": sunrise_for(alarm, cfg) > 0,
+            "at": self.book.clock(),
         }
 
     def _clear_lights_dismissal_locked(self, alarm_id: str) -> None:
@@ -171,6 +172,12 @@ class AlarmService:
             if spec is not None:
                 owner = owner_for(alarm)
                 desired[owner] = spec
+                self._lights_dismissals.pop(owner, None)
+        # A dismissal only matters until the worker has let go of the effect; keep it a while for a
+        # lights service that is down, then forget it (a one-off alarm never comes back).
+        live = {owner_for(a) for a in self.book.alarms.values()}
+        for owner, rec in list(self._lights_dismissals.items()):
+            if owner not in live and now - float(rec.get("at") or now) > 3600:
                 self._lights_dismissals.pop(owner, None)
         restores = {owner: restore_for(cfg, bool(rec.get("had_sunrise")))
                     for owner, rec in self._lights_dismissals.items()}
@@ -533,6 +540,10 @@ class AlarmService:
                 raise ApiError(str(exc)) from None
             if scene == "none":
                 raise ApiError("scene is required")
+        if not self.settings()["lights_enabled"]:
+            raise ApiError("lights are turned off (lights_enabled)")
+        if not self.lights.has_token():
+            raise ApiError("no lights token; see the Lights section of the alarm README")
         with self.lock:
             self.lights.test_scene(scene)
         return {"ok": True, "scene": scene, "seconds": int(lights_mod.TEST_SECONDS)}

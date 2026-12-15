@@ -368,9 +368,13 @@ async function poll() {
   polling = true;
   try {
     const st = await api("GET", "/api/state");
+    const presetsKey = JSON.stringify((st.lights && st.lights.scenes && st.lights.scenes.presets) || []);
+    const presetsChanged = S.presetsKey !== undefined && S.presetsKey !== presetsKey;
+    S.presetsKey = presetsKey;
     S.st = st; S.at = Date.now();
     $("offline").hidden = true;
     if (!S.settings) loadSettings();
+    else if (presetsChanged && !$("settings").contains(document.activeElement)) renderSettings();
     render();
   } catch (e) {
     $("offline").hidden = false;
@@ -573,7 +577,7 @@ function editor(a) {
   if (a) colorInput.addEventListener("change", () => { if (lightsSelect.value === "__custom") save({ lights: colorInput.value }); });
   const tryLights = el("button", { class: "btn quiet", type: "button", "data-key": k + "lighttry", onclick: async () => {
     let scene = selectedScene();
-    if (!scene && S.settings) scene = S.settings.alarm_lights || "";
+    if (!scene && S.settings) scene = defaultLights;
     if (!scene || scene === "none") { toast("Pick a light scene first", true); return; }
     try { await post("/api/lights/test", { scene }); toast("Testing " + lightLabel(scene) + " for 10 s"); }
     catch (e) { toast(e.message, true); }

@@ -704,3 +704,90 @@ def test_web_page_has_lights_controls(harness):
                    "alarm_lights", "timer_lights", "sunrise_minutes", "lights_after",
                    "lights_preconnect_seconds", "lights_enabled", "lightsstatus"):
         assert needle in text
+
+
+# --- review regressions -------------------------------------------------------------------------
+
+
+def test_lights_test_endpoint_refuses_without_token_or_when_off(harness, sandbox, write_settings, fake_lights,
+                                                                 monkeypatch):
+    monkeypatch.delenv("LIGHTS_MCP_TOKEN", raising=False)
+    write_settings(lights_url=fake_lights.url)
+    status, body = harness.call("POST", "/api/lights/test", {"scene": "pulse"})
+    assert status == 400 and "token" in body["error"]
+    configure(sandbox, write_settings, fake_lights, lights_enabled=False)
+    status, body = harness.call("POST", "/api/lights/test", {"scene": "pulse"})
+    assert status == 400 and "off" in body["error"]
+
+
+def test_worker_does_not_spin_after_a_token_blip(harness, sandbox, write_settings, fake_lights):
+    configure(sandbox, write_settings, fake_lights, lights_preconnect_seconds=0)
+    alarm = ring_one(harness, "10m", lights="pulse")
+    owner = "alarm-" + alarm["id"]
+    wait_until(lambda: fake_lights.effect(owner) == {"kind": "scene", "scene": "pulse"})
+    worker = harness.service.lights
+    (sandbox.home / ".env").write_text("")          # .env briefly empty (being rewritten)
+    worker.update(dict(worker._desired), dict(worker._restores))
+    time.sleep(0.1)
+    (sandbox.home / ".env").write_text("LIGHTS_MCP_TOKEN=sekret-token\n")
+    worker.update(dict(worker._desired), dict(worker._restores))
+    time.sleep(0.1)
+    with worker._cond:
+        timeout = worker._timeout_locked()
+    assert timeout is not None and timeout > 1.0, f"worker would wake every {timeout}s"
+
+
+def test_prepare_is_retried_after_a_failure(harness, sandbox, write_settings, fake_lights):
+    configure(sandbox, write_settings, fake_lights, lights_preconnect_seconds=30)
+    fake_lights.fail_status = 503
+    alarm = harness.add("8:00", lights="pulse", debrief=False)
+    harness.tick(alarm["due"] - harness.clock() - 30)
+    wait_until(lambda: fake_lights.reqs("POST", "/v1/prepare"))
+    assert fake_lights.prepares == []
+    fake_lights.fail_status = None
+    harness.clock.advance(lights_mod.RETRY_SECONDS + 0.1)
+    harness.service.lights.update(dict(harness.service.lights._desired))
+    wait_until(lambda: fake_lights.prepares == [90])
+
+
+def test_rejected_restore_preset_falls_back_to_baseline(harness, sandbox, write_settings, fake_lights):
+    configure(sandbox, write_settings, fake_lights, lights_after="preset:gone", lights_preconnect_seconds=0)
+    alarm = ring_one(harness, "10m", lights="pulse")
+    owner = "alarm-" + alarm["id"]
+    wait_until(lambda: fake_lights.effect(owner) == {"kind": "scene", "scene": "pulse"})
+    # The fake rejects the missing preset with 400, like the real service.
+    original = fake_lights.server.RequestHandlerClass._handle
+
+    def handle(self, method):
+        parsed = urllib.parse.urlparse(self.path)
+        query = dict(urllib.parse.parse_qsl(parsed.query))
+        if method == "DELETE" and query.get("restore") == "preset:gone":
+            with fake_lights.lock:
+                fake_lights.requests.append({"method": method, "path": parsed.path, "query": query,
+                                             "body": None, "auth": self.headers.get("Authorization")})
+            self._send(400, {"error": "unknown preset"})
+            return
+        original(self, method)
+    fake_lights.server.RequestHandlerClass._handle = handle
+    harness.call("POST", "/api/dismiss", {"debrief": "none"})
+    wait_until(lambda: fake_lights.effect(owner) is None)
+    restores = [r["query"].get("restore") for r in fake_lights.reqs("DELETE")]
+    assert restores[-2:] == ["preset:gone", "baseline"]
+
+
+def test_restart_with_lights_off_still_cleans_stale_owners(sandbox, write_settings, clock, fake_player,
+                                                           fake_ears, fake_lights):
+    configure(sandbox, write_settings, fake_lights, lights_enabled=False)
+    with fake_lights.lock:
+        fake_lights.effects = {"alarm-old": {"kind": "scene", "scene": "pulse"}}
+    service = daemon_mod.AlarmService(clock=clock, player=fake_player, ask=lambda p, c: "x",
+                                      say=lambda t, c: None, watch_wake=False, ears=fake_ears)
+    try:
+        wait_until(lambda: fake_lights.effect("alarm-old") is None)
+    finally:
+        service.shutdown()
+
+
+def test_malformed_debrief_prompt_does_not_break_settings(sandbox, write_settings):
+    write_settings(debrief_prompt=["x"])
+    assert isinstance(settings_mod.load()["debrief_prompt"], str)   # loads instead of raising

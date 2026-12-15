@@ -191,6 +191,7 @@ class LightsClient:
         self.timeout = timeout
         self._clock = clock or (lambda: time.time())
         self.status: dict[str, Any] = {"ok": False, "error": None, "at": None}
+        self.last_http_status: Optional[int] = None
         self._lock = threading.Lock()
         self._last_log: Optional[float] = None
 
@@ -220,6 +221,7 @@ class LightsClient:
 
     def _request(self, method: str, path: str, body: Any = None) -> Optional[dict[str, Any]]:
         token = ""
+        self.last_http_status = None
         try:
             url = self._resolve(self._url).rstrip("/")
             token = self._resolve(self._token)
@@ -243,6 +245,7 @@ class LightsClient:
             self._set_status(True, None)
             return payload
         except urllib.error.HTTPError as exc:
+            self.last_http_status = exc.code
             detail = ""
             try:
                 raw = exc.read()
@@ -298,7 +301,7 @@ class LightsWorker:
         self._desired: dict[str, dict[str, Any]] = {}
         self._have_desired = False
         self._restores: dict[str, str] = {}
-        self._prepares: list[int] = []
+        self._prepares: list[tuple[int, float]] = []   # (seconds, give up at)
         self._test_scene: Optional[str] = None
         self._test_until: Optional[float] = None
         self._wake = False
@@ -339,6 +342,9 @@ class LightsWorker:
         else:
             value = os.environ.get(name, "")
         return str(value or "").strip()
+
+    def has_token(self) -> bool:
+        return bool(self._read_token())
 
     @property
     def status(self) -> dict[str, Any]:
@@ -392,7 +398,8 @@ class LightsWorker:
 
     def prepare(self, seconds: int) -> None:
         with self._cond:
-            self._prepares.append(int(seconds))
+            # Retried until it succeeds or the pre-connect window is over.
+            self._prepares.append((int(seconds), float(self.clock()) + max(1, int(seconds) - 60)))
             self._wake = True
             self._cond.notify_all()
 
@@ -425,6 +432,8 @@ class LightsWorker:
             deadlines.append(attempt + RETRY_SECONDS if attempt is not None else now)
         if self._test_scene is not None and self._test_until is not None:
             deadlines.append(self._test_until)
+        if self._prepares:
+            deadlines.append(now + RETRY_SECONDS)
         if self._token_missing:
             deadlines.append((self._discovery_attempt if self._discovery_attempt is not None else now)
                              + TOKEN_RETRY_SECONDS)
@@ -468,8 +477,8 @@ class LightsWorker:
             if self._test_scene is not None:
                 desired[TEST_OWNER] = {"kind": "scene", "scene": self._test_scene}
             restores = dict(self._restores)
-            prepares = self._prepares
-            self._prepares = []
+            self._prepares = [(sec, until) for sec, until in self._prepares if until > now]
+            prepares = list(self._prepares)
 
         enabled = bool(cfg.get("lights_enabled", True))
         token = self._read_token(cfg)
@@ -480,11 +489,21 @@ class LightsWorker:
             self.client.note_error(f"no lights token ({env_name} is not set)")
             self._discovery_attempt = now
             for owner in set(desired) | {o for o in self._last if o not in desired}:
-                self._last_attempt[owner] = now
+                if self._last.get(owner) != desired.get(owner):
+                    self._last_attempt[owner] = now
             return
 
         self._token_missing = False
         if not enabled:
+            if self._need_discovery:
+                # A daemon restarted with lights off still lets go of effects a previous run left.
+                payload = self.client.get_effects()
+                if isinstance(payload, dict):
+                    self._need_discovery = False
+                    for effect in payload.get("effects") or []:
+                        owner = effect.get("owner") if isinstance(effect, dict) else None
+                        if isinstance(owner, str) and owner.startswith("alarm-") and owner not in self._last:
+                            self.client.delete_effect(owner, "baseline")
             self.client.set_disabled()
             with self._cond:
                 self._test_scene = None
@@ -530,8 +549,7 @@ class LightsWorker:
             if owner in desired:
                 self._pending_restore.pop(owner, None)
                 continue
-            if owner not in self._pending_restore:
-                self._pending_restore[owner] = restores.get(owner) or "baseline"
+            self._pending_restore[owner] = restores.get(owner) or "baseline"
         for owner in list(self._pending_restore):
             if owner not in self._last:
                 self._pending_restore.pop(owner, None)
@@ -548,7 +566,11 @@ class LightsWorker:
                     self._last[owner] = dict(SUNRISE_END)
                 restore = "keep"
             result = self.client.delete_effect(owner, restore)
-            if result is not None:
+            if result is None and self.client.last_http_status == 400 and restore != "baseline":
+                # A permanent rejection (a restore preset that no longer exists) must not leave
+                # the ring scene up forever: restore the baseline instead.
+                result = self.client.delete_effect(owner, "baseline")
+            if result is not None or self.client.last_http_status == 400:
                 self._last.pop(owner, None)
                 self._last_put.pop(owner, None)
                 self._pending_restore.pop(owner, None)
@@ -556,8 +578,11 @@ class LightsWorker:
             else:
                 self._last_attempt[owner] = now
 
-        for seconds in prepares:
-            self.client.prepare(seconds)
+        for item in prepares:
+            if self.client.prepare(item[0]) is not None:
+                with self._cond:
+                    if item in self._prepares:
+                        self._prepares.remove(item)
 
         # New, changed or due-for-reassert desired effects.
         for owner, spec in desired.items():
@@ -565,6 +590,7 @@ class LightsWorker:
             if prev == spec:
                 put_at = self._last_put.get(owner)
                 if put_at is not None and now - put_at < REASSERT_SECONDS:
+                    self._last_attempt.pop(owner, None)
                     continue
             result = self.client.put_effect(owner, spec)
             if result is not None:

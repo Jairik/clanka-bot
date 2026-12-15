@@ -154,7 +154,12 @@ stays on SearXNG (`SEARXNG_URL`); page extraction uses the self-hosted
 Firecrawl stack through `FIRECRAWL_API_URL=http://firecrawl-api:3002`
 (`web.extract_backend: firecrawl`, ADR-0010). No hosted extract vendor is
 configured, so an unavailable local stack fails the extract instead of
-falling back.
+falling back. The local Firecrawl does single-URL scrape only: crawl, map,
+batch-scrape, LLM `/extract` and Firecrawl search are not deployed. Hermes
+reaches it only through `web_extract`, which scrapes each URL in its list in
+turn. The agent's own notes on the Pi say the same (`memories/MEMORY.md`, the
+`hermes-agent` and `pi-host-diagnostics` skill references, and the research
+profile's `web-research-stack` skill), so update them if this scope changes.
 
 `spotify.now_playing` was considered as the second sample and stays off this
 surface: it is Local-only because it names the owner's listening

@@ -496,7 +496,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         factory.clients[1].fail_next_writes = 2
         factory.fail_writes = 2
         result = await service.apply("", "power", "off")
-        self.assertEqual(result, "Done for 1 of 2 lights.")
+        self.assertEqual(result, "Done for 1 of 2 lights. Retrying Shelf in the background.")
         self.assertIn("Shelf:", service.describe())
 
     async def test_timeout_replaces_the_last_success_in_the_list(self):

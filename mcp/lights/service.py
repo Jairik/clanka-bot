@@ -12,6 +12,7 @@ import asyncio
 import json
 import re
 import time
+import logging
 import unicodedata
 from dataclasses import dataclass
 from typing import Iterable, Optional
@@ -19,10 +20,23 @@ from typing import Iterable, Optional
 from . import openrgb, protocol
 from .ble import BleSessions, mask_addresses
 
+log = logging.getLogger("lights")
 ADDRESS = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 WRITE_BUDGET = 14.0
 OPENRGB_BUDGET = 3.0
 ALL = "all"
+# A failed BLE command is queued and retried in the background: first after
+# RETRY_FIRST seconds, then RETRY_STEP more each time, capped at RETRY_CAP.
+# It expires after the TTL so a light never changes long after the request.
+RETRY_FIRST = 3.0
+RETRY_STEP = 5.0
+RETRY_CAP = 60.0
+RETRY_TTL = 600.0
+
+
+def retry_delay(attempts: int) -> float:
+    """Seconds until the next retry after ``attempts`` failed retries."""
+    return min(RETRY_CAP, RETRY_FIRST + RETRY_STEP * attempts)
 
 
 class LightsError(Exception):
@@ -163,9 +177,54 @@ def select(device: str, devices: list[Device]) -> list[Device]:
     raise LightsError("unknown light; use lights_list for saved names")
 
 
+@dataclass
+class Pending:
+    """The latest wanted state for one controller that did not answer."""
+
+    ops: dict[str, str]
+    queued_at: float
+    next_try: float
+    attempts: int = 0
+
+
+def merge_op(ops: dict[str, str], operation: str, value: str) -> None:
+    """Record ``operation`` as the newest wanted state, dropping what it overrides."""
+    if operation == "power" and value == "off":
+        ops.clear()
+    ops.pop(operation, None)
+    if operation == "color":
+        ops.pop("mode", None)
+    elif operation == "mode":
+        ops.pop("color", None)
+        ops.pop("brightness", None)
+    ops[operation] = value
+
+
+def settle_op(ops: dict[str, str], operation: str, value: str) -> None:
+    """A delivered command supersedes the queued ones it overrides."""
+    if operation == "power" and value == "off":
+        ops.clear()
+        return
+    if ops.get(operation) == value or operation in ops:
+        ops.pop(operation, None)
+    if operation == "color":
+        ops.pop("mode", None)
+    elif operation == "mode":
+        ops.pop("color", None)
+        ops.pop("brightness", None)
+
+
 class LightService:
-    def __init__(self, devices: Iterable[Device], sessions: Optional[BleSessions] = None) -> None:
+    def __init__(
+        self,
+        devices: Iterable[Device],
+        sessions: Optional[BleSessions] = None,
+        retry_ttl: float = RETRY_TTL,
+    ) -> None:
         self.devices = list(devices)
+        self.retry_ttl = retry_ttl
+        self._pending: dict[str, Pending] = {}
+        self._retrying: set[str] = set()
         self.sessions = sessions or BleSessions()
         self._colors: dict[str, str] = {}
         # One lock per controller covers the cached-colour read, packet build,
@@ -235,39 +294,116 @@ class LightService:
             return openrgb.scale_color(openrgb.canonical_color(colour), int(value))
         raise LightsError("mode is not supported for OpenRGB lights")
 
+    async def _write_one(self, item: Device, operation: str, value: str, deadline: float) -> None:
+        """Send one command to one BLE controller or raise."""
+        # The budget also covers waiting for another command on the same
+        # controller, not just the write itself.
+        async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
+            async with self._lock(item.address):
+                colour = self._colors.get(item.address, "") if operation == "brightness" else ""
+                try:
+                    payload = protocol.encode(item.protocol, operation, value, colour)
+                except ValueError as exc:
+                    raise LightsError(str(exc)) from exc
+                await self.sessions.write(
+                    item.address,
+                    protocol.characteristic(item.protocol),
+                    payload,
+                    deadline=deadline,
+                )
+                if operation == "color":
+                    self._colors[item.address] = protocol.canonical_color(value)
+                pending = self._pending.get(item.address)
+                if pending is not None:
+                    settle_op(pending.ops, operation, value)
+                    if not pending.ops:
+                        self._pending.pop(item.address, None)
+
+    def _queue(self, item: Device, operation: str, value: str, why: str) -> str:
+        if self.retry_ttl <= 0:
+            return f"{item.name}: {why}"
+        now = time.monotonic()
+        pending = self._pending.get(item.address)
+        if pending is None:
+            pending = Pending(ops={}, queued_at=now, next_try=now + RETRY_FIRST)
+            self._pending[item.address] = pending
+        merge_op(pending.ops, operation, value)
+        # A new request restarts the TTL and the fast end of the schedule.
+        pending.queued_at = now
+        pending.attempts = 0
+        pending.next_try = now + RETRY_FIRST
+        return f"{item.name}: {why}; retrying"
+
+    def pending_names(self) -> list[str]:
+        return [d.name for d in self.devices if d.address in self._pending]
+
+    async def _deliver(self, item: Device) -> None:
+        pending = self._pending.get(item.address)
+        if pending is None:
+            return
+        deadline = time.monotonic() + WRITE_BUDGET
+        try:
+            for operation, value in list(pending.ops.items()):
+                await self._write_one(item, operation, value, deadline)
+        except Exception as exc:  # noqa: BLE001 - retried on the schedule
+            current = self._pending.get(item.address)
+            if current is pending:
+                pending.attempts += 1
+                pending.next_try = time.monotonic() + retry_delay(pending.attempts)
+                log.info(
+                    "lights: retry %d for %s failed: %s; next in %.0fs",
+                    pending.attempts,
+                    item.name,
+                    reason(exc),
+                    retry_delay(pending.attempts),
+                )
+            return
+        if self._pending.get(item.address) is pending and not pending.ops:
+            self._pending.pop(item.address, None)
+        log.info("lights: queued command delivered to %s", item.name)
+        self._last = f"{item.name}: queued command delivered after retry"
+
+    async def run_retries(self, tick: float = 0.5) -> None:
+        """Deliver queued commands on the retry schedule until cancelled."""
+        tasks: set[asyncio.Task] = set()
+        try:
+            while True:
+                await asyncio.sleep(tick)
+                now = time.monotonic()
+                for item in self.devices:
+                    pending = self._pending.get(item.address)
+                    if pending is None or item.address in self._retrying:
+                        continue
+                    if now - pending.queued_at > self.retry_ttl:
+                        self._pending.pop(item.address, None)
+                        log.info("lights: gave up on %s after %.0fs", item.name, self.retry_ttl)
+                        self._last = f"{item.name}: gave up after {self.retry_ttl / 60:g} min"
+                        continue
+                    if now < pending.next_try:
+                        continue
+                    self._retrying.add(item.address)
+                    task = asyncio.create_task(self._deliver(item))
+                    tasks.add(task)
+                    task.add_done_callback(lambda t, a=item.address: (tasks.discard(t), self._retrying.discard(a)))
+        finally:
+            for task in tasks:
+                task.cancel()
+
     async def _apply_ble(
         self, chosen: list[Device], operation: str, value: str, deadline: float
     ) -> tuple[int, list[str]]:
         # Each controller gets the whole budget in parallel: one slow connect
         # must not starve the lights after it in a group command.
         async def one(item: Device) -> Optional[str]:
-            sent = False
             try:
-                # The budget also covers waiting for another command on the
-                # same controller, not just the write itself.
-                async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
-                    async with self._lock(item.address):
-                        colour = self._colors.get(item.address, "") if operation == "brightness" else ""
-                        try:
-                            payload = protocol.encode(item.protocol, operation, value, colour)
-                        except ValueError as exc:
-                            raise LightsError(str(exc)) from exc
-                        await self.sessions.write(
-                            item.address,
-                            protocol.characteristic(item.protocol),
-                            payload,
-                            deadline=deadline,
-                        )
-                        if operation == "color":
-                            self._colors[item.address] = protocol.canonical_color(value)
-                        sent = True
+                await self._write_one(item, operation, value, deadline)
             except LightsError:
                 raise
             except TimeoutError:
-                return f"{item.name}: no answer within {WRITE_BUDGET:g}s"
+                return self._queue(item, operation, value, f"no answer within {WRITE_BUDGET:g}s")
             except Exception as exc:  # noqa: BLE001 - report the controller reason
-                return f"{item.name}: {reason(exc)}"
-            return None if sent else f"{item.name}: not sent"
+                return self._queue(item, operation, value, reason(exc))
+            return None
 
         # Connects share one adapter and its lock is first come, first served:
         # start linked and reliable controllers first so a controller with a
@@ -360,14 +496,17 @@ class LightService:
                         (failure for failure in failures if "no answer within" in failure),
                         None,
                     )
+                    queued = " (retrying in the background)" if self._pending.get(chosen[0].address) else ""
                     raise LightsError(
-                        f"no answer within {WRITE_BUDGET:g}s" if timeout else "the light did not answer"
+                        (f"no answer within {WRITE_BUDGET:g}s" if timeout else "the light did not answer") + queued
                     )
                 raise LightsError("none of the lights answered")
         else:
             self._last = "Last command sent; physical state unverified"
         if len(chosen) > 1 and done < len(chosen):
-            return f"Done for {done} of {len(chosen)} lights."
+            retrying = [d.name for d in chosen if d.address in self._pending]
+            tail = f" Retrying {', '.join(retrying)} in the background." if retrying else ""
+            return f"Done for {done} of {len(chosen)} lights.{tail}"
         return "Light command sent."
 
 

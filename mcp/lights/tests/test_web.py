@@ -6,6 +6,7 @@ import asyncio
 import json
 import sys
 import unittest
+import time
 import unittest.mock
 from pathlib import Path
 
@@ -203,7 +204,7 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         service = LightService(parse_devices(DEVICES), sessions)
         with unittest.mock.patch.object(service_module, "WRITE_BUDGET", 0.3):
             text = await service.apply("all", "power", "on")
-        self.assertEqual(text, "Done for 1 of 2 lights.")
+        self.assertEqual(text, "Done for 1 of 2 lights. Retrying Desk in the background.")
         shelf = [c for c in factory.clients if c.address == "11:22:33:44:55:66"]
         self.assertEqual(len(shelf[0].writes), 1)
         self.assertIn("Desk", service.status)
@@ -223,6 +224,81 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
+
+
+class RetryTests(unittest.IsolatedAsyncioTestCase):
+    def make(self, fail_connects, ttl=600.0):
+        self.factory = ClientFactory()
+        self.factory.fail_connects = fail_connects
+        devices = parse_devices(json.dumps([{"address": "AA:BB:CC:DD:EE:FF", "name": "Desk", "protocol": "lotus"}]))
+        return LightService(devices, BleSessions(client_factory=self.factory, pace=0), retry_ttl=ttl)
+
+    def test_schedule_backs_off_in_five_second_steps_to_a_minute(self):
+        self.assertEqual(
+            [service_module.retry_delay(n) for n in range(0, 14)],
+            [3, 8, 13, 18, 23, 28, 33, 38, 43, 48, 53, 58, 60, 60],
+        )
+
+    async def test_failed_command_is_delivered_by_a_retry(self):
+        service = self.make(fail_connects=3)
+        with self.assertRaisesRegex(service_module.LightsError, "retrying"):
+            await service.apply("Desk", "color", "#ff0000")
+        self.assertEqual(service.pending_names(), ["Desk"])
+        with unittest.mock.patch.object(service_module, "RETRY_FIRST", 0.05):
+            service._pending["AA:BB:CC:DD:EE:FF"].next_try = 0
+            task = asyncio.create_task(service.run_retries(tick=0.01))
+            for _ in range(200):
+                if not service.pending_names():
+                    break
+                await asyncio.sleep(0.01)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(service.pending_names(), [])
+        sent = [data for c in self.factory.clients for _, data in c.writes]
+        self.assertEqual(sent, [bytes.fromhex("7e000503ff000000ef")])
+        self.assertIn("delivered", service.status)
+
+    async def test_failed_retry_moves_down_the_schedule(self):
+        service = self.make(fail_connects=6)
+        with self.assertRaises(service_module.LightsError):
+            await service.apply("Desk", "power", "on")
+        pending = service._pending["AA:BB:CC:DD:EE:FF"]
+        await service._deliver(service.devices[0])
+        self.assertEqual(pending.attempts, 1)
+        self.assertGreater(pending.next_try - time.monotonic(), 7)
+
+    async def test_queue_expires_after_ttl(self):
+        service = self.make(fail_connects=3, ttl=0.01)
+        with self.assertRaises(service_module.LightsError):
+            await service.apply("Desk", "power", "on")
+        await asyncio.sleep(0.02)
+        task = asyncio.create_task(service.run_retries(tick=0.01))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(service.pending_names(), [])
+        self.assertIn("gave up", service.status)
+        self.assertEqual(len(self.factory.clients), 3)
+
+    def test_merge_keeps_only_the_latest_wanted_state(self):
+        ops = {}
+        service_module.merge_op(ops, "color", "#ff0000")
+        service_module.merge_op(ops, "brightness", "40")
+        service_module.merge_op(ops, "color", "#00ff00")
+        self.assertEqual(list(ops.items()), [("brightness", "40"), ("color", "#00ff00")])
+        service_module.merge_op(ops, "mode", "pulse")
+        self.assertEqual(ops, {"mode": "pulse"})
+        service_module.merge_op(ops, "power", "off")
+        self.assertEqual(ops, {"power": "off"})
+
+    async def test_later_success_settles_the_queue(self):
+        service = self.make(fail_connects=3)
+        with self.assertRaises(service_module.LightsError):
+            await service.apply("Desk", "color", "#ff0000")
+        await service.apply("Desk", "color", "#00ff00")
+        self.assertEqual(service.pending_names(), [])
 
 
 if __name__ == "__main__":

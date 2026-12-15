@@ -297,6 +297,7 @@ async def serve(
     enabled: bool,
     web_addr: str = "",
     state_dir: str = "",
+    retry_ttl: float = 600.0,
 ) -> None:
     host, port = split_addr(addr)
     service: Optional[LightService] = None
@@ -305,7 +306,7 @@ async def serve(
         devices = parse_devices(devices_raw) + parse_openrgb(openrgb_raw)
         if len(devices) > 20:
             raise LightsError("at most 20 lights")
-        service = LightService(devices, BleSessions(idle_s=idle_s))
+        service = LightService(devices, BleSessions(idle_s=idle_s), retry_ttl=retry_ttl)
         mcp = LightsMcp(service, token)
     server = await asyncio.start_server(
         lambda r, w: handle(r, w, mcp, token), host=host, port=port, limit=MAX_BODY + 65536
@@ -324,6 +325,7 @@ async def serve(
         ble = [d.address for d in service.devices if d.protocol in protocol.PROTOCOLS]
         keepalive = asyncio.create_task(service.sessions.maintain(ble))
         log.info("lights: keeping %d BLE light(s) connected", len(ble))
+    retries = asyncio.create_task(service.run_retries()) if service else None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signame in (signal.SIGINT, signal.SIGTERM):
@@ -342,7 +344,7 @@ async def serve(
     if web:
         web.close()
         await web.wait_closed()
-    for task in (expiry, keepalive):
+    for task in (expiry, keepalive, retries):
         if task:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -369,6 +371,11 @@ def main() -> int:
     web_addr = os.environ.get("LIGHTS_WEB_ADDR", "").strip()
     # Writable directory for web presets; empty hides the presets panel.
     state_dir = os.environ.get("LIGHTS_STATE_DIR", "").strip()
+    # Seconds a failed BLE command keeps retrying in the background; 0 disables.
+    try:
+        retry_ttl = float(os.environ.get("LIGHTS_RETRY_TTL", "600"))
+    except ValueError:
+        retry_ttl = 600.0
     try:
         idle_s = float(os.environ.get("LIGHTS_IDLE_SECONDS", "60"))
     except ValueError:
@@ -379,7 +386,7 @@ def main() -> int:
     if not enabled:
         log.info("lights: MCP disabled until opt-in, bearer and device list are configured")
     try:
-        asyncio.run(serve(addr, token, devices, openrgb, idle_s, enabled, web_addr, state_dir))
+        asyncio.run(serve(addr, token, devices, openrgb, idle_s, enabled, web_addr, state_dir, retry_ttl))
     except (OSError, ValueError, LightsError) as exc:
         log.error("lights: %s", exc)
         return 1

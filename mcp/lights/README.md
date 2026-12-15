@@ -38,6 +38,7 @@ flap.
 | `LIGHTS_DEVICES` | JSON array of `{address, name, protocol}`. `protocol` is `lotus` (ELK-BLEDOM), `bledob` (ELK-BLEDOB framing) or `happy`; at most 20; canonical `AA:BB:...` addresses. |
 | `LIGHTS_OPENRGB_DEVICES` | Optional JSON array of `{host, port, name, controller}`. The host must be reachable from the `lights-egress` bridge; port defaults to 6742. |
 | `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). `0` keeps every BLE light connected and retries a lost link every 20 s; Compose defaults to `0`. |
+| `LIGHTS_RETRY_TTL` | Seconds a failed BLE command keeps retrying in the background (default 600; `0` disables). |
 | `LIGHTS_STATE_DIR` | Writable directory for the web page presets (`presets.json`). Empty hides presets. Compose mounts the `lights-state` volume at `/state`. |
 | `LIGHTS_MCP_ADDR` | Listen address, default `:8790`. |
 | `LIGHTS_WEB_ADDR` | Optional browser page and JSON API (`/`, `GET /api/lights`, `POST /api/set`, `/api/presets`, `/api/preset`), off when empty. Compose sets `:8791`. No login: publish it on loopback and reach it through `tailscale serve`. |
@@ -56,8 +57,16 @@ a fresh link. Writes use an ATT write-with-response when the characteristic
 offers one, so a dead link fails instead of dropping the command silently.
 Writes to one controller are spaced 300 ms apart (ELK firmware drops
 back-to-back packets); different controllers still run in parallel. With
-`LIGHTS_IDLE_SECONDS=0` a lost link is retried with jittered 1/2/4/8/20 s
-backoff.
+`LIGHTS_IDLE_SECONDS=0` a lost link is reconnected in the background on the
+same schedule as retries below.
+
+A BLE command that still fails is queued for that light and retried in the
+background: after 3 s, then 5 s longer each time (3, 8, 13 … 58 s), then
+once a minute. Only the latest wanted state is kept (a new colour replaces a
+queued colour; "off" replaces everything), a later successful command
+settles the queue, and the queue expires after `LIGHTS_RETRY_TTL` seconds
+(default 600; `0` disables retries) so a light never changes long after the
+request. The web page tags a light "retrying…" while it has a queued command.
 
 ## CLI presets
 

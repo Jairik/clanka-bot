@@ -52,7 +52,12 @@ async def send_asset(writer: asyncio.StreamWriter, path: str) -> None:
 def snapshot(service: LightService, store: PresetStore) -> dict:
     return {
         "lights": [
-            {"name": d.name, "modes": d.protocol != openrgb.PROTOCOL_NAME} for d in service.devices
+            {
+                "name": d.name,
+                "modes": d.protocol != openrgb.PROTOCOL_NAME,
+                "retrying": d.name in service.pending_names(),
+            }
+            for d in service.devices
         ],
         "status": service.status,
         "presets": store.load(),
@@ -214,6 +219,7 @@ button,select,input[type=text]{border:0;background:var(--btn);border-radius:10px
 button{font-weight:600;font-size:15px}
 button:active{transform:translateY(1px)}button:disabled,input:disabled,select:disabled{opacity:.5}
 .link,.name{background:none;padding:0}
+.retry{font-size:12px;font-weight:500;color:var(--bad);letter-spacing:0}
 .link{color:var(--mute)}
 .name{display:flex;align-items:center;gap:12px;font-size:18px;text-align:left;flex:1;letter-spacing:-.02em}
 .name:before{content:"";width:7px;height:7px;flex:none;border:solid var(--mute);border-width:0 2px 2px 0;transform:rotate(-45deg)}
@@ -299,6 +305,7 @@ function addCard(name,target,modes){
   // Keep power available even when the other controls are folded.
   const toggle=card.querySelector('.name'),controls=card.querySelector('.controls');
   toggle.textContent=name;
+  if(target!==null){const tag=document.createElement('small');tag.className='retry hidden';tag.textContent='retrying…';tag.dataset.light=name;toggle.append(tag)}
   card.setAttribute('aria-label',name);
   function expand(open){
     toggle.setAttribute('aria-expanded',String(open));
@@ -372,7 +379,11 @@ fetch('/api/lights').then(r=>r.json()).then(j=>{
   if(LIGHTS.length>1)addCard('All lights',null,LIGHTS.some(l=>l.modes));
   LIGHTS.forEach(l=>addCard(l.name,l.name,l.modes));
   show(j.status);
+  marks(j.lights);
+  // Background retries finish on their own; refresh their tags quietly.
+  setInterval(()=>fetch('/api/lights').then(r=>r.json()).then(k=>k.lights&&marks(k.lights)).catch(()=>{}),5000);
 }).catch(e=>show('Could not load lights: '+e,'bad'));
+function marks(list){list.forEach(l=>{const t=document.querySelector('.retry[data-light="'+CSS.escape(l.name)+'"]');if(t)t.classList.toggle('hidden',!l.retrying)})}
 </script>
 </body>
 </html>

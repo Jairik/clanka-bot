@@ -267,7 +267,7 @@ class BleSessions:
 
         Some controllers only accept a fraction of connects, so paying for one
         on every command loses most commands. A disconnected controller is
-        retried with jittered backoff (1, 2, 4, 8, 16 s, then every 60 s), and a
+        retried at 3 s, then 5 s longer each time up to once a minute, and a
         controller a write is already using is skipped, so a command usually
         finds an open link.
         """
@@ -311,9 +311,9 @@ class BleSessions:
                     except Exception as exc:  # noqa: BLE001 - retried after backoff
                         fails = self._failures.get(address, 0) + 1
                         self._failures[address] = fails
-                        # A controller that keeps failing backs off to 60 s so
-                        # its connect attempts do not crowd the shared radio.
-                        delay = (min(20.0, 2.0 ** (fails - 1)) if fails <= 5 else 60.0) * random.uniform(0.8, 1.2)
+                        # 3 s, then 5 s longer each time, capped at a minute, so a
+                        # dead controller does not crowd the shared radio.
+                        delay = min(60.0, 3.0 + 5.0 * (fails - 1)) * random.uniform(0.9, 1.1)
                         self._next_try[address] = time.monotonic() + delay
                         log.info(
                             "lights: keepalive connect %s failed (%d in a row) after %.1fs: %s",

@@ -9,7 +9,8 @@ speaks a one- or two-sentence debrief of the day.
 Everything runs on the Pi. It plays through the existing PipeWire route
 (`pacat`/`paplay` on the shared `/run/clanka-audio/native` socket), with no
 cloud service or API key. The only remote part is the debrief, which is one
-normal Hermes agent turn on the configured model.
+normal Hermes agent turn on the configured model, guided by the editable
+`morning-debrief` Hermes skill.
 
 ```mermaid
 flowchart LR
@@ -152,9 +153,29 @@ A clock alarm set between 04:00 and 12:00 gets `debrief: true` by default;
 change this with `--no-debrief` or `debrief_alarms`. Three minutes before such
 an alarm, the daemon asks Hermes for one agent turn
 (`POST /v1/chat/completions` on `127.0.0.1:8642` with `API_SERVER_KEY` from
-`~/.hermes/.env`, else `hermes -z`). The turn uses `debrief_prompt`: today's
-weather, calendar, reminders, plans and other alarms, answered in one or two
-plain sentences. The answer is cached.
+`~/.hermes/.env`, else `hermes -z ... --skills morning-debrief`). The daemon
+sends only facts: the date, time, zone and the other alarms and timers today.
+It tells Hermes to load the **`morning-debrief` skill**, which decides what to
+check, the wording and the length. The answer is cached.
+
+#### Edit the debrief
+
+The skill lives in Hermes, at
+`/home/hermes/.hermes/skills/productivity/morning-debrief/SKILL.md`.
+`install.sh` seeds it once from `skills/morning-debrief/SKILL.md` and never
+overwrites it. Change it any of these ways:
+
+- **Ask Hermes** (voice or chat): "show me the morning-debrief skill", "edit
+  the morning-debrief skill to also tell me my first meeting", "make the
+  morning debrief shorter". Hermes patches the file with its skill tools.
+- **Try it in a chat**: `/morning-debrief` runs the skill on demand.
+- **Edit the file** on the Pi: `sudo -u hermes nano` that path.
+- **Hear the result**: `alarm debrief` prints the next debrief (`--speak`
+  plays it).
+
+The edit applies to the next debrief; nothing restarts. To use another skill,
+set `alarm config debrief_skill NAME`. The prompt never includes alarm labels:
+any tailnet peer can write a label, and the debrief turn has tools.
 
 When you stop the alarm, the debrief is spoken exactly once:
 
@@ -184,7 +205,9 @@ Settings live in `plugin-data/alarm/settings.json`. Change them with
 | `default_sound` | `beep` | |
 | `debrief_alarms` / `debrief_timers` | true / false | defaults for new alarms (alarms: mornings only) |
 | `debrief_lead_seconds` | 180 | when to prepare the debrief |
-| `debrief_prompt` | see `settings.py` | `{weekday} {date} {time} {timezone} {others}`; labels are never sent (any tailnet peer can write one) |
+| `debrief_skill` | `morning-debrief` | the Hermes skill that writes the debrief (file-only) |
+| `debrief_max_chars` | 600 | longer replies are cut at a sentence end |
+| `debrief_prompt` | see `settings.py` | the facts-only request: `{weekday} {date} {time} {timezone} {others} {skill}`; labels are never sent (any tailnet peer can write one) |
 | `speak_command` | `["clanka-say"]` | text on stdin |
 | `sink` / `pulse_server` | default sink / clanka-audio socket | a missing sink falls back to the default |
 | `voice_stop`, `stop_phrases`, `snooze_phrases` | on, stop / stop alarm / alarm off, snooze | say it while ringing |

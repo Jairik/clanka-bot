@@ -16,14 +16,14 @@ from typing import Any
 
 DEFAULT_PORT = 8792
 
+# Only facts go to Hermes; what to check, the wording and the length live in the Hermes skill named
+# by ``debrief_skill`` (``~/.hermes/skills/productivity/morning-debrief/SKILL.md``), which the user
+# views and edits inside Hermes. Alarm labels never appear here: any tailnet peer can write one.
 DEBRIEF_PROMPT = (
-    "It is {weekday}, {date}, {time} ({timezone}). The user's alarm{label_clause} just went off "
-    "and they are getting up. Write their spoken start-of-day debrief. Check what you can with "
-    "your memory and tools: the weather today where they live, anything on their calendar or "
-    "reminders for today, and anything they told you they planned for today. "
-    "Other alarms and timers still set for today: {others}.\n"
-    "Reply with only one or two short, warm sentences for text-to-speech. No markdown, lists, "
-    "emoji, links or questions. Leave out anything you could not find instead of saying so."
+    "Alarm clock debrief request. It is {weekday}, {date}, {time} ({timezone}). The user's morning "
+    "alarm is going off now. Other alarms and timers still set for today: {others}.\n"
+    "Load the `{skill}` skill with skill_view and follow it: it decides what to check, the wording "
+    "and the length. Reply with only the words to speak aloud."
 )
 
 DEFAULTS: dict[str, Any] = {
@@ -62,6 +62,8 @@ DEFAULTS: dict[str, Any] = {
     "debrief_timeout_seconds": 150,
     "debrief_max_age_minutes": 45,
     "debrief_prompt": DEBRIEF_PROMPT,
+    "debrief_skill": "morning-debrief",  # the Hermes skill that writes the debrief
+    "debrief_max_chars": 600,     # spoken text is cut at a sentence end past this
     "api_url": "",                # empty = http://API_SERVER_HOST:API_SERVER_PORT from HERMES_HOME/.env
     "allow_private_downloads": False,  # let sound downloads reach LAN/tailnet addresses
     "max_sound_mb": 60,
@@ -87,6 +89,7 @@ _RANGES = {
     "ring_timeout_minutes": (1, 240), "snooze_minutes": (1, 120), "gap_seconds": (0, 30),
     "voice_pause_seconds": (0, 60), "voice_stop_threshold": (0.01, 0.9), "voice_stop_boost": (0.1, 10),
     "debrief_lead_seconds": (0, 3600), "debrief_timeout_seconds": (10, 600), "debrief_max_age_minutes": (1, 720),
+    "debrief_max_chars": (80, 4000),
     "port": (1, 65535), "max_sound_mb": (1, 500), "max_sound_minutes": (1, 120),
 }
 
@@ -131,6 +134,8 @@ def _coerce(key: str, value: Any) -> Any:
             re.compile(str(value))
         except re.error as exc:
             raise ValueError(f"wake_pattern is not a valid regex: {exc}") from None
+    if key == "debrief_skill" and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", str(value)):
+        raise ValueError("debrief_skill must be a skill name like morning-debrief")
     if isinstance(default, list):
         if isinstance(value, str):
             value = ([part.strip() for part in value.split(",") if part.strip()]

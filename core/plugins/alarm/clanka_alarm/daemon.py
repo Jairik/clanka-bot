@@ -118,7 +118,8 @@ class AlarmService:
                 others = [("timer" if o.kind == "timer" else "alarm", self.book.now_dt(o.due))
                           for o in self.book.today_others(alarm_id)]
             when = self.book.now_dt(max(at, self.book.clock()))
-            return build_prompt(cfg["debrief_prompt"], now=when, label=label, others=others)
+            return build_prompt(cfg["debrief_prompt"], now=when, label=label, others=others,
+                                skill=cfg["debrief_skill"])
 
         self.debriefs.prepare(key, prompt)
 
@@ -418,7 +419,8 @@ class AlarmService:
             others = [("timer" if o.kind == "timer" else "alarm", self.book.now_dt(o.due)) for o in self.book.today_others()]
             now = self.book.now_dt()
         key = f"manual@{time.time_ns()}"
-        job = self.debriefs.prepare(key, lambda: build_prompt(cfg["debrief_prompt"], now=now, label="", others=others))
+        job = self.debriefs.prepare(key, lambda: build_prompt(cfg["debrief_prompt"], now=now, label="", others=others,
+                                                                         skill=cfg["debrief_skill"]))
         job.ready.wait(timeout=float(cfg["debrief_timeout_seconds"]) + 5)
         job.delivered = True
         if body.get("speak") and job.text:

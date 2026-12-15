@@ -56,7 +56,7 @@ MODEL_TMP=$(mktemp -d)
 trap 'rm -rf "$STAGE" "$MODEL_TMP"' EXIT
 
 echo "== plugin -> $DEST"
-tar -C "$HERE" --exclude=tests --exclude=__pycache__ --exclude='*.pyc' --exclude=.pytest_cache -cf - . | tar -C "$STAGE" -xf -
+tar -C "$HERE" --exclude=tests --exclude=skills --exclude=__pycache__ --exclude='*.pyc' --exclude=.pytest_cache -cf - . | tar -C "$STAGE" -xf -
 chmod -R a+rX "$STAGE"
 # Everything under /home/hermes happens as hermes. Root never creates, copies, chowns or chmods a
 # path there: hermes could have swapped it for a symlink to /etc.
@@ -71,6 +71,17 @@ sudo -u hermes sh -eu -c '
   mkdir -p /home/hermes/.local/bin
   ln -sfn "$dest/bin/alarm" /home/hermes/.local/bin/alarm
 ' sh "$DEST" "$STAGE"
+
+# The debrief's Hermes skill. Seeded once: after that it belongs to the user, who edits it in Hermes
+# ("edit the morning-debrief skill ..."), so an update never overwrites it.
+SKILL_DEST=/home/hermes/.hermes/skills/productivity/morning-debrief
+if ! sudo -u hermes test -e "$SKILL_DEST/SKILL.md"; then
+  echo "== debrief skill -> $SKILL_DEST"
+  sudo -u hermes mkdir -p "$SKILL_DEST"
+  sudo -u hermes tee "$SKILL_DEST/SKILL.md" < "$HERE/skills/morning-debrief/SKILL.md" >/dev/null
+else
+  echo "== debrief skill already at $SKILL_DEST (kept; the seed is $HERE/skills/morning-debrief/SKILL.md)"
+fi
 
 # rbpi (and anyone in sudo) gets `alarm` too; it runs as hermes so it reads the same settings.
 printf '#!/bin/sh\nexec sudo -n -u hermes HERMES_HOME=/home/hermes/.hermes /home/hermes/.local/bin/alarm "$@"\n' \

@@ -20,8 +20,22 @@ KWS_NAME=sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
 KWS_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/$KWS_NAME.tar.bz2
 KWS_SHA256=f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a
 
+install_rt() {
+  # Real-time PipeWire at every boot (see deploy/hermes/60-clanka-rt.conf). Takes effect when
+  # PipeWire next starts; the group needs a new user session (a reboot) to apply.
+  echo "== PipeWire real-time + mlock"
+  install -D -m 644 "$REPO/deploy/hermes/60-clanka-rt.conf" "$HOME/.config/pipewire/pipewire.conf.d/60-clanka-rt.conf" || return 1
+  if id -nG | tr ' ' '\n' | grep -qx pipewire; then
+    echo "   $(id -un) is in the pipewire group"
+  else
+    sudo usermod -aG pipewire "$(id -un)" || return 1
+    echo "   added $(id -un) to the pipewire group (applies after the next reboot)"
+  fi
+}
+
 install_aec() {
   # rbpi's filter-chain.service hosts the echo canceller; restarting it leaves the main PipeWire alone.
+  install_rt || return 1
   echo "== echo-cancel filter (clanka_aec_source)"
   export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
   install -D -m 644 "$REPO/deploy/hermes/60-clanka-aec.conf" "$HOME/.config/pipewire/filter-chain.conf.d/60-clanka-aec.conf" || return 1

@@ -1486,6 +1486,307 @@ class EffectsTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertEqual(self.hexes_for(DESK), desk_before)
 
+    async def test_failed_scene_keeps_earlier_touched_lights_for_restore(self):
+        await self.service.apply("Desk", "color", "#123456")
+        first = await self.engine.put("alarm", {"kind": "scene", "scene": "#111111"})
+        self.assertTrue(first["changed"])
+        self.assertEqual(self.engine._touched, {DESK, SHELF})
+        await self.sessions.close(DESK)
+        await self.sessions.close(SHELF)
+        self.factory.fail_connects = 100
+        second = await self.engine.put("alarm", {"kind": "scene", "scene": "#222222"})
+        self.assertTrue(second["changed"])
+        self.assertIn(DESK, self.engine._touched)
+        self.assertIn(SHELF, self.engine._touched)
+        self.factory.fail_connects = 0
+        before = len(self.hexes_for(DESK))
+        data = await self.engine.delete("alarm")
+        self.assertTrue(data["changed"])
+        self.assertIn(
+            self.expected("lotus", "color", "#123456"),
+            self.hexes_for(DESK)[before:],
+        )
+
+    async def test_restore_catch_up_powers_on_before_colour_and_mode(self):
+        await self.service.apply("Desk", "color", "#123456")
+        await self.service.apply("Shelf", "mode", "pulse")
+        self.assertEqual(self.engine.baseline.get(DESK), {"color": "#123456"})
+        self.assertEqual(self.engine.baseline.get(SHELF), {"mode": "pulse"})
+        await self.engine.put("alarm", {"kind": "scene", "scene": "#ffffff"})
+        await self.sessions.close(DESK)
+        await self.sessions.close(SHELF)
+        self.factory.fail_connects = 10
+        before_desk = len(self.hexes_for(DESK))
+        before_shelf = len(self.hexes_for(SHELF))
+        data = await self.engine.delete("alarm")
+        self.assertEqual(data["text"], "Baseline restored for 0 of 2 lights.")
+        self.assertEqual(len(self.hexes_for(DESK)), before_desk)
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        self.factory.fail_connects = 0
+        await self.connect_light(DESK)
+        await self.connect_light(SHELF)
+        await self.sleeper.release(future)
+        self.assertTrue(await self.wait_for(lambda: not self.engine._catch_ups))
+        self.assertEqual(
+            self.hexes_for(DESK)[before_desk:],
+            [
+                self.expected("lotus", "power", "on"),
+                self.expected("lotus", "color", "#123456"),
+            ],
+        )
+        self.assertEqual(
+            self.hexes_for(SHELF)[before_shelf:],
+            [
+                self.expected("happy", "power", "on"),
+                self.expected("happy", "mode", "pulse"),
+            ],
+        )
+
+    async def test_user_command_cancels_in_flight_restore_catch_up_write(self):
+        await self.service.apply("Desk", "color", "#123456")
+        await self.engine.put("alarm", {"kind": "scene", "scene": "#ffffff"})
+        await self.sessions.close(DESK)
+        self.factory.fail_connects = 3
+        data = await self.engine.delete("alarm")
+        self.assertEqual(data["text"], "Baseline restored for 1 of 2 lights.")
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        self.factory.fail_connects = 0
+        await self.connect_light(DESK)
+        desk_client = [c for c in self.factory.clients if c.address == DESK][-1]
+        gate = asyncio.Event()
+        desk_client.write_gate = gate
+        desk_client.write_started = asyncio.Event()
+        await self.sleeper.release(future)
+        await asyncio.wait_for(desk_client.write_started.wait(), 1.0)
+        result = await self.service.apply("Shelf", "color", "#00ff00")
+        self.assertEqual(result, "Light command sent.")
+        await asyncio.sleep(0)
+        desk_before = len(self.hexes_for(DESK))
+        gate.set()
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.hexes_for(DESK)), desk_before)
+        self.assertTrue(await self.wait_for(lambda: not self.engine._catch_ups))
+
+    async def test_newer_put_cancels_pending_restore_catch_up(self):
+        await self.service.apply("Desk", "color", "#123456")
+        await self.engine.put("alarm", {"kind": "scene", "scene": "#ffffff"})
+        await self.sessions.close(DESK)
+        self.factory.fail_connects = 3
+        data = await self.engine.delete("alarm")
+        self.assertEqual(data["text"], "Baseline restored for 1 of 2 lights.")
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        tasks = list(self.engine._catch_ups)
+        self.assertEqual(len(tasks), 1)
+        before = len(self.hexes_for(DESK))
+        self.factory.fail_connects = 0
+        put = await self.engine.put("alarm", {"kind": "scene", "scene": "#00ff00"})
+        self.assertTrue(put["changed"])
+        self.assertTrue(tasks[0].cancelled())
+        self.assertTrue(future.cancelled())
+        self.assertTrue(await self.wait_for(lambda: not self.engine._catch_ups))
+        self.assertNotIn(
+            self.expected("lotus", "color", "#123456"),
+            self.hexes_for(DESK)[before:],
+        )
+
+    async def test_newer_delete_cancels_pending_restore_catch_up(self):
+        await self.service.apply("Desk", "color", "#123456")
+        await self.engine.put("alarm", {"kind": "scene", "scene": "#ffffff"})
+        await self.sessions.close(DESK)
+        self.factory.fail_connects = 3
+        text = await self.engine.restore_baseline()
+        self.assertEqual(text, "Baseline restored for 1 of 2 lights.")
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        tasks = list(self.engine._catch_ups)
+        self.assertEqual(len(tasks), 1)
+        before = len(self.hexes_for(DESK))
+        data = await self.engine.delete("alarm")
+        self.assertTrue(data["changed"])
+        self.assertTrue(tasks[0].cancelled())
+        self.assertTrue(future.cancelled())
+        self.assertTrue(await self.wait_for(lambda: not self.engine._catch_ups))
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.hexes_for(DESK)[before:], [])
+
+    async def test_deleting_inactive_owner_does_not_cancel_put_of_active_effect(self):
+        await self.engine.put("other", {"kind": "scene", "scene": "#111111"})
+        desk_client = [c for c in self.factory.clients if c.address == DESK][-1]
+        gate = asyncio.Event()
+        desk_client.write_gate = gate
+        desk_client.write_started = asyncio.Event()
+        before = len(self.hexes_for(DESK))
+        with unittest.mock.patch("lights.effects.PUT_WAIT_SECONDS", 0.5):
+            put_task = asyncio.create_task(
+                self.engine.put("alarm", {"kind": "scene", "scene": "#222222"})
+            )
+            await asyncio.wait_for(desk_client.write_started.wait(), 1.0)
+            removed = await self.engine.delete("other")
+            self.assertEqual(removed["text"], "Effect removed.")
+            gate.set()
+            result = await asyncio.wait_for(put_task, 1.0)
+        self.assertEqual(result["text"], "Scene sent.")
+        self.assertEqual(self.engine.active, "alarm")
+        self.assertIn(
+            self.expected("lotus", "color", "#222222"),
+            self.hexes_for(DESK)[before:],
+        )
+        self.assertEqual([e["owner"] for e in self.engine.snapshot()["effects"]], ["alarm"])
+
+    async def test_scene_catches_up_light_that_only_got_power_on(self):
+        await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#111111"}
+        )
+        desk_client = [c for c in self.factory.clients if c.address == DESK][-1]
+        orig = desk_client.write_gatt_char
+        calls = {"n": 0}
+
+        async def patched(characteristic, data, response=False):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                desk_client.connected = False
+                self.factory.fail_connects = 100
+                raise OSError("synthetic colour fail")
+            return await orig(characteristic, data, response)
+
+        desk_client.write_gatt_char = patched
+        before = len(self.hexes_for(DESK))
+        status, data = await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#222222"}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        self.assertEqual(
+            self.hexes_for(DESK)[before:],
+            [self.expected("lotus", "power", "on")],
+        )
+        await asyncio.sleep(0.05)
+        self.assertFalse(self.sleeper.requests.empty())
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        self.factory.fail_connects = 0
+        await self.connect_light(DESK)
+        await self.sleeper.release(future)
+        self.assertTrue(
+            await self.wait_for(lambda: len(self.hexes_for(DESK)) == before + 3)
+        )
+        self.assertEqual(
+            self.hexes_for(DESK)[before:],
+            [
+                self.expected("lotus", "power", "on"),
+                self.expected("lotus", "power", "on"),
+                self.expected("lotus", "color", "#222222"),
+            ],
+        )
+        self.assertTrue(await self.wait_for(lambda: self.engine._task is None))
+
+    async def test_preset_ring_scene_catches_up_disconnected_ble_light(self):
+        self.store.save(
+            [
+                {
+                    "name": "Ring",
+                    "lights": {
+                        "Desk": {"color": "#ffa94d", "brightness": 30},
+                        "Shelf": {"color": "#00ff00"},
+                    },
+                }
+            ]
+        )
+        await self.connect_light(SHELF)
+        self.factory.fail_connects = 3
+        status, data = await self.json_request(
+            "PUT",
+            "/v1/effects/ring",
+            {"kind": "scene", "scene": "preset:Ring"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        self.assertEqual(
+            self.hexes_for(SHELF)[-3:],
+            [
+                self.expected("happy", "power", "on"),
+                self.expected("happy", "color", "#00ff00"),
+                self.expected("happy", "brightness", "100", "#00ff00"),
+            ],
+        )
+        await asyncio.sleep(0.05)
+        self.assertFalse(self.sleeper.requests.empty())
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        await self.connect_light(DESK)
+        await self.sleeper.release(future)
+        self.assertTrue(
+            await self.wait_for(lambda: len(self.hexes_for(DESK)) == 3)
+        )
+        self.assertEqual(
+            self.hexes_for(DESK),
+            [
+                self.expected("lotus", "power", "on"),
+                self.expected("lotus", "color", "#ffa94d"),
+                self.expected("lotus", "brightness", "30", "#ffa94d"),
+            ],
+        )
+
+    async def test_preset_scene_with_openrgb_light_still_applies_it(self):
+        FakeOpenRgbClient.calls = []
+        openrgb_json = json.dumps(
+            [
+                {
+                    "host": "100.64.0.2",
+                    "port": 6742,
+                    "name": "PC case",
+                    "controller": "ASRock",
+                }
+            ]
+        )
+        service = LightService(
+            parse_devices(DEVICES) + parse_openrgb(openrgb_json), self.sessions
+        )
+        with unittest.mock.patch("lights.service.openrgb.Client", FakeOpenRgbClient):
+            engine = EffectEngine(
+                service,
+                self.store,
+                Path(self.tmp.name) / "mixed-preset-baseline.json",
+                clock=lambda: self.now[0],
+                sleep=self.sleeper.sleep,
+            )
+            try:
+                self.store.save(
+                    [
+                        {
+                            "name": "Mixed",
+                            "lights": {
+                                "Desk": {"color": "#00ff00", "brightness": 50},
+                                "PC case": {"color": "#0000ff", "brightness": 80},
+                            },
+                        }
+                    ]
+                )
+                before_desk = len(self.hexes_for(DESK))
+                data = await engine.put(
+                    "alarm", {"kind": "scene", "scene": "preset:Mixed"}
+                )
+                self.assertTrue(data["changed"])
+                self.assertIn("Preset Mixed sent.", data["text"])
+                self.assertEqual(
+                    self.hexes_for(DESK)[before_desk:],
+                    [
+                        self.expected("lotus", "power", "on"),
+                        self.expected("lotus", "color", "#00ff00"),
+                        self.expected("lotus", "brightness", "50"),
+                    ],
+                )
+                self.assertIn(
+                    ("100.64.0.2", 6742, "ASRock", (0x00, 0x00, 0xFF)),
+                    FakeOpenRgbClient.calls,
+                )
+                self.assertIn(service.devices[-1].address, engine._touched)
+            finally:
+                await engine.close()
+
     async def test_trailing_newline_and_huge_inputs_are_400(self):
         status, payload = await self.json_request(
             "PUT", "/v1/effects/alarm\n", {"kind": "scene", "scene": "#ff0000"}

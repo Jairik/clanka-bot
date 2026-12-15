@@ -72,20 +72,24 @@ sudo -u hermes sh -eu -c '
   ln -sfn "$dest/bin/alarm" /home/hermes/.local/bin/alarm
 ' sh "$DEST" "$STAGE"
 
-# The debrief's Hermes skill. Seeded once: after that it belongs to the user, who edits it in Hermes
-# ("edit the morning-debrief skill ..."), so an update never overwrites it.
-SKILL_DEST=/home/hermes/.hermes/skills/productivity/morning-debrief
-if ! sudo -u hermes sh -c 'test -e "$1" || test -L "$1"' sh "$SKILL_DEST/SKILL.md"; then
-  echo "== debrief skill -> $SKILL_DEST"
-  # Written whole to a temp file, then moved into place: an interrupted install never leaves a
-  # half-written skill that later runs would keep. mv -n never replaces a file or symlink.
-  sudo -u hermes sh -eu -c '
-    umask 022; mkdir -p "$1"; tmp=$(mktemp "$1/.SKILL.md.XXXXXX")
-    cat > "$tmp"; chmod 644 "$tmp"; mv -n "$tmp" "$1/SKILL.md"; rm -f "$tmp"
-  ' sh "$SKILL_DEST" < "$HERE/skills/morning-debrief/SKILL.md"
-else
-  echo "== debrief skill already at $SKILL_DEST (kept; the seed is $HERE/skills/morning-debrief/SKILL.md)"
-fi
+# The plugin's Hermes skills (morning-debrief, wake-routines). Each is seeded once: after that it
+# belongs to the user, who edits it in Hermes ("edit the morning-debrief skill ..."), so an update
+# never overwrites it.
+for seed in "$HERE"/skills/*/SKILL.md; do
+  name=$(basename "$(dirname "$seed")")
+  SKILL_DEST=/home/hermes/.hermes/skills/productivity/$name
+  if ! sudo -u hermes sh -c 'test -e "$1" || test -L "$1"' sh "$SKILL_DEST/SKILL.md"; then
+    echo "== Hermes skill $name -> $SKILL_DEST"
+    # Written whole to a temp file, then moved into place: an interrupted install never leaves a
+    # half-written skill that later runs would keep. mv -n never replaces a file or symlink.
+    sudo -u hermes sh -eu -c '
+      umask 022; mkdir -p "$1"; tmp=$(mktemp "$1/.SKILL.md.XXXXXX")
+      cat > "$tmp"; chmod 644 "$tmp"; mv -n "$tmp" "$1/SKILL.md"; rm -f "$tmp"
+    ' sh "$SKILL_DEST" < "$seed"
+  else
+    echo "== Hermes skill $name already at $SKILL_DEST (kept)"
+  fi
+done
 
 # rbpi (and anyone in sudo) gets `alarm` too; it runs as hermes so it reads the same settings.
 printf '#!/bin/sh\nexec sudo -n -u hermes HERMES_HOME=/home/hermes/.hermes /home/hermes/.local/bin/alarm "$@"\n' \

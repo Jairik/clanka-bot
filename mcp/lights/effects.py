@@ -35,6 +35,11 @@ MODES = list(protocol.MODE_VALUES)
 STEP_SECONDS = 5.0
 PUT_WAIT_SECONDS = 3.0
 AUDIO_STEP_SECONDS = 30.0
+# A light that missed an effect write (its link was down) is caught up once the
+# keepalive brings the link back: polled, never by connecting from here, and
+# given up after CATCH_UP_SECONDS or when the effect changes.
+CATCH_UP_POLL_SECONDS = 2.0
+CATCH_UP_SECONDS = 600.0
 SUNRISE_END = "#ffd6a0"
 SUNRISE_STOPS: tuple[tuple[float, tuple[int, int, int]], ...] = (
     (0.0, (0x1A, 0x02, 0x00)),
@@ -237,6 +242,7 @@ class EffectEngine:
         # Lights an effect changed since the stack was last empty. A restore only
         # touches these, so an alarm never switches off a light it never lit.
         self._touched: set[str] = set()
+        self._catch_ups: set[asyncio.Task] = set()
         service.attach_effects(self)
 
     # -- stack inspection -------------------------------------------------
@@ -463,6 +469,9 @@ class EffectEngine:
     async def close(self) -> None:
         self.generation += 1
         tasks = self._cancel_tasks_sync()
+        for task in list(self._catch_ups):
+            task.cancel()
+            tasks.append(task)
         await self._wait_tasks(tasks)
 
     # -- driver -----------------------------------------------------------
@@ -474,9 +483,19 @@ class EffectEngine:
                     ready.set_result("Effect cancelled.")
                 return
             if spec["kind"] == "scene":
+                before = set(self._touched)
+                self._touched.clear()
                 text = await self._apply_scene(spec["scene"])
+                answered = set(self._touched)
+                self._touched |= before
                 if not ready.done():
                     ready.set_result(text)
+                missed = {
+                    address: ops
+                    for address, ops in self._scene_ops(spec["scene"]).items()
+                    if address not in answered
+                }
+                await self._catch_up(missed, lambda: self._is_active(owner, spec))
                 return
             await self._run_sunrise(owner, spec, ready)
         except asyncio.CancelledError:
@@ -490,6 +509,28 @@ class EffectEngine:
             )
             if not ready.done():
                 ready.set_result(f"Effect failed: {message}")
+
+    def _scene_ops(self, scene: str) -> dict[str, list[tuple[str, str]]]:
+        """Per-light commands a scene sends (power first), for catching up a missed light."""
+        if scene.startswith("preset:"):
+            preset = self._find_preset(scene[len("preset:") :]) or {"lights": {}}
+            out: dict[str, list[tuple[str, str]]] = {}
+            for light, setting in preset["lights"].items():
+                ops = preset_lib.steps(setting)
+                if ops and ops[0] != ("power", "off"):
+                    ops = [("power", "on"), *ops]
+                with contextlib.suppress(LightsError):
+                    for item in select_lights(light, self.service.devices):
+                        if item.protocol in protocol.PROTOCOLS:
+                            out[item.address] = list(ops)
+            return out
+        if scene in MODES:
+            ops = [("power", "on"), ("mode", scene)]
+        elif scene == "sunrise-end":
+            ops = [("power", "on"), ("color", SUNRISE_END), ("brightness", "100")]
+        else:
+            ops = [("power", "on"), ("color", scene)]
+        return {item.address: list(ops) for item in self._ble()}
 
     def _ble(self) -> list:
         return [item for item in self.service.devices if item.protocol in protocol.PROTOCOLS]
@@ -550,6 +591,12 @@ class EffectEngine:
                 return
             if progress() >= 1.0:
                 await self._ramp_step(devices, SUNRISE_END, last_colors)
+                missed = {
+                    item.address: [("power", "on"), ("color", SUNRISE_END), ("brightness", "100")]
+                    for item in devices
+                    if last_colors.get(item.address) != SUNRISE_END
+                }
+                await self._catch_up(missed, lambda: self._is_active(owner, spec))
                 return
             delay = AUDIO_STEP_SECONDS if await service.sessions.audio_playing() else STEP_SECONDS
             await self._sleep(delay)
@@ -597,12 +644,22 @@ class EffectEngine:
         ]
         if not targets:
             return
-        results = await self.service.write_direct(
-            targets,
-            [("color", color)],
-            connect=False,
-            on_success=lambda item: self._touched.add(item.address),
-        )
+        # A light that missed the ramp start (its link was down) gets the full
+        # start, power and brightness included, the first time it is linked.
+        fresh = [item for item in targets if item.address not in last_colors]
+        steady = [item for item in targets if item.address in last_colors]
+
+        async def send(items: list, ops: list) -> list:
+            if not items:
+                return []
+            return await self.service.write_direct(
+                items, ops, connect=False, on_success=lambda item: self._touched.add(item.address)
+            )
+
+        results = [
+            *await send(steady, [("color", color)]),
+            *await send(fresh, [("power", "on"), ("color", color), ("brightness", "100")]),
+        ]
         for item, error in results:
             if error is None:
                 last_colors[item.address] = color
@@ -612,6 +669,38 @@ class EffectEngine:
                     mask_addresses(item.name),
                     mask_addresses(error),
                 )
+
+    # -- catch-up ---------------------------------------------------------
+
+    async def _catch_up(self, pending: dict, valid: Callable[[], bool]) -> None:
+        """Deliver each light's missed ``ops`` once its link is live again.
+
+        ``pending`` maps address -> ops (or a callable returning the ops to send
+        now, so a sunrise sends its current colour). Writes use ``connect=False``:
+        the keepalive owns reconnects and pauses them while the speaker plays, so
+        a missed light catches up without adding radio traffic.
+        """
+        deadline = self._clock() + CATCH_UP_SECONDS
+        devices = {item.address: item for item in self.service.devices}
+        while pending and valid() and self._clock() < deadline:
+            await self._sleep(CATCH_UP_POLL_SECONDS)
+            if not valid():
+                return
+            for address in [a for a in pending if self.service.sessions.is_connected(a)]:
+                item = devices.get(address)
+                ops = pending[address]
+                ops = ops() if callable(ops) else ops
+                if item is None or not ops:
+                    pending.pop(address, None)
+                    continue
+                results = await self.service.write_direct(
+                    [item], ops, connect=False, on_success=lambda d: self._touched.add(d.address)
+                )
+                if not valid():
+                    return
+                if results and results[0][1] is None:
+                    pending.pop(address, None)
+                    log.info("lights: %s caught up with the effect", mask_addresses(item.name))
 
     # -- restore ----------------------------------------------------------
 
@@ -698,5 +787,17 @@ class EffectEngine:
         results = await asyncio.gather(*(one(item) for item in devices))
         failures = [result for result in results if result]
         if failures:
-            return f"Baseline restored for {len(devices) - len(failures)} of {len(devices)} lights."
+            missed = {
+                item.address: baseline_operations(self.baseline.get(item.address))
+                for item, result in zip(devices, results)
+                if result
+            }
+            text = f"Baseline restored for {len(devices) - len(failures)} of {len(devices)} lights."
+            task = asyncio.get_running_loop().create_task(
+                self._catch_up(missed, lambda: self.generation == generation)
+            )
+            # Held so it is not garbage-collected; a new generation ends it at its next poll.
+            self._catch_ups.add(task)
+            task.add_done_callback(self._catch_ups.discard)
+            return text
         return "Baseline restored."

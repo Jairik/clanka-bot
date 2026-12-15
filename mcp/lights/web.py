@@ -53,7 +53,8 @@ async def set_lights(service: LightService, args: dict) -> dict:
         if not isinstance(device, str):
             raise ValueError("device must be a string")
         text = await service.apply(device, operation, value)
-    return {"ok": True, "text": text}
+    # A partial group result ("Done for 2 of 3 lights.") is not a success.
+    return {"ok": not text.startswith("Done for"), "text": text}
 
 
 async def run_preset(service: LightService, store: PresetStore, args: dict) -> dict:

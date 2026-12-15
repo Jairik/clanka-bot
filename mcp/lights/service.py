@@ -241,27 +241,33 @@ class LightService:
         # Each controller gets the whole budget in parallel: one slow connect
         # must not starve the lights after it in a group command.
         async def one(item: Device) -> Optional[str]:
-            async with self._lock(item.address):
-                colour = self._colors.get(item.address, "") if operation == "brightness" else ""
-                try:
-                    payload = protocol.encode(item.protocol, operation, value, colour)
-                except ValueError as exc:
-                    raise LightsError(str(exc)) from exc
-                try:
-                    async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
+            sent = False
+            try:
+                # The budget also covers waiting for another command on the
+                # same controller, not just the write itself.
+                async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
+                    async with self._lock(item.address):
+                        colour = self._colors.get(item.address, "") if operation == "brightness" else ""
+                        try:
+                            payload = protocol.encode(item.protocol, operation, value, colour)
+                        except ValueError as exc:
+                            raise LightsError(str(exc)) from exc
                         await self.sessions.write(
                             item.address,
                             protocol.characteristic(item.protocol),
                             payload,
                             deadline=deadline,
                         )
-                except TimeoutError:
-                    return f"{item.name}: no answer within {WRITE_BUDGET:g}s"
-                except Exception as exc:  # noqa: BLE001 - report the controller reason
-                    return f"{item.name}: {reason(exc)}"
-                if operation == "color":
-                    self._colors[item.address] = protocol.canonical_color(value)
-                return None
+                        if operation == "color":
+                            self._colors[item.address] = protocol.canonical_color(value)
+                        sent = True
+            except LightsError:
+                raise
+            except TimeoutError:
+                return f"{item.name}: no answer within {WRITE_BUDGET:g}s"
+            except Exception as exc:  # noqa: BLE001 - report the controller reason
+                return f"{item.name}: {reason(exc)}"
+            return None if sent else f"{item.name}: not sent"
 
         results = await asyncio.gather(*(one(item) for item in chosen))
         failures = [r for r in results if r]

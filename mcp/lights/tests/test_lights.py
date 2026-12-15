@@ -128,6 +128,11 @@ class ProtocolTests(unittest.TestCase):
             ("lotus", "brightness", "50", "7e000132ff00ff00ef"),
             ("lotus", "mode", "rainbow", "7e00038803000000ef"),
             ("lotus", "mode", "pulse", "7e00038b03000000ef"),
+            ("bledob", "power", "on", "7e0704ff00010201ef"),
+            ("bledob", "power", "off", "7e07040000000201ef"),
+            ("bledob", "color", "#ffa94d", "7e070503ffa94d10ef"),
+            ("bledob", "brightness", "50", "7e04013201ff0201ef"),
+            ("bledob", "mode", "pulse", "7e07038b03ffff00ef"),
             ("lotus", "mode", "strobe", "7e00039603000000ef"),
             ("happy", "power", "on", "cc2333"),
             ("happy", "power", "off", "cc2433"),
@@ -226,18 +231,33 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         # The dead client is already disconnected; no close I/O is attempted.
         self.assertFalse(factory.clients[0].connected)
 
-    async def test_does_not_resend_after_an_ambiguous_write_failure(self):
+    async def test_failed_write_is_retried_once_on_a_fresh_link(self):
         factory = ClientFactory()
-        sessions = BleSessions(client_factory=factory)
+        sessions = BleSessions(client_factory=factory, pace=0)
         await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
         factory.clients[0].fail_next_writes = 1
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"retry")
+        # Every command is an absolute state, so resending is harmless: the
+        # dead link is dropped and the write lands on a new connection.
+        self.assertEqual(len(factory.clients), 2)
+        self.assertEqual([data for _, data in factory.clients[1].writes], [b"retry"])
+
+    async def test_write_failure_on_every_attempt_is_reported(self):
+        factory = ClientFactory()
+        factory.fail_writes = 3
+        sessions = BleSessions(client_factory=factory, pace=0)
         with self.assertRaisesRegex(OSError, "synthetic lost link"):
-            await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"retry")
-        # The write may already have reached the controller; do not send it
-        # again. The link is dropped and the caller sees the failure.
-        self.assertEqual(len(factory.clients), 1)
-        self.assertEqual([data for _, data in factory.clients[0].writes], [b"first"])
+            await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"x")
+        self.assertEqual(len(factory.clients), 3)
         self.assertEqual(sessions.sessions, {})
+
+    async def test_writes_to_one_light_are_paced(self):
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory, pace=0.1)
+        started = time.monotonic()
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"a")
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"b")
+        self.assertGreaterEqual(time.monotonic() - started, 0.09)
 
     async def test_deadline_stops_before_another_attempt(self):
         factory = ClientFactory()

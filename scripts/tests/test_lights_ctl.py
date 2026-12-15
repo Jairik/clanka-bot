@@ -121,5 +121,75 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(up[1]["env"]["CLANKA_TAG_LIGHTS"], "key-abc")
 
 
+class PresetCommandTests(unittest.TestCase):
+    """lights-ctl presets/preset against a stub of the web API."""
+
+    def setUp(self):
+        import http.server
+        import threading
+
+        test = self
+        self.posts: list[tuple[str, dict, str]] = []
+        self.lights = {"presetsEnabled": True, "presets": [{"name": "Night", "lights": {"Lotus": {"power": "off"}}}]}
+        self.preset_reply = {"ok": True, "text": "Preset Night sent."}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.reply(test.lights)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test.posts.append((self.path, body, self.headers["Content-Type"]))
+                self.reply(test.preset_reply)
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        patcher = unittest.mock.patch.dict(os.environ, {"CLANKA_LIGHTS_WEB_PORT": str(self.server.server_port)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_presets_lists_saved_presets(self):
+        reply, code = ctl.list_presets()
+        self.assertEqual(code, 0)
+        self.assertEqual([p["name"] for p in reply["presets"]], ["Night"])
+
+    def test_presets_disabled_is_an_error(self):
+        self.lights = {"presetsEnabled": False, "presets": []}
+        with self.assertRaises(ctl.CtlError):
+            ctl.list_presets()
+
+    def test_preset_posts_json(self):
+        reply, code = ctl.apply_preset(argparse.Namespace(name="Night"))
+        self.assertEqual(code, 0)
+        self.assertEqual(reply["message"], "Preset Night sent.")
+        self.assertEqual(self.posts, [("/api/preset", {"name": "Night"}, "application/json")])
+
+    def test_preset_failure_exits_nonzero(self):
+        self.preset_reply = {"ok": False, "text": "unknown preset"}
+        reply, code = ctl.apply_preset(argparse.Namespace(name="Nope"))
+        self.assertEqual(code, 1)
+        self.assertEqual(reply["error"], "unknown preset")
+
+    def test_service_down_is_reported(self):
+        self.server.shutdown()
+        self.server.server_close()
+        with unittest.mock.patch.dict(os.environ, {"CLANKA_LIGHTS_WEB_PORT": "1"}):
+            with self.assertRaisesRegex(ctl.CtlError, "unavailable"):
+                ctl.list_presets()
+
+
 if __name__ == "__main__":
     unittest.main()

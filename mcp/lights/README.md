@@ -35,7 +35,7 @@ flap.
 | Variable | Meaning |
 | --- | --- |
 | `LIGHTS_MCP_TOKEN` | Required service-local bearer (16+ bytes). |
-| `LIGHTS_DEVICES` | JSON array of `{address, name, protocol}`. `protocol` is `lotus` or `happy`; at most 20; canonical `AA:BB:...` addresses. |
+| `LIGHTS_DEVICES` | JSON array of `{address, name, protocol}`. `protocol` is `lotus` (ELK-BLEDOM), `bledob` (ELK-BLEDOB framing) or `happy`; at most 20; canonical `AA:BB:...` addresses. |
 | `LIGHTS_OPENRGB_DEVICES` | Optional JSON array of `{host, port, name, controller}`. The host must be reachable from the `lights-egress` bridge; port defaults to 6742. |
 | `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). `0` keeps every BLE light connected and retries a lost link every 20 s; Compose defaults to `0`. |
 | `LIGHTS_STATE_DIR` | Writable directory for the web page presets (`presets.json`). Empty hides presets. Compose mounts the `lights-state` volume at `/state`. |
@@ -48,6 +48,22 @@ private Compose `.env`; see `.env.example`. OpenRGB controllers go in
 The container mounts the host BlueZ system bus and runs as the same host UID
 the legacy assistant used. The Compose policy allows that mount only for
 `assistant` and `lights`.
+
+## Reliability
+
+Every BLE command is an absolute state, so a failed write is retried once on
+a fresh link. Writes use an ATT write-with-response when the characteristic
+offers one, so a dead link fails instead of dropping the command silently.
+Writes to one controller are spaced 300 ms apart (ELK firmware drops
+back-to-back packets); different controllers still run in parallel. With
+`LIGHTS_IDLE_SECONDS=0` a lost link is retried with jittered 1/2/4/8/20 s
+backoff.
+
+## CLI presets
+
+`scripts/lights-ctl.py presets` lists the presets saved from the web page and
+`scripts/lights-ctl.py preset --name NAME` applies one; the TUI binds this to
+`p`. Both go through the page's loopback API, so all three share one list.
 
 ## Protocol parity
 

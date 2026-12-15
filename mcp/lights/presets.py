@@ -116,4 +116,4 @@ async def apply(service: LightService, preset: dict) -> tuple[bool, str]:
     if not failures:
         return True, f"Preset {preset['name']} sent."
     done = len(items) - len(failures)
-    return done > 0, f"Preset {preset['name']}: {done} of {len(items)} lights; " + "; ".join(failures)
+    return False, f"Preset {preset['name']}: {done} of {len(items)} lights; " + "; ".join(failures)

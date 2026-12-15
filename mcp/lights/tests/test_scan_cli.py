@@ -323,7 +323,7 @@ class MainFlowTest(unittest.TestCase):
             two_devices(), ["1", "green", "happy", "y"]
         )
         self.assertEqual(code, 0)
-        self.assertIn("Type lotus or happy", output)
+        self.assertIn("Type lotus, bledob (ELK-BLEDOB) or happy", output)
         self.assertEqual(compose_devices(output)[0]["protocol"], "happy")
 
     def test_blank_protocol_cancels(self):

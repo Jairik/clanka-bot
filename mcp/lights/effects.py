@@ -26,12 +26,11 @@ from . import protocol
 from .ble import mask_addresses
 from .presets import PresetStore
 from .service import LightService, LightsError, reason
-from .service import select as select_lights
 
 log = logging.getLogger("lights")
 
-OWNER = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
-COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
+OWNER = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}")
+COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 MODES = list(protocol.MODE_VALUES)
 STEP_SECONDS = 5.0
 PUT_WAIT_SECONDS = 3.0
@@ -206,13 +205,9 @@ def baseline_operations(state: Optional[dict]) -> list[tuple[str, str]]:
         if "brightness" in state:
             commands.append(("brightness", str(state["brightness"])))
         return commands
-    commands = []
-    if state.get("power") == "on":
-        commands.append(("power", "on"))
+    commands = [("power", "on")]
     if "brightness" in state:
         commands.append(("brightness", str(state["brightness"])))
-    if not commands:
-        return [("power", "off")]
     return commands
 
 
@@ -234,7 +229,11 @@ class EffectEngine:
         self._specs: dict[str, dict] = {}
         self._stack: list[str] = []
         self._task: Optional[asyncio.Task] = None
+        self._restore_task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
+        # Incremented by every state mutation so work started by an older
+        # mutation can tell that it has been superseded.
+        self.generation = 0
         # Lights an effect changed since the stack was last empty. A restore only
         # touches these, so an alarm never switches off a light it never lit.
         self._touched: set[str] = set()
@@ -281,7 +280,7 @@ class EffectEngine:
             raise EffectsError("invalid scene")
         if value in MODES or value == "sunrise-end":
             return value
-        if COLOR.match(value):
+        if COLOR.fullmatch(value):
             return value.lower()
         if value.startswith("preset:"):
             name = value[len("preset:") :]
@@ -326,46 +325,74 @@ class EffectEngine:
         ready: asyncio.Future = loop.create_future()
         task = loop.create_task(self._driver(owner, spec, ready))
         self._task = task
-        task.add_done_callback(self._task_done)
+        task.add_done_callback(lambda t, r=ready: self._task_done(t, r))
         return ready
 
-    def _task_done(self, task: asyncio.Task) -> None:
+    def _task_done(self, task: asyncio.Task, ready: Optional[asyncio.Future] = None) -> None:
         if self._task is task:
             self._task = None
         if not task.cancelled():
             with contextlib.suppress(Exception):
                 task.exception()
+        if ready is not None and not ready.done():
+            ready.set_result("Effect cancelled." if task.cancelled() else "Effect failed.")
 
-    async def _cancel_driver(self) -> None:
-        task, self._task = self._task, None
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+    def _cancel_tasks_sync(self) -> list[asyncio.Task]:
+        """Cancel the driver and any restore without awaiting them."""
+        tasks: list[asyncio.Task] = []
+        for attr in ("_task", "_restore_task"):
+            task = getattr(self, attr)
+            setattr(self, attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+                tasks.append(task)
+        return tasks
+
+    async def _wait_tasks(self, tasks: list[asyncio.Task]) -> None:
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _wait_ready(self, ready: asyncio.Future, generation: int, fallback: str) -> str:
+        try:
+            # A slow controller must not hold the caller (alarmd) for the whole
+            # write budget; the driver or restore keeps going after this returns.
+            text = await asyncio.wait_for(asyncio.shield(ready), PUT_WAIT_SECONDS)
+        except TimeoutError:
+            text = fallback
+        if self.generation != generation:
+            return "Effect cancelled."
+        return text
+
+    def _is_active(self, owner: str, spec: dict) -> bool:
+        return self._stack[-1:] == [owner] and self._specs.get(owner) is spec
 
     async def put(self, owner: str, body: object) -> dict:
-        if not isinstance(owner, str) or not OWNER.match(owner):
+        if not isinstance(owner, str) or OWNER.fullmatch(owner) is None:
             raise EffectsError("invalid owner")
         spec = self._validate_spec(body)
         async with self._lock:
             if self._specs.get(owner) == spec:
                 return {"ok": True, "changed": False}
+            self.generation += 1
+            generation = self.generation
             if owner in self._stack:
                 self._stack.remove(owner)
             self._stack.append(owner)
             self._specs[owner] = spec
-            await self._cancel_driver()
+            self.service.clear_effect_pending()
+            old_tasks = self._cancel_tasks_sync()
+        await self._wait_tasks(old_tasks)
+        if self.generation != generation:
+            return {"ok": True, "changed": True, "text": "Effect cancelled."}
+        async with self._lock:
+            if self.generation != generation:
+                return {"ok": True, "changed": True, "text": "Effect cancelled."}
             ready = self._start_driver(owner, spec)
-        try:
-            # A slow controller must not hold the caller (alarmd) for the whole
-            # write budget; the driver keeps going after this returns.
-            text = await asyncio.wait_for(asyncio.shield(ready), PUT_WAIT_SECONDS)
-        except TimeoutError:
-            text = "Effect started."
+        text = await self._wait_ready(ready, generation, "Effect started.")
         return {"ok": True, "changed": True, "text": text}
 
     async def delete(self, owner: str, restore: Optional[str] = None) -> dict:
-        if not isinstance(owner, str) or not OWNER.match(owner):
+        if not isinstance(owner, str) or OWNER.fullmatch(owner) is None:
             raise EffectsError("invalid owner")
         explicit = None if restore is None else self._validate_after(restore)
         async with self._lock:
@@ -374,52 +401,84 @@ class EffectEngine:
             was_active = self._stack[-1] == owner
             spec = self._specs.pop(owner)
             self._stack.remove(owner)
+            self.generation += 1
+            generation = self.generation
+            self.service.clear_effect_pending()
             if not was_active:
                 return {"ok": True, "changed": True, "text": "Effect removed."}
-            await self._cancel_driver()
-            if self._stack:
-                new_owner = self._stack[-1]
-                ready = self._start_driver(new_owner, self._specs[new_owner])
-                text = await ready
-                return {"ok": True, "changed": True, "text": text}
-            target = explicit if explicit is not None else spec.get("after", "baseline")
-            if target != "baseline":
-                self._touched.clear()
-            if target == "keep":
-                return {"ok": True, "changed": True, "text": "Lights kept."}
-            if target == "baseline":
-                return {"ok": True, "changed": True, "text": await self.restore_baseline()}
-            name = target[len("preset:") :]
-            preset = self._find_preset(name)
-            if preset is None:
-                log.warning("lights: restore preset is missing")
-                return {"ok": True, "changed": True, "text": "Restore preset is missing."}
-            _ok, text = await preset_lib.apply(self.service, preset, user=False)
+            old_tasks = self._cancel_tasks_sync()
+            new_owner = self._stack[-1] if self._stack else None
+            new_spec = self._specs[new_owner] if new_owner is not None else None
+            restore_kind: Optional[str] = None
+            restore_payload: object = None
+            target: Optional[str] = None
+            if new_owner is None:
+                target = explicit if explicit is not None else spec.get("after", "baseline")
+                if target != "baseline":
+                    self._touched.clear()
+                if target == "baseline":
+                    restore_kind = "baseline"
+                    restore_payload = set(self._touched)
+                    self._touched.clear()
+                elif target.startswith("preset:"):
+                    name = target[len("preset:") :]
+                    preset = self._find_preset(name)
+                    if preset is None:
+                        log.warning("lights: restore preset is missing")
+                        restore_kind = "missing"
+                    else:
+                        restore_kind = "preset"
+                        restore_payload = preset
+        await self._wait_tasks(old_tasks)
+        if self.generation != generation:
+            return {"ok": True, "changed": True, "text": "Effect cancelled."}
+        if new_owner is not None:
+            async with self._lock:
+                if self.generation != generation:
+                    return {"ok": True, "changed": True, "text": "Effect cancelled."}
+                ready = self._start_driver(new_owner, new_spec)
+            text = await self._wait_ready(ready, generation, "Effect started.")
             return {"ok": True, "changed": True, "text": text}
+        if target == "keep":
+            return {"ok": True, "changed": True, "text": "Lights kept."}
+        if restore_kind == "missing":
+            return {"ok": True, "changed": True, "text": "Restore preset is missing."}
+        async with self._lock:
+            if self.generation != generation:
+                return {"ok": True, "changed": True, "text": "Effect cancelled."}
+            ready = self._start_restore(generation, restore_kind, restore_payload)
+        text = await self._wait_ready(ready, generation, "Restoring.")
+        return {"ok": True, "changed": True, "text": text}
 
     def on_user_command(self, devices: list, operation: str, value: str) -> None:
         """A user command cancels every effect without restoring and is the new baseline."""
         self.baseline.record(devices, operation, value)
+        self.generation += 1
         self._specs.clear()
         self._stack.clear()
         self._touched.clear()
-        task, self._task = self._task, None
-        if task is not None and not task.done():
-            task.cancel()
+        self._cancel_tasks_sync()
+        self.service.clear_effect_pending()
 
     async def close(self) -> None:
-        await self._cancel_driver()
+        self.generation += 1
+        tasks = self._cancel_tasks_sync()
+        await self._wait_tasks(tasks)
 
     # -- driver -----------------------------------------------------------
 
     async def _driver(self, owner: str, spec: dict, ready: asyncio.Future) -> None:
         try:
+            if not self._is_active(owner, spec):
+                if not ready.done():
+                    ready.set_result("Effect cancelled.")
+                return
             if spec["kind"] == "scene":
                 text = await self._apply_scene(spec["scene"])
                 if not ready.done():
                     ready.set_result(text)
                 return
-            await self._run_sunrise(spec, ready)
+            await self._run_sunrise(owner, spec, ready)
         except asyncio.CancelledError:
             if not ready.done():
                 ready.set_result("Effect cancelled.")
@@ -438,29 +497,39 @@ class EffectEngine:
     async def _apply_scene(self, scene: str) -> str:
         """Scenes drive the BLE lights only (a preset names its own lights)."""
         service = self.service
+
+        def written(item) -> None:
+            self._touched.add(item.address)
+
         if scene.startswith("preset:"):
             preset = self._find_preset(scene[len("preset:") :])
             if preset is None:
                 raise LightsError("unknown preset")
-            for light in preset["lights"]:
-                with contextlib.suppress(LightsError):
-                    self._touched.update(item.address for item in select_lights(light, service.devices))
-            _ok, text = await preset_lib.apply(service, preset, user=False)
+            _ok, text = await preset_lib.apply(
+                service, preset, user=False, queue=False, on_success=written
+            )
             return text
         ble = self._ble()
         if not ble:
             return "No BLE lights configured."
-        self._touched.update(item.address for item in ble)
         if scene in MODES:
-            return await service.apply_to(ble, "mode", scene, user=False)
+            return await service.apply_to(
+                ble, "mode", scene, user=False, queue=False, on_success=written
+            )
         if scene == "sunrise-end":
-            await service.apply_to(ble, "color", SUNRISE_END, user=False)
-            return await service.apply_to(ble, "brightness", "100", user=False)
-        return await service.apply_to(ble, "color", scene, user=False)
+            await service.apply_to(
+                ble, "color", SUNRISE_END, user=False, queue=False, on_success=written
+            )
+            return await service.apply_to(
+                ble, "brightness", "100", user=False, queue=False, on_success=written
+            )
+        return await service.apply_to(
+            ble, "color", scene, user=False, queue=False, on_success=written
+        )
 
-    async def _run_sunrise(self, spec: dict, ready: asyncio.Future) -> None:
+    async def _run_sunrise(self, owner: str, spec: dict, ready: asyncio.Future) -> None:
         service = self.service
-        devices = [item for item in service.devices if item.protocol in protocol.PROTOCOLS]
+        devices = self._ble()
         start, end = spec["start"], spec["end"]
         span = float(end - start)
         last_colors: dict[str, str] = {}
@@ -469,7 +538,6 @@ class EffectEngine:
             value = (self._clock() - start) / span
             return max(0.0, min(1.0, value))
 
-        self._touched.update(item.address for item in devices)
         first = sunrise_color(progress())
         text = await self._ramp_start(devices, first, last_colors)
         if not ready.done():
@@ -478,15 +546,21 @@ class EffectEngine:
             return
         last_step = self._clock()
         while True:
+            if not self._is_active(owner, spec):
+                return
             if progress() >= 1.0:
                 await self._ramp_step(devices, SUNRISE_END, last_colors)
                 return
             delay = AUDIO_STEP_SECONDS if await service.sessions.audio_playing() else STEP_SECONDS
             await self._sleep(delay)
+            if not self._is_active(owner, spec):
+                return
             if await service.sessions.audio_playing():
                 elapsed = self._clock() - last_step
                 if elapsed < AUDIO_STEP_SECONDS:
                     await self._sleep(AUDIO_STEP_SECONDS - elapsed)
+            if not self._is_active(owner, spec):
+                return
             last_step = self._clock()
             await self._ramp_step(devices, sunrise_color(progress()), last_colors)
 
@@ -494,7 +568,9 @@ class EffectEngine:
         if not devices:
             return "No BLE lights configured."
         ops = [("power", "on"), ("color", color), ("brightness", "100")]
-        results = await self.service.write_direct(devices, ops)
+        results = await self.service.write_direct(
+            devices, ops, on_success=lambda item: self._touched.add(item.address)
+        )
         failures = 0
         for item, error in results:
             if error is None:
@@ -521,7 +597,12 @@ class EffectEngine:
         ]
         if not targets:
             return
-        results = await self.service.write_direct(targets, [("color", color)])
+        results = await self.service.write_direct(
+            targets,
+            [("color", color)],
+            connect=False,
+            on_success=lambda item: self._touched.add(item.address),
+        )
         for item, error in results:
             if error is None:
                 last_colors[item.address] = color
@@ -534,17 +615,72 @@ class EffectEngine:
 
     # -- restore ----------------------------------------------------------
 
+    def _start_restore(self, generation: int, kind: str, payload: object) -> asyncio.Future:
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future = loop.create_future()
+        task = loop.create_task(self._restore_runner(generation, kind, payload, ready))
+        self._restore_task = task
+        task.add_done_callback(lambda t, r=ready: self._restore_done(t, r))
+        return ready
+
+    def _restore_done(self, task: asyncio.Task, ready: Optional[asyncio.Future] = None) -> None:
+        if self._restore_task is task:
+            self._restore_task = None
+        if not task.cancelled():
+            with contextlib.suppress(Exception):
+                task.exception()
+        if ready is not None and not ready.done():
+            ready.set_result("Effect cancelled." if task.cancelled() else "Effect failed.")
+
+    async def _restore_runner(
+        self, generation: int, kind: str, payload: object, ready: asyncio.Future
+    ) -> None:
+        try:
+            if self.generation != generation:
+                text = "Effect cancelled."
+            elif kind == "baseline":
+                text = await self._restore_baseline(generation, payload)
+            else:
+                _ok, text = await preset_lib.apply(
+                    self.service,
+                    payload,
+                    user=False,
+                    queue=False,
+                    check=lambda: self.generation == generation,
+                )
+            if not ready.done():
+                ready.set_result(text)
+        except asyncio.CancelledError:
+            if not ready.done():
+                ready.set_result("Effect cancelled.")
+            raise
+        except Exception as exc:  # noqa: BLE001 - effect tasks never crash the service
+            message = reason(exc)
+            log.warning("lights: effect restore failed: %s", mask_addresses(message))
+            if not ready.done():
+                ready.set_result(f"Restore failed: {message}")
+
     async def restore_baseline(self) -> str:
+        generation = self.generation
         touched, self._touched = self._touched, set()
+        return await self._restore_baseline(generation, touched)
+
+    async def _restore_baseline(self, generation: int, touched: set[str]) -> str:
         devices = [item for item in self.service.devices if item.address in touched]
         if not devices:
             return "Nothing to restore."
 
         async def one(item) -> Optional[str]:
+            if self.generation != generation:
+                return None
             state = self.baseline.get(item.address)
             for operation, value in baseline_operations(state):
+                if self.generation != generation:
+                    return None
                 try:
-                    await self.service.apply_to([item], operation, value, user=False)
+                    await self.service.apply_to(
+                        [item], operation, value, user=False, queue=False
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - restore is best effort per light
@@ -555,6 +691,8 @@ class EffectEngine:
                         message,
                     )
                     return f"{item.name}: {message}"
+                if self.generation != generation:
+                    return None
             return None
 
         results = await asyncio.gather(*(one(item) for item in devices))

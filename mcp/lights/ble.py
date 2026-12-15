@@ -214,10 +214,19 @@ class BleSessions:
         return self._sessions
 
     async def write(
-        self, address: str, characteristic: str, payload: bytes, deadline: Optional[float] = None
+        self,
+        address: str,
+        characteristic: str,
+        payload: bytes,
+        deadline: Optional[float] = None,
+        *,
+        connect: bool = True,
     ) -> None:
         if not address:
             raise ValueError("missing address")
+        if not connect:
+            await self._write_without_connect(address, characteristic, payload, deadline)
+            return
         if not self.is_connected(address):
             # A background reconnect may hold this controller's lock or the
             # adapter; a command always goes first.
@@ -332,6 +341,52 @@ class BleSessions:
             if last_error is not None:
                 raise last_error
             raise OSError("disconnected")
+
+    async def _write_without_connect(
+        self, address: str, characteristic: str, payload: bytes, deadline: Optional[float]
+    ) -> None:
+        """Write only on a current live session; never connect or retry."""
+        def remaining() -> float:
+            if deadline is None:
+                return 10.0
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("write budget exhausted")
+            return min(10.0, left)
+
+        lock = await self._lock_for(address)
+        async with lock:
+            if self._closing:
+                raise OSError("lights: shutting down")
+            session = self._sessions.get(address)
+            if address in self._suspect:
+                self._suspect.discard(address)
+                await self._drop(address)
+                session = None
+            if session is None or not connected(session.client):
+                if session is not None:
+                    await self._drop(address)
+                raise OSError("lights: not connected")
+            session.used = self._clock()
+            gap = self._last_write.get(address, 0.0) + self._pace - time.monotonic()
+            if gap > 0:
+                await asyncio.sleep(gap)
+            remaining()
+            try:
+                async with asyncio.timeout(remaining()):
+                    await session.client.write_gatt_char(
+                        characteristic, payload, response=wants_response(session.client, characteristic)
+                    )
+            except asyncio.CancelledError:
+                self._suspect.add(address)
+                raise
+            except Exception as exc:  # noqa: BLE001 - reported without reconnecting
+                log.warning("lights: write failed: %s", _reason(exc))
+                await self._drop(address)
+                raise
+            self._last_write[address] = time.monotonic()
+            self._failures.pop(address, None)
+            self._next_try.pop(address, None)
 
     async def _lock_for(self, address: str) -> asyncio.Lock:
         async with self._registry:

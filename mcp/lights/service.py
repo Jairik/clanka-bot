@@ -14,8 +14,8 @@ import re
 import time
 import logging
 import unicodedata
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable, Optional
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 from . import openrgb, protocol
 from .ble import BleSessions, mask_addresses
@@ -190,6 +190,7 @@ class Pending:
     queued_at: float
     next_try: float
     attempts: int = 0
+    effect_ops: set[str] = field(default_factory=set)
 
 
 def merge_op(ops: dict[str, str], operation: str, value: str) -> None:
@@ -306,7 +307,15 @@ class LightService:
             return openrgb.scale_color(openrgb.canonical_color(colour), int(value))
         raise LightsError("mode is not supported for OpenRGB lights")
 
-    async def _write_one(self, item: Device, ops: list[tuple[str, str]], deadline: float) -> None:
+    async def _write_one(
+        self,
+        item: Device,
+        ops: list[tuple[str, str]],
+        deadline: float,
+        *,
+        connect: bool = True,
+        on_success: Optional[Callable[[Device], None]] = None,
+    ) -> None:
         """Send commands in order to one BLE controller or raise.
 
         The lock is held for the whole sequence so another command cannot land
@@ -317,9 +326,25 @@ class LightService:
         async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
             async with self._lock(item.address):
                 for operation, value in ops:
-                    await self._write_locked(item, operation, value, deadline)
+                    await self._write_locked(
+                        item,
+                        operation,
+                        value,
+                        deadline,
+                        connect=connect,
+                        on_success=on_success,
+                    )
 
-    async def _write_locked(self, item: Device, operation: str, value: str, deadline: float) -> None:
+    async def _write_locked(
+        self,
+        item: Device,
+        operation: str,
+        value: str,
+        deadline: float,
+        *,
+        connect: bool = True,
+        on_success: Optional[Callable[[Device], None]] = None,
+    ) -> None:
         """Send one command; the caller holds this controller's lock."""
         colour = self._colors.get(item.address, "") if operation == "brightness" else ""
         try:
@@ -331,16 +356,22 @@ class LightService:
             protocol.characteristic(item.protocol),
             payload,
             deadline=deadline,
+            connect=connect,
         )
+        if on_success is not None:
+            on_success(item)
         if operation == "color":
             self._colors[item.address] = protocol.canonical_color(value)
         pending = self._pending.get(item.address)
         if pending is not None:
             settle_op(pending.ops, operation, value)
+            pending.effect_ops &= set(pending.ops)
             if not pending.ops:
                 self._pending.pop(item.address, None)
 
-    def _queue(self, item: Device, operation: str, value: str, why: str) -> str:
+    def _queue(
+        self, item: Device, operation: str, value: str, why: str, *, effect: bool = False
+    ) -> str:
         if self.retry_ttl <= 0:
             return f"{item.name}: {why}"
         now = time.monotonic()
@@ -349,11 +380,27 @@ class LightService:
             pending = Pending(ops={}, queued_at=now, next_try=now + RETRY_FIRST)
             self._pending[item.address] = pending
         merge_op(pending.ops, operation, value)
+        pending.effect_ops &= set(pending.ops)
+        if effect:
+            pending.effect_ops.add(operation)
+        else:
+            pending.effect_ops.discard(operation)
         # A new request restarts the TTL and the fast end of the schedule.
         pending.queued_at = now
         pending.attempts = 0
         pending.next_try = now + RETRY_FIRST
         return f"{item.name}: {why}; retrying"
+
+    def clear_effect_pending(self) -> None:
+        """Drop retry operations queued on behalf of effects, keeping user ones."""
+        for address, pending in list(self._pending.items()):
+            if not pending.effect_ops:
+                continue
+            for operation in list(pending.effect_ops):
+                pending.ops.pop(operation, None)
+            pending.effect_ops.clear()
+            if not pending.ops:
+                self._pending.pop(address, None)
 
     def link(self, item: Device) -> str:
         """``retrying``, ``ok``, ``offline`` or ``unknown`` for one light."""
@@ -425,7 +472,14 @@ class LightService:
                 task.cancel()
 
     async def _apply_ble(
-        self, chosen: list[Device], operation: str, value: str, deadline: float
+        self,
+        chosen: list[Device],
+        operation: str,
+        value: str,
+        deadline: float,
+        *,
+        queue: bool = True,
+        on_success: Optional[Callable[[Device], None]] = None,
     ) -> tuple[int, list[str]]:
         # Each controller gets the whole budget in parallel: one slow connect
         # must not starve the lights after it in a group command.
@@ -433,20 +487,23 @@ class LightService:
         # service cannot read the power state, so always switch it on first.
         ops = [("power", "on"), (operation, value)] if operation in POWER_FIRST else [(operation, value)]
 
-        def queue(item: Device, why: str) -> str:
+        def fail(item: Device, why: str) -> str:
+            if not queue:
+                return f"{item.name}: {why}"
+            text = f"{item.name}: {why}; retrying"
             for op, val in ops:
                 text = self._queue(item, op, val, why)
             return text
 
         async def one(item: Device) -> Optional[str]:
             try:
-                await self._write_one(item, ops, deadline)
+                await self._write_one(item, ops, deadline, on_success=on_success)
             except LightsError:
                 raise
             except TimeoutError:
-                return queue(item, f"no answer within {WRITE_BUDGET:g}s")
+                return fail(item, f"no answer within {WRITE_BUDGET:g}s")
             except Exception as exc:  # noqa: BLE001 - report the controller reason
-                return queue(item, reason(exc))
+                return fail(item, reason(exc))
             return None
 
         # Connects share one adapter and its lock is first come, first served:
@@ -461,7 +518,12 @@ class LightService:
         return len(chosen) - len(failures), failures
 
     async def _apply_openrgb(
-        self, chosen: list[Device], operation: str, value: str
+        self,
+        chosen: list[Device],
+        operation: str,
+        value: str,
+        *,
+        on_success: Optional[Callable[[Device], None]] = None,
     ) -> tuple[int, list[str]]:
         done = 0
         failures: list[str] = []
@@ -486,6 +548,8 @@ class LightService:
                         if operation == "color":
                             self._colors[item.address] = protocol.canonical_color(value)
                         done += 1
+                        if on_success is not None:
+                            on_success(item)
         except TimeoutError:
             failures.append(f"no answer within {OPENRGB_BUDGET:g}s")
         return done, failures
@@ -501,12 +565,33 @@ class LightService:
         return chosen
 
     async def apply(
-        self, device: str, operation: str, value: str, *, user: bool = True
+        self,
+        device: str,
+        operation: str,
+        value: str,
+        *,
+        user: bool = True,
+        queue: bool = True,
+        on_success: Optional[Callable[[Device], None]] = None,
     ) -> str:
-        return await self.apply_to(select(device, self.devices), operation, value, user=user)
+        return await self.apply_to(
+            select(device, self.devices),
+            operation,
+            value,
+            user=user,
+            queue=queue,
+            on_success=on_success,
+        )
 
     async def apply_to(
-        self, chosen: list[Device], operation: str, value: str, *, user: bool = True
+        self,
+        chosen: list[Device],
+        operation: str,
+        value: str,
+        *,
+        user: bool = True,
+        queue: bool = True,
+        on_success: Optional[Callable[[Device], None]] = None,
     ) -> str:
         ble = [item for item in chosen if item.protocol != openrgb.PROTOCOL_NAME]
         desktop = [item for item in chosen if item.protocol == openrgb.PROTOCOL_NAME]
@@ -526,9 +611,18 @@ class LightService:
         deadline = time.monotonic() + WRITE_BUDGET
         tasks = []
         if ble:
-            tasks.append(self._apply_ble(ble, operation, value, deadline))
+            tasks.append(
+                self._apply_ble(
+                    ble,
+                    operation,
+                    value,
+                    deadline,
+                    queue=queue,
+                    on_success=on_success,
+                )
+            )
         if desktop:
-            tasks.append(self._apply_openrgb(desktop, operation, value))
+            tasks.append(self._apply_openrgb(desktop, operation, value, on_success=on_success))
         results = await asyncio.gather(*tasks)
         done = 0
         failures: list[str] = []
@@ -550,7 +644,11 @@ class LightService:
                         (failure for failure in failures if "no answer within" in failure),
                         None,
                     )
-                    queued = " (retrying in the background)" if self._pending.get(chosen[0].address) else ""
+                    queued = (
+                        " (retrying in the background)"
+                        if queue and self._pending.get(chosen[0].address)
+                        else ""
+                    )
                     raise LightsError(
                         (f"no answer within {WRITE_BUDGET:g}s" if timeout else "the light did not answer") + queued
                     )
@@ -558,19 +656,25 @@ class LightService:
         else:
             self._last = "Last command sent; physical state unverified"
         if len(chosen) > 1 and done < len(chosen):
-            retrying = [d.name for d in chosen if d.address in self._pending]
+            retrying = [d.name for d in chosen if queue and d.address in self._pending]
             tail = f" Retrying {', '.join(retrying)} in the background." if retrying else ""
             return f"Done for {done} of {len(chosen)} lights.{tail}"
         return "Light command sent."
 
     async def write_direct(
-        self, chosen: list[Device], ops: list[tuple[str, str]]
+        self,
+        chosen: list[Device],
+        ops: list[tuple[str, str]],
+        *,
+        connect: bool = True,
+        on_success: Optional[Callable[[Device], None]] = None,
     ) -> list[tuple[Device, Optional[str]]]:
         """Send raw operations without queueing retries or touching the baseline.
 
         Used by sunrise ramp start and steps: a failed step is reported to the
         caller and never enters the background retry queue, because the next
-        wall-clock step supersedes it.
+        wall-clock step supersedes it. Ramp steps pass ``connect=False`` so a
+        dead link is dropped rather than reconnected every few seconds.
         """
         deadline = time.monotonic() + WRITE_BUDGET
         order = sorted(
@@ -580,7 +684,9 @@ class LightService:
 
         async def one(item: Device) -> tuple[Device, Optional[str]]:
             try:
-                await self._write_one(item, ops, deadline)
+                await self._write_one(
+                    item, ops, deadline, connect=connect, on_success=on_success
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - reported to the caller per light

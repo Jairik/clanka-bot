@@ -223,7 +223,7 @@ async def send(writer: asyncio.StreamWriter, status: int, body: bytes = b"", con
 def parse_json_object(body: bytes) -> dict:
     try:
         value = json.loads(body or b"null")
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise EffectsError("invalid JSON") from exc
     if not isinstance(value, dict):
         raise EffectsError("invalid request")

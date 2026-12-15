@@ -159,6 +159,24 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.writes("AA:BB:CC:DD:EE:FF")), 3)
         self.assertEqual(len(self.writes("11:22:33:44:55:66")), 1)
 
+    async def test_lights_report_link_state(self):
+        _, _, body = await self.request("GET", "/api/lights")
+        self.assertEqual([l["link"] for l in json.loads(body)["lights"]], ["offline", "offline"])
+        await self.post("/api/set", {"device": "Desk", "operation": "power", "value": "on"})
+        _, _, body = await self.request("GET", "/api/lights")
+        self.assertEqual([l["link"] for l in json.loads(body)["lights"]], ["ok", "offline"])
+
+    async def test_preset_names_lights_being_retried(self):
+        self.factory.fail_connects = 99
+        presets = [{"name": "Night", "lights": {"Desk": {"power": "off"}, "Shelf": {"power": "off"}}}]
+        await self.post("/api/presets", presets)
+        with unittest.mock.patch.object(service_module, "WRITE_BUDGET", 0.3):
+            _, data = await self.post("/api/preset", {"name": "Night"})
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["text"], "Preset Night: 0 of 2 lights. Retrying Desk, Shelf.")
+        _, _, body = await self.request("GET", "/api/lights")
+        self.assertEqual({l["link"] for l in json.loads(body)["lights"]}, {"retrying"})
+
     async def test_preset_validation(self):
         for bad in (
             [{"name": "", "lights": {"Desk": {"power": "off"}}}],
@@ -256,7 +274,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
                 await task
         self.assertEqual(service.pending_names(), [])
         sent = [data for c in self.factory.clients for _, data in c.writes]
-        self.assertEqual(sent, [bytes.fromhex("7e000503ff000000ef")])
+        self.assertEqual(sent, [bytes.fromhex("7e0004f00001ff00ef"), bytes.fromhex("7e000503ff000000ef")])
         self.assertIn("delivered", service.status)
 
     async def test_failed_retry_moves_down_the_schedule(self):

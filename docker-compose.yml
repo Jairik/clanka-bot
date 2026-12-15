@@ -792,10 +792,13 @@ services:
       # Optional OpenRGB SDK controllers:
       # [{"host":"100.x.y.z","port":6742,"name":"PC case","controller":"ASRock B360M IB-R1"}]
       LIGHTS_OPENRGB_DEVICES: ${CLANKA_LIGHTS_OPENRGB_DEVICES:-}
-      # 0 keeps every BLE light connected and reconnects in the background:
-      # some controllers accept only a fraction of connects, so a fresh
-      # connect per command loses most commands.
+      # 0 keeps every BLE light connected while audio is idle and reconnects
+      # with backoff; the keepalive yields while the Echo sink is RUNNING.
       LIGHTS_IDLE_SECONDS: ${CLANKA_LIGHTS_IDLE_SECONDS:-0}
+      # Echo Dot's PipeWire sink; the read-only Pulse socket shows RUNNING
+      # while audio plays. Empty disables the pause (fail open).
+      LIGHTS_AUDIO_SINK: ${CLANKA_LIGHTS_AUDIO_SINK-bluez_output.5C_41_5A_94_78_A3.1}
+      PULSE_SERVER: "unix:/run/clanka-audio/native"
       # Web page presets (presets.json); the only writable state.
       LIGHTS_STATE_DIR: /state
       TZ: ${TZ:-UTC}
@@ -804,6 +807,9 @@ services:
       # the host system bus, so the service keeps the same trust boundary as
       # the legacy assistant. No D-Bus mount belongs on any other T-04 service.
       - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+      # Read-only shared Pulse socket, queried only for the Echo sink state so
+      # background reconnects yield to Bluetooth audio. Missing socket = fail open.
+      - /run/clanka-audio:/run/clanka-audio:ro
       - lights-state:/state
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=2)"]

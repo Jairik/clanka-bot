@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import protocol
+from .audio import AudioProbe, DEFAULT_SINK
 from .ble import BleSessions
 from .presets import PresetStore
 from .service import LightService, LightsError, parse_devices, parse_openrgb
@@ -298,15 +299,18 @@ async def serve(
     web_addr: str = "",
     state_dir: str = "",
     retry_ttl: float = 600.0,
+    audio_sink: str = DEFAULT_SINK,
 ) -> None:
     host, port = split_addr(addr)
     service: Optional[LightService] = None
     mcp: Optional[LightsMcp] = None
+    probe = AudioProbe(audio_sink)
     if enabled:
         devices = parse_devices(devices_raw) + parse_openrgb(openrgb_raw)
         if len(devices) > 20:
             raise LightsError("at most 20 lights")
-        service = LightService(devices, BleSessions(idle_s=idle_s), retry_ttl=retry_ttl)
+        sessions = BleSessions(idle_s=idle_s, is_audio_playing=probe.playing)
+        service = LightService(devices, sessions, retry_ttl=retry_ttl)
         mcp = LightsMcp(service, token)
     server = await asyncio.start_server(
         lambda r, w: handle(r, w, mcp, token), host=host, port=port, limit=MAX_BODY + 65536
@@ -325,6 +329,8 @@ async def serve(
         ble = [d.address for d in service.devices if d.protocol in protocol.PROTOCOLS]
         keepalive = asyncio.create_task(service.sessions.maintain(ble))
         log.info("lights: keeping %d BLE light(s) connected", len(ble))
+        if audio_sink:
+            log.info("lights: background reconnects yield while %s is RUNNING", audio_sink)
     retries = asyncio.create_task(service.run_retries()) if service else None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -380,13 +386,17 @@ def main() -> int:
         idle_s = float(os.environ.get("LIGHTS_IDLE_SECONDS", "60"))
     except ValueError:
         idle_s = 60.0
+    # The Echo's Pulse sink; empty disables the audio pause (fail open).
+    audio_sink = os.environ.get("LIGHTS_AUDIO_SINK", DEFAULT_SINK).strip()
     # Never expose an unauthenticated endpoint: a short token leaves it off.
     opted_in = os.environ.get("CLANKA_LIGHTS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
     enabled = opted_in and len(token) >= 16 and bool(devices or openrgb)
     if not enabled:
         log.info("lights: MCP disabled until opt-in, bearer and device list are configured")
     try:
-        asyncio.run(serve(addr, token, devices, openrgb, idle_s, enabled, web_addr, state_dir, retry_ttl))
+        asyncio.run(
+            serve(addr, token, devices, openrgb, idle_s, enabled, web_addr, state_dir, retry_ttl, audio_sink)
+        )
     except (OSError, ValueError, LightsError) as exc:
         log.error("lights: %s", exc)
         return 1

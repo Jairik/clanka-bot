@@ -37,7 +37,8 @@ flap.
 | `LIGHTS_MCP_TOKEN` | Required service-local bearer (16+ bytes). |
 | `LIGHTS_DEVICES` | JSON array of `{address, name, protocol}`. `protocol` is `lotus` (ELK-BLEDOM), `bledob` (ELK-BLEDOB framing) or `happy`; at most 20; canonical `AA:BB:...` addresses. |
 | `LIGHTS_OPENRGB_DEVICES` | Optional JSON array of `{host, port, name, controller}`. The host must be reachable from the `lights-egress` bridge; port defaults to 6742. |
-| `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). `0` keeps every BLE light connected and retries a lost link every 20 s; Compose defaults to `0`. |
+| `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). `0` keeps every BLE light connected while audio is idle and reconnects with backoff; Compose defaults to `0`. |
+| `LIGHTS_AUDIO_SINK` | Echo Dot's PipeWire sink name (Compose defaults to `bluez_output.5C_41_5A_94_78_A3.1`). Background reconnects pause while that sink is `RUNNING`; empty disables the check. |
 | `LIGHTS_RETRY_TTL` | Seconds a failed BLE command keeps retrying in the background (default 600; `0` disables). |
 | `LIGHTS_STATE_DIR` | Writable directory for the web page presets (`presets.json`). Empty hides presets. Compose mounts the `lights-state` volume at `/state`. |
 | `LIGHTS_MCP_ADDR` | Listen address, default `:8790`. |
@@ -56,17 +57,30 @@ Every BLE command is an absolute state, so a failed write is retried once on
 a fresh link. Writes use an ATT write-with-response when the characteristic
 offers one, so a dead link fails instead of dropping the command silently.
 Writes to one controller are spaced 300 ms apart (ELK firmware drops
-back-to-back packets); different controllers still run in parallel. With
-`LIGHTS_IDLE_SECONDS=0` a lost link is reconnected in the background on the
-same schedule as retries below.
+back-to-back packets); different controllers still run in parallel.
+
+Connects use BlueZ's existing D-Bus device object instead of constructing
+`BleakClient(address)`, which runs a 100% duty-cycle active scan before every
+connect and starves A2DP and the other LE links. A scan is only a fallback when
+BlueZ has not seen the saved controller yet.
+
+With `LIGHTS_IDLE_SECONDS=0` the keepalive never drops a working link. While
+the Echo's PipeWire sink (`LIGHTS_AUDIO_SINK`) is `RUNNING`, background
+reconnects pause; a command that arrives during playback still connects on
+demand and writes immediately on an existing link. Lost or failed background
+connects back off exponentially (3 s doubling to 5 min) and a single connect
+runs at a time. Audio state comes from the shared Pulse socket mounted
+read-only; if it cannot be read, the service fails open and continues the
+backoff keepalive.
 
 A BLE command that still fails is queued for that light and retried in the
 background: after 3 s, then 5 s longer each time (3, 8, 13 … 58 s), then
-once a minute. Only the latest wanted state is kept (a new colour replaces a
-queued colour; "off" replaces everything), a later successful command
-settles the queue, and the queue expires after `LIGHTS_RETRY_TTL` seconds
-(default 600; `0` disables retries) so a light never changes long after the
-request. The web page tags a light "retrying…" while it has a queued command.
+once a minute. Those background retries also yield while audio is playing.
+Only the latest wanted state is kept (a new colour replaces a queued colour;
+"off" replaces everything), a later successful command settles the queue, and
+the queue expires after `LIGHTS_RETRY_TTL` seconds (default 600; `0` disables
+retries) so a light never changes long after the request. The web page tags a
+light "retrying…" while it has a queued command.
 
 ## CLI presets
 
@@ -89,7 +103,8 @@ forgets it.
 python3 -m unittest discover -s mcp/lights/tests -p 'test_*.py'
 ```
 
-The tests use fake Bleak clients: two writes reuse one connection, a lost link
-reconnects with up to three connect attempts, an idle connection is dropped,
-the MCP bearer and tool
-filter are enforced.
+The tests use fake Bleak clients and a fake `pactl`: two writes reuse one
+connection, a lost link reconnects with up to three connect attempts, an idle
+connection is dropped, background connects back off and yield to audio, known
+BlueZ devices connect without scanning, audio probe failures fail open, and
+the MCP bearer and tool filter are enforced.

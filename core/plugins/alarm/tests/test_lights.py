@@ -265,7 +265,7 @@ def test_preconnect_window_and_restore_choices():
     assert lights_mod.preconnect_seconds_for(alarm, c, 100000.0 - 30) == 90
     alarm.state = "ringing"
     assert lights_mod.preconnect_seconds_for(alarm, c, 100000.0 - 30) is None
-    assert lights_mod.restore_for(cfg(), True) == "keep"
+    assert lights_mod.restore_for(cfg(), True) == "sunrise-end"
     assert lights_mod.restore_for(cfg(), False) == "baseline"
     assert lights_mod.restore_for(cfg(lights_after="baseline"), True) == "baseline"
     assert lights_mod.restore_for(cfg(lights_after="preset:bedtime"), False) == "preset:bedtime"
@@ -359,7 +359,7 @@ def test_direct_client_put_is_idempotent(fake_lights):
 
 
 @pytest.mark.parametrize("after, sunrise, expected", [
-    ("", 20, "keep"), ("", 0, "baseline"), ("baseline", 20, "baseline"),
+    ("", 20, "keep"), ("", 0, "baseline"), ("baseline", 20, "baseline"),  # "" + sunrise = warm white, keep
     ("keep", 0, "keep"), ("preset:bedtime", 20, "preset:bedtime"),
 ])
 def test_dismiss_delete_restore_reason(harness, sandbox, write_settings, fake_lights,
@@ -374,6 +374,10 @@ def test_dismiss_delete_restore_reason(harness, sandbox, write_settings, fake_li
     wait_until(lambda: fake_lights.effect(owner) is None)
     delete = [r for r in fake_lights.reqs("DELETE") if r["path"] == fake_lights.owner_path(owner)][-1]
     assert delete["query"]["restore"] == expected
+    if not after and sunrise:
+        # A pulsing ring scene settles on the sunrise's warm white before the effect is let go.
+        puts = [r for r in fake_lights.reqs("PUT") if r["path"] == fake_lights.owner_path(owner)]
+        assert puts[-1]["body"] == {"kind": "scene", "scene": "sunrise-end"}
 
 
 def test_missed_after_ringing_uses_lights_after(harness, sandbox, write_settings, fake_lights):

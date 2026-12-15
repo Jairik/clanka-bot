@@ -169,10 +169,15 @@ def sunrise_start_for(alarm: Any, cfg: dict[str, Any]) -> Optional[float]:
     return occurrence - sun * 60
 
 
+SUNRISE_END = {"kind": "scene", "scene": "sunrise-end"}
+
+
 def restore_for(cfg: dict[str, Any], had_sunrise: bool) -> str:
+    """What a dismissal leaves behind. Auto: a sunrise alarm settles on the sunrise's warm white
+    (not a pulsing ring scene), any other alarm restores the lights as they were."""
     choice = str(cfg.get("lights_after") or "").strip()
     if not choice:
-        return "keep" if had_sunrise else "baseline"
+        return "sunrise-end" if had_sunrise else "baseline"
     return choice
 
 
@@ -534,6 +539,14 @@ class LightsWorker:
             if owner in desired:
                 continue
             restore = self._pending_restore.get(owner, "baseline")
+            if restore == "sunrise-end":
+                # Settle on warm white first (the ring scene may be a pulse), then let go of it.
+                if self._last.get(owner) != SUNRISE_END:
+                    if self.client.put_effect(owner, dict(SUNRISE_END)) is None:
+                        self._last_attempt[owner] = now
+                        continue
+                    self._last[owner] = dict(SUNRISE_END)
+                restore = "keep"
             result = self.client.delete_effect(owner, restore)
             if result is not None:
                 self._last.pop(owner, None)

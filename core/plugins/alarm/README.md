@@ -210,8 +210,8 @@ key `alarm-<id>`:
   a re-PUT after a restart resumes partway.
 - Desired changes are `PUT` once, then re-`PUT` every 30 s so a restarted
   lights service resumes. Desired → none sends `DELETE` with a restore:
-  after a dismiss or a missed ring, `lights_after` (`""` auto = `keep` when
-  the alarm had a sunrise, else `baseline`; or `baseline`, `keep`,
+  after a dismiss or a missed ring, `lights_after` (`""` auto = settle on the
+  sunrise's warm white when the alarm had a sunrise, else `baseline`; or `baseline`, `keep`,
   `preset:<name>`); for anything else (disabled, deleted, skipped, moved, a
   snooze without sunrise) it restores `baseline`.
 - On daemon start it gets `/v1/effects` and deletes stale `alarm-*` owners
@@ -265,7 +265,7 @@ Settings live in `plugin-data/alarm/settings.json`. Change them with
 | `lights_token_env` | `LIGHTS_MCP_TOKEN` | env var in `<HERMES_HOME>/.env` holding the bearer token (file-only) |
 | `alarm_lights` / `timer_lights` | `""` / `""` | default ring scene for new clock alarms / timers (`""` or `none` = no lights) |
 | `sunrise_minutes` | 0 | default sunrise ramp length for new clock alarms (0-120) |
-| `lights_after` | `""` | after a dismiss/missed ring: `""` auto (`keep` after a sunrise, else `baseline`), `baseline`, `keep`, `preset:<name>` |
+| `lights_after` | `""` | after a dismiss/missed ring: `""` auto (warm white after a sunrise, else `baseline`), `baseline`, `keep`, `preset:<name>` |
 | `lights_preconnect_seconds` | 30 | connect the BLE lights this long before an alarm (0 = off) |
 | `speak_command` | `["clanka-say"]` | text on stdin |
 | `sink` / `pulse_server` | default sink / clanka-audio socket | a missing sink falls back to the default |

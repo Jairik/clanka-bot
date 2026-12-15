@@ -40,7 +40,7 @@ As `rbpi`, from `~/clanka-bot`:
 
 ```sh
 sh core/plugins/alarm/install.sh --first      # later updates: without --first
-sudo systemctl restart hermes-voice           # the voice CLI loads plugins at start
+sudo systemctl restart hermes-voice 'hermes-gateway-*'  # both load plugins (tools) at start; hermes -z goes through the gateway
 curl -s 127.0.0.1:8792/api/health             # {"ok": true, ...}
 ```
 

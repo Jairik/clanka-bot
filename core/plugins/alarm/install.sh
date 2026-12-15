@@ -136,4 +136,4 @@ echo "== restart hermes-alarm"
 sudo systemctl restart hermes-alarm
 sleep 1
 curl -sf --max-time 3 http://127.0.0.1:8792/api/health && echo
-echo "Done. Restart the voice surface so its CLI loads the plugin: sudo systemctl restart hermes-voice"
+echo "Done. If the Hermes tools changed, restart the surfaces that load plugins at start: sudo systemctl restart hermes-voice 'hermes-gateway-*' (the gateway also serves chats and hermes -z)"

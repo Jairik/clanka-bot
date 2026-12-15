@@ -1,7 +1,7 @@
 """Minimal browser control page for the saved lights.
 
 A second listener next to the MCP endpoint. It serves one static page and a
-two-route JSON API over the same ``LightService``, so the web page, Hermes and
+JSON API over the same ``LightService``, so the web page, Hermes and
 the TUI share one BLE owner and one colour memory.
 
 There is no login: the listener is published on host loopback only and reached
@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Optional
 
 from . import openrgb
@@ -23,6 +24,29 @@ from .presets import PresetStore
 from .service import LightService, LightsError
 
 log = logging.getLogger("lights.web")
+
+
+# Only these packaged files are public. Never resolve a request path on disk.
+STATIC = Path(__file__).with_name("static")
+ASSETS = {
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/static/icon.svg": ("icon.svg", "image/svg+xml"),
+    "/static/icon-180.png": ("icon-180.png", "image/png"),
+    "/static/icon-192.png": ("icon-192.png", "image/png"),
+    "/static/icon-512.png": ("icon-512.png", "image/png"),
+}
+
+
+async def send_asset(writer: asyncio.StreamWriter, path: str) -> None:
+    filename, mime = ASSETS[path]
+    data = (STATIC / filename).read_bytes()
+    # The shared MCP response helper has no cache header option.
+    writer.write((
+        f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len(data)}\r\n"
+        "Cache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n"
+    ).encode("ascii"))
+    writer.write(data)
+    await writer.drain()
 
 
 def snapshot(service: LightService, store: PresetStore) -> dict:
@@ -89,6 +113,9 @@ async def handle_web(
             return
         method, target, headers, body = request
         path = target.split("?", 1)[0]
+        if method == "GET" and path in ASSETS:
+            await send_asset(writer, path)
+            return
         if path == "/" and method == "GET":
             await send(writer, 200, PAGE.encode(), "text/html; charset=utf-8")
             return
@@ -149,41 +176,75 @@ PAGE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png">
+<link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Lights">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f4f8">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#15151e">
 <meta name="color-scheme" content="light dark">
 <title>Lights</title>
 <style>
-:root{--bg:#f6f6f5;--card:#fff;--fg:#151515;--mute:#6b6b6b;--line:#e3e3e1;--btn:#efefed;--ok:#1d7a3e;--bad:#b3261e}
-@media (prefers-color-scheme:dark){:root{--bg:#111;--card:#1b1b1b;--fg:#eee;--mute:#999;--line:#2c2c2c;--btn:#262626;--ok:#5fcf86;--bad:#ff8a80}}
+/* Keep the page chrome quiet around the colour controls. */
+:root{--bg:#f4f4f8;--card:#fff;--fg:#222135;--mute:#606077;--line:#dfdfe8;--btn:#eeeef5;--ok:#137048;--bad:#b12931}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#15151e;--card:#22222e;--fg:#f5f4ff;--mute:#b9b8cb;--line:#393948;--btn:#353544;--ok:#75e4ac;--bad:#ff969b}
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,-apple-system,sans-serif}
-main{max-width:560px;margin:0 auto;padding:20px 16px 40px}
-h1{font-size:20px;margin:0 0 4px}
-h2{font-size:15px;margin:0 0 10px}
-#status{color:var(--mute);font-size:13px;min-height:1.4em;margin-bottom:16px}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.35 system-ui,sans-serif;accent-color:var(--fg);overflow-wrap:anywhere}
+main{max-width:560px;margin:auto;padding:0 max(12px,env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
+header{position:sticky;top:0;z-index:1;background:var(--bg);padding:calc(14px + env(safe-area-inset-top)) 3px 14px;display:flex;align-items:center;gap:12px}
+header img{border-radius:13px}
+h1,h2{margin:0;letter-spacing:-.03em;font-size:18px}
+h1{font-size:25px}
+#status,label{color:var(--mute);font-size:14px}
+#status{max-height:22vh;overflow:auto}
 #status.ok{color:var(--ok)}#status.bad{color:var(--bad)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
-.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
-.head h2{margin:0}
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
-button,select,input[type=text]{font:inherit;border:1px solid var(--line);background:var(--btn);color:var(--fg);border-radius:8px;padding:8px 14px}
-button{cursor:pointer}button:active{transform:translateY(1px)}button:disabled{opacity:.5}
-.link{background:none;border:none;color:var(--mute);padding:4px 6px;font-size:13px}
-input[type=color]{width:44px;height:36px;border:1px solid var(--line);border-radius:8px;background:none;padding:2px}
-input[type=range]{flex:1;min-width:120px}
-.swatch{width:28px;height:28px;padding:0;border-radius:50%}
-label{color:var(--mute);font-size:13px}
-.pick label{display:inline-flex;gap:4px;align-items:center;color:var(--fg);font-size:14px;margin-right:6px}
-.preset-light{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 0;border-top:1px solid var(--line)}
-.preset-light .n{min-width:110px;font-size:14px}
-.preset-light input[type=range]{min-width:80px}
+#status.ok:before{content:"✓ "}#status.bad:before{content:"⚠ "}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:10px 14px;margin-bottom:10px}
+.head,.row,.preset-light,.pick label{display:flex;gap:6px;align-items:center}
+.head{justify-content:space-between}
+.row,.preset-light{flex-wrap:wrap;margin:6px 0}
+button,select,input{font:inherit;color:inherit;min-height:44px;margin:0;min-width:44px;max-width:100%;cursor:pointer}
+button,select,input[type=text]{border:0;background:var(--btn);border-radius:10px;padding:6px 12px}
+button{font-weight:600;font-size:15px}
+button:active{transform:translateY(1px)}button:disabled,input:disabled,select:disabled{opacity:.5}
+.link,.name{background:none;padding:0}
+.link{color:var(--mute)}
+.name{display:flex;align-items:center;gap:12px;font-size:18px;text-align:left;flex:1;letter-spacing:-.02em}
+.name:before{content:"";width:7px;height:7px;flex:none;border:solid var(--mute);border-width:0 2px 2px 0;transform:rotate(-45deg)}
+.name[aria-expanded=true]:before{transform:rotate(45deg)}
+[data-op=power]{width:58px}
+[data-v=on],.save{background:var(--fg);color:var(--card)}
+.pick{column-gap:16px;row-gap:0;border-top:1px solid var(--line);padding-top:4px}
+.pick label{min-height:44px;min-width:44px;cursor:pointer;color:inherit}
+input[type=checkbox]{min-width:20px;min-height:20px}
+.palette{justify-content:space-between;gap:0}
+input[type=color]{width:44px;border:0;border-radius:50%;background:conic-gradient(red,gold,lime,turquoise,blue,magenta,red);padding:5px;overflow:hidden}
+input[type=color]::-webkit-color-swatch-wrapper{padding:0}
+input[type=color]::-webkit-color-swatch{border:2px solid var(--card);border-radius:50%}
+.swatch{width:44px;border-radius:50%;padding:0;border:5px solid var(--card);box-shadow:inset 0 0 0 1px #0002}
+input[type=range],input[type=text],.modes button,#preset-buttons button,.preset-light .n{flex:1}
+.modes button{padding-inline:4px}
+input[type=text]{cursor:text}
+output{min-width:44px;text-align:right;font-size:14px;font-variant-numeric:tabular-nums}
+#editor .card{border-width:1px 0 0;border-radius:0;padding:6px 0}
+.preset-light{border-top:1px solid var(--line);padding-top:6px}
+.preset-light .n{min-width:40%;font-size:15px}
+.preset-light input[type=range]{min-width:90px}
 .hidden{display:none}
 </style>
 </head>
 <body>
 <main>
-<h1>Lights</h1>
-<div id="status">Loading…</div>
+<header>
+<img src="/static/icon.svg" width="50" height="50" alt="">
+<div><h1>Lights</h1><div id="status" role="status">Loading…</div></div>
+</header>
 <section class="card hidden" id="presets">
 <div class="head"><h2>Presets</h2><button class="link" id="edit">Edit</button></div>
 <div class="row" id="preset-buttons"></div>
@@ -193,11 +254,14 @@ label{color:var(--mute);font-size:13px}
 </main>
 <template id="card">
 <section class="card">
-<div class="head"><h2 class="name"></h2></div>
-<div class="row pick hidden"></div>
-<div class="row">
+<div class="head">
+<button class="name" aria-expanded="true"></button>
 <button data-op="power" data-v="on">On</button>
 <button data-op="power" data-v="off">Off</button>
+</div>
+<div class="controls">
+<div class="row pick hidden"></div>
+<div class="row palette">
 <input type="color" value="#ffffff" aria-label="Colour">
 <button class="swatch" data-op="color" data-v="#ff0000" style="background:#ff0000" title="Red"></button>
 <button class="swatch" data-op="color" data-v="#00ff00" style="background:#00ff00" title="Green"></button>
@@ -205,11 +269,12 @@ label{color:var(--mute);font-size:13px}
 <button class="swatch" data-op="color" data-v="#ffa94d" style="background:#ffa94d" title="Warm white"></button>
 <button class="swatch" data-op="color" data-v="#ffffff" style="background:#ffffff" title="White"></button>
 </div>
-<div class="row"><label>Brightness</label><input type="range" min="0" max="100" value="100" aria-label="Brightness"></div>
+<div class="row"><label>Brightness</label><input type="range" min="0" max="100" value="100" aria-label="Brightness"><output>100%</output></div>
 <div class="row modes">
 <button data-op="mode" data-v="rainbow">Rainbow</button>
 <button data-op="mode" data-v="pulse">Pulse</button>
 <button data-op="mode" data-v="strobe">Strobe</button>
+</div>
 </div>
 </section>
 </template>
@@ -219,7 +284,7 @@ const statusEl=$('#status');
 let LIGHTS=[],PRESETS=[];
 function show(text,cls){statusEl.textContent=text;statusEl.className=cls||''}
 async function post(path,body,lock){
-  const buttons=lock?lock.querySelectorAll('button'):[];buttons.forEach(b=>b.disabled=true);
+  const fields=lock.querySelectorAll('button,input,select');fields.forEach(b=>b.disabled=true);
   show('Sending…');
   try{
     const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -227,11 +292,20 @@ async function post(path,body,lock){
     show(j.text||j.error||'Unexpected response',j.ok?'ok':'bad');
     return j;
   }catch(e){show('Request failed: '+e,'bad')}
-  finally{buttons.forEach(b=>b.disabled=false)}
+  finally{fields.forEach(b=>b.disabled=false)}
 }
 function addCard(name,target,modes){
   const card=$('#card').content.firstElementChild.cloneNode(true);
-  card.querySelector('.name').textContent=name;
+  // Keep power available even when the other controls are folded.
+  const toggle=card.querySelector('.name'),controls=card.querySelector('.controls');
+  toggle.textContent=name;
+  card.setAttribute('aria-label',name);
+  function expand(open){
+    toggle.setAttribute('aria-expanded',String(open));
+    controls.hidden=!open;
+  }
+  expand(target===null||LIGHTS.length===1);
+  toggle.onclick=()=>expand(controls.hidden);
   let devices=()=>({device:target});
   if(target===null){
     const pick=card.querySelector('.pick');pick.classList.remove('hidden');
@@ -243,7 +317,9 @@ function addCard(name,target,modes){
   const send=(op,v)=>{const d=devices(op);if(d.devices&&!d.devices.length){show('Pick at least one light','bad');return}post('/api/set',{...d,operation:op,value:v},card)};
   card.querySelectorAll('button[data-op]').forEach(b=>b.onclick=()=>send(b.dataset.op,b.dataset.v));
   card.querySelector('input[type=color]').onchange=e=>send('color',e.target.value);
-  card.querySelector('input[type=range]').onchange=e=>send('brightness',e.target.value);
+  const slider=card.querySelector('input[type=range]');
+  slider.oninput=()=>card.querySelector('output').value=slider.value+'%';
+  slider.onchange=e=>send('brightness',e.target.value);
   $('#list').append(card);
 }
 function renderPresets(){
@@ -259,12 +335,12 @@ function presetForm(p){
   box.append(el('div',{className:'row'},name,del));
   LIGHTS.forEach(l=>{
     const s=p.lights[l.name]||null;
-    const kind=el('select',{});
+    const kind=el('select',{ariaLabel:l.name+' action'});
     [['skip','Leave as is'],['off','Off'],['color','Colour']].concat(l.modes?[['mode','Mode']]:[]).forEach(([v,t])=>kind.append(el('option',{value:v,textContent:t})));
     kind.value=!s?'skip':s.power==='off'?'off':s.mode?'mode':'color';
-    const color=el('input',{type:'color',value:(s&&s.color)||'#ffa94d'});
+    const color=el('input',{type:'color',ariaLabel:l.name+' colour',value:(s&&s.color)||'#ffa94d'});
     const bright=el('input',{type:'range',min:0,max:100,value:(s&&s.brightness!=null)?s.brightness:100,title:'Brightness'});
-    const mode=el('select',{});['rainbow','pulse','strobe'].forEach(m=>mode.append(el('option',{value:m,textContent:m})));
+    const mode=el('select',{ariaLabel:l.name+' mode'});['rainbow','pulse','strobe'].forEach(m=>mode.append(el('option',{value:m,textContent:m})));
     if(s&&s.mode)mode.value=s.mode;
     const sync=()=>{color.classList.toggle('hidden',kind.value!=='color');bright.classList.toggle('hidden',kind.value!=='color');mode.classList.toggle('hidden',kind.value!=='mode')};
     kind.onchange=sync;sync();
@@ -279,7 +355,7 @@ function openEditor(){
   const ed=$('#editor');ed.replaceChildren();
   const forms=el('div');PRESETS.forEach(p=>forms.append(presetForm(p)));
   const add=el('button',{textContent:'Add preset',onclick:()=>forms.append(presetForm({name:'',lights:{}}))});
-  const save=el('button',{textContent:'Save',onclick:async()=>{
+  const save=el('button',{className:'save',textContent:'Save',onclick:async()=>{
     const j=await post('/api/presets',[...forms.children].map(f=>f.read()),ed);
     if(j&&j.ok){PRESETS=j.presets;renderPresets();closeEditor()}
   }});

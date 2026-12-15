@@ -63,6 +63,34 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"text/html", head)
         self.assertIn(b"<title>Lights</title>", body)
+        self.assertIn(b"/manifest.webmanifest", body)
+        self.assertNotIn(b"Cache-Control", head)
+
+    async def test_home_screen_assets(self):
+        status, head, body = await self.request("GET", "/manifest.webmanifest")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Content-Type: application/manifest+json", head)
+        self.assertIn(b"max-age=86400", head)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertTrue(any("maskable" in icon.get("purpose", "") for icon in manifest["icons"]))
+        for size in (180, 192, 512):
+            with self.subTest(size=size):
+                status, head, body = await self.request("GET", f"/static/icon-{size}.png")
+                self.assertEqual(status, 200)
+                self.assertIn(b"Content-Type: image/png", head)
+                self.assertIn(b"max-age=86400", head)
+                self.assertTrue(body.startswith(b"\x89PNG"))
+                self.assertEqual(body[16:24], size.to_bytes(4, "big") * 2)
+        status, head, body = await self.request("GET", "/static/icon.svg")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Content-Type: image/svg+xml", head)
+        self.assertIn(b"<svg", body)
+
+    async def test_unknown_static_files_are_private(self):
+        for path in ("/static/missing.png", "/static/../web.py"):
+            status, _, _ = await self.request("GET", path)
+            self.assertEqual(status, 404)
 
     async def test_list_hides_addresses(self):
         status, _, body = await self.request("GET", "/api/lights")

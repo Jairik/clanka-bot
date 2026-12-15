@@ -174,7 +174,8 @@ overwrites it. Change it any of these ways:
   plays it).
 
 The edit applies to the next debrief; nothing restarts. To use another skill,
-set `alarm config debrief_skill NAME`. The prompt never includes alarm labels:
+set `alarm config debrief_skill NAME` (any skill under `~/.hermes/skills`; for
+example your own `daily-spoken-briefing`). The prompt never includes alarm labels:
 any tailnet peer can write a label, and the debrief turn has tools.
 
 When you stop the alarm, the debrief is spoken exactly once:
@@ -239,6 +240,13 @@ alarm config lights_after keep
 Hermes maps "wake me at 7 with a 20-minute sunrise and pulsing lights" to
 `sunrise_minutes=20` and `lights="pulse"`. Timers can have a ring scene but
 cannot have a sunrise (sunrise is clock-alarm only).
+
+The plugin also seeds the **`wake-routines`** Hermes skill
+(`skills/wake-routines/SKILL.md`, installed once into
+`~/.hermes/skills/productivity/`). It tells Hermes how the alarm, lights and
+day-brief tools fit together: which fields to set for sunrises, ring scenes and
+bedtime routines, what the daemon restores on its own, and never to script its
+own light ramps or timers. Edit it in Hermes like any other skill.
 
 ## Settings
 

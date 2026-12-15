@@ -43,12 +43,7 @@ DBUS_MOUNT="/run/dbus/system_bus_socket"
 # Soloist is out of scope for #241's cap_drop/pids_limit block, but its existing
 # no-new-privileges is still a documented convention and is enforced here.
 # Host networking is not a Linux capability, and it runs as the host UID.
-#
-# Firecrawl's RabbitMQ and Postgres images start as root to chown their data
-# directory and then setuid/setgid to the service user, so cap_drop ALL makes
-# first boot fail. They still set no-new-privileges; redis, api and playwright
-# tolerate the full hardened block.
-NNP_ONLY_SERVICES="soloist firecrawl-rabbitmq firecrawl-postgres"
+NNP_ONLY_SERVICES="soloist"
 # The one full exception: nginx's root master needs CAP_CHOWN to chown
 # /var/cache/nginx and CAP_SETUID/CAP_SETGID to drop workers to uid 101, so
 # cap_drop: ALL makes it exit. A new service must join a list on purpose.
@@ -540,7 +535,7 @@ check_assistant_search_dependency() {
 # Firecrawl backs web_extract, which is optional at runtime: core must start
 # and serve the Fast path, timers and Webapp even when the extract stack is
 # down. It is also private to the core-extract link, so no host port may expose
-# it. Redis/rabbitmq/postgres must never leave extract-backend either.
+# it. Redis must never leave extract-backend either.
 check_firecrawl_isolation() {
 	local svc block dep nets port_count
 	while IFS= read -r svc; do
@@ -554,10 +549,8 @@ check_firecrawl_isolation() {
 		if [[ "$port_count" -ne 0 ]]; then
 			fail "$svc: must publish no host ports; Firecrawl is reached only on core-extract/extract-backend"
 		fi
-		# Firecrawl parses untrusted pages. rabbitmq and postgres are NNP_ONLY
-		# (their entrypoints need root to chown), so check_privileges does not
-		# cover them; these host escapes are refused for every firecrawl-*
-		# service here instead. network_mode: host would bypass every network
+		# Firecrawl parses untrusted pages, so these host escapes are refused
+		# for every firecrawl-* service here as well as in check_privileges. network_mode: host would bypass every network
 		# rule above while exposing the unauthenticated API on the LAN.
 		for key in privileged cap_add network_mode pid ipc userns_mode devices volumes_from; do
 			if [[ "$(key_count "$key" "$block")" -ne 0 ]]; then
@@ -565,10 +558,10 @@ check_firecrawl_isolation() {
 			fi
 		done
 		case "$svc" in
-		firecrawl-redis | firecrawl-rabbitmq | firecrawl-postgres)
+		firecrawl-redis)
 			nets="$(network_names "$block")"
 			if [[ "$nets" != "extract-backend" ]]; then
-				fail "$svc: must join only extract-backend; the queue and database never touch core-extract or an egress bridge"
+				fail "$svc: must join only extract-backend; the cache never touches core-extract or an egress bridge"
 			fi
 			;;
 		esac

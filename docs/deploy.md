@@ -1113,23 +1113,21 @@ without the other.
       with `docker compose logs web-search` and
       `docker compose exec web-search wget -qO- http://127.0.0.1:8080/healthz`.
       See `searxng/README.md` for the pinned image and the settings rationale.
-- [ ] Firecrawl (`firecrawl-api`, `-playwright`, `-redis`, `-rabbitmq`,
-      `-postgres`) backs `web_extract` only (ADR-0010). Compose publishes no
-      host port: core reaches the API on the internal `core-extract` link, the
-      queue/database stay on `extract-backend`, and only the API and Playwright
-      join `extract-egress` for page fetches. `core` does not `depends_on` any
-      Firecrawl service, so an unhealthy extract stack never blocks startup or
-      voice. Set `FIRECRAWL_POSTGRES_PASSWORD` to 32+ random characters in the
-      private `.env` (`openssl rand -hex 32`); without it Compose falls back to
-      a non-secret internal value that is fine for local runs but not for the
-      Pi. The API image is pinned to release `v2.11.162`; Playwright and
-      NUQ-Postgres have no release tags upstream and are pinned by their newest
-      multi-arch sha tag and digest in `firecrawl/Dockerfile.*`. Troubleshoot
+- [ ] Firecrawl (`firecrawl-api`, `-playwright`, `-redis`) backs
+      `web_extract` only (ADR-0010). Compose publishes no host port: core
+      reaches the API on the internal `core-extract` link, redis stays on
+      `extract-backend`, and only the API and Playwright join `extract-egress`
+      for page fetches. `core` does not `depends_on` any Firecrawl service, so
+      an unhealthy extract stack never blocks startup or voice. The API image
+      runs only the API process (no harness, queue workers, RabbitMQ or
+      Postgres), so only single-URL scrape works and no secret is needed.
+      The API image is pinned to release `v2.11.162`; Playwright has no
+      release tags upstream and is pinned by its newest multi-arch sha tag and
+      digest in `firecrawl/Dockerfile.playwright`. Troubleshoot
       with `docker compose logs firecrawl-api` and
       `docker compose exec firecrawl-api curl -fsS http://127.0.0.1:3002/`.
-      Budget about 5 GiB of container memory limits (3 GiB for the API's five
-      Node processes, 1 GiB for Playwright); a 4 GB Pi is too small once the
-      rest of the stack runs. The bare Pi install publishes the API as
+      Budget about 2.25 GiB of container memory limits (1 GiB each for the API
+      and Playwright); the stack sits near 0.6 GB resident. The bare Pi install publishes the API as
       `127.0.0.1:3002` in the local `docker-compose.override.yml` and sets
       `FIRECRAWL_API_URL` in `HERMES_HOME/.env`.
 - [ ] `web.fetch` makes direct public HTTP(S) connections from `assistant`:
@@ -1256,7 +1254,7 @@ touching the running stack.
 Every service is built locally from its build context, even when it wraps an
 upstream image (the official openWakeWord image is the base of
 `clanka/wakeword`, the pinned official SearXNG image is the base of
-`clanka/web-search`, and the pinned Firecrawl, Redis and RabbitMQ images are
+`clanka/web-search`, and the pinned Firecrawl, Playwright and Redis images are
 the bases of the `clanka/firecrawl-*` services, not used as separately tagged
 upstream images). That is what gives every service the SHA tag that rollback
 needs. `make check` also
@@ -1300,10 +1298,7 @@ layer of its own.
 
 `assistant`, `embed`, `wakeword`, `stt`, `tts`, `web-search`, `firecrawl-api`,
 `firecrawl-playwright` and `firecrawl-redis` run with
-`no-new-privileges:true`, `cap_drop: [ALL]` and `pids_limit: 256`.
-`firecrawl-rabbitmq` and `firecrawl-postgres` start as root to chown their data
-directory and then drop privileges, so they set `no-new-privileges` and
-`pids_limit` but not `cap_drop: ALL`. None of them
+`no-new-privileges:true`, `cap_drop: [ALL]` and `pids_limit: 256`. None of them
 binds a privileged port, mounts a device, or needs a setuid helper, so Docker's
 default capability set buys nothing. `scripts/check-compose.sh` (run by
 `make check`) enforces the exact block rather than the presence of a word: it

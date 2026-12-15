@@ -456,11 +456,16 @@ services:
 
   # Self-hosted Firecrawl v2.11.162. It backs web_extract only (ADR-0010);
   # web_search stays on SearXNG, so SEARXNG_ENDPOINT is deliberately unset
-  # here. The API is the one service on the internal core-extract link; the
-  # queue/database backends sit on a separate internal bridge, and only the
-  # API and Playwright join the egress bridge that fetches pages. Compose
-  # publishes no host port: the Pi's local override publishes 127.0.0.1:3002
-  # for the bare Hermes install, the same way web-search publishes :8888.
+  # here. The API is the one service on the internal core-extract link; Redis
+  # sits on a separate internal bridge, and only the API and Playwright join
+  # the egress bridge that fetches pages. Compose publishes no host port: the
+  # Pi's local override publishes 127.0.0.1:3002 for the bare Hermes install,
+  # the same way web-search publishes :8888.
+  #
+  # The image runs only the API process (Dockerfile.api): single-URL /scrape
+  # runs inline, so upstream's harness, NUQ queue workers, RabbitMQ and
+  # Postgres are not deployed. Crawl, batch-scrape, extract and other queued
+  # endpoints are unavailable by design.
   firecrawl-api:
     build:
       context: ./firecrawl
@@ -473,62 +478,57 @@ services:
     cap_drop:
       - ALL
     pids_limit: 256
-    # Pi-sized: one queue worker (NUQ_WORKER_COUNT) and one Playwright page.
-    # The API image's Node processes sit near 1.7 GiB after a few scrapes, so
-    # this needs real headroom. memswap_limit equal to mem_limit disables swap,
-    # so a runaway scrape is OOM-killed instead of thrashing the SD card.
-    mem_limit: 3g
-    memswap_limit: 3g
+    # The single API process idles near 230 MB and peaked under 300 MB on
+    # large Wikipedia pages. memswap_limit equal to mem_limit disables swap,
+    # so a runaway scrape is OOM-killed (and restarted) instead of thrashing
+    # the SD card.
+    mem_limit: 1g
+    memswap_limit: 1g
     ulimits:
       nofile:
         soft: 65535
         hard: 65535
     networks: [core-extract, extract-backend, extract-egress]
+    # Rotate the json-file log so a chatty container cannot fill the SD card.
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
     environment:
       HOST: "0.0.0.0"
       PORT: "3002"
-      EXTRACT_WORKER_PORT: "3004"
-      WORKER_PORT: "3005"
       ENV: "local"
       # Self-hosted mode: no API key and no hosted auth or telemetry.
       USE_DB_AUTHENTICATION: "false"
-      POSTGRES_USER: "postgres"
-      # The non-secret default keeps plain `docker compose build/up` working
-      # without a .env; the Pi overrides it with a private random value.
-      POSTGRES_PASSWORD: ${FIRECRAWL_POSTGRES_PASSWORD:-clanka-firecrawl-internal}
-      # The upstream image initializes this database name and expects it.
-      POSTGRES_DB: "postgres"
-      POSTGRES_HOST: "firecrawl-postgres"
-      POSTGRES_PORT: "5432"
       REDIS_URL: "redis://firecrawl-redis:6379"
       REDIS_RATE_LIMIT_URL: "redis://firecrawl-redis:6379"
       PLAYWRIGHT_MICROSERVICE_URL: "http://firecrawl-playwright:3000/scrape"
-      NUQ_RABBITMQ_URL: "amqp://firecrawl-rabbitmq:5672"
-      HARNESS_STARTUP_TIMEOUT_MS: "60000"
-      # Upstream defaults to 5 NUQ workers; that many Node processes do not
-      # fit a 1g container (and OOM-kill the harness on boot).
-      NUQ_WORKER_COUNT: ${FIRECRAWL_NUQ_WORKERS:-1}
-      # Skip the deep-research/llms.txt queue worker and the /extract worker
-      # (Dockerfile.api patch): ~800 MB on the Pi for LLM features unused here.
-      FIRECRAWL_LLM_WORKERS: "false"
+      # The bundled Go HTML-to-markdown library (arm64 build ships in the
+      # image) is ~2x faster than the JS default and its output is cleaner.
+      USE_GO_MARKDOWN_PARSER: "true"
+      # A smaller V8 young generation and fewer glibc arenas cut ~20 MB idle
+      # and ~40 MB after scrapes. No old-space cap: a 256 MB cap OOM'd on a
+      # large page.
+      NODE_OPTIONS: "--max-semi-space-size=4"
+      MALLOC_ARENA_MAX: "2"
+      # Upstream defaults to debug (about 20 lines per scrape).
+      LOGGING_LEVEL: ${FIRECRAWL_LOGGING_LEVEL:-warn}
       TZ: ${TZ:-UTC}
     depends_on:
       firecrawl-redis:
-        condition: service_started
+        condition: service_healthy
       firecrawl-playwright:
         condition: service_started
-      firecrawl-postgres:
-        condition: service_healthy
-      firecrawl-rabbitmq:
-        condition: service_healthy
     healthcheck:
       # Upstream exposes no /health route; `/` answers 200 once the API
-      # process listens and the harness has wired redis, RabbitMQ and Postgres.
+      # process listens. If the process dies the container exits and
+      # restart: unless-stopped brings it back.
       test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3002/"]
       interval: 15s
       timeout: 5s
       retries: 6
-      start_period: 60s
+      start_period: 30s
 
   # The browser backend that renders the pages API extraction fetches. It is
   # read-only, drops every capability and writes only its tmpfs, mirroring the
@@ -548,10 +548,18 @@ services:
     mem_limit: 1g
     memswap_limit: 1g
     read_only: true
+    # tmpfs pages count against mem_limit once cgroups are on; one page at a
+    # time uses ~25 MB of these.
     tmpfs:
-      - /tmp:mode=1777,size=256m
-      - /tmp/.cache:noexec,nosuid,size=512m
+      - /tmp:mode=1777,size=128m
+      - /tmp/.cache:noexec,nosuid,size=256m
     networks: [extract-backend, extract-egress]
+    # Rotate the json-file log so a chatty container cannot fill the SD card.
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
     environment:
       PORT: "3000"
       # Text extraction does not need images or video.
@@ -559,15 +567,20 @@ services:
       MAX_CONCURRENT_PAGES: ${FIRECRAWL_MAX_CONCURRENT_PAGES:-1}
       HOME: /tmp
       TZ: ${TZ:-UTC}
+    # The image's `pnpm start` only runs this; skipping the pnpm wrapper
+    # process saves ~50 MB.
+    command: ["node", "dist/api.js"]
     healthcheck:
+      # /health opens a browser context and page, so poll it once a minute
+      # rather than every 15 s.
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 15s
-      timeout: 5s
-      retries: 6
+      interval: 60s
+      timeout: 10s
+      retries: 3
       start_period: 30s
 
-  # Ephemeral queue cache. Persistence is off: a restart loses only queued
-  # scrape jobs, never agent state.
+  # Ephemeral cache for the API (BullMQ metadata, short-TTL keys). Persistence
+  # is off: a restart loses nothing durable.
   firecrawl-redis:
     build:
       context: ./firecrawl
@@ -586,66 +599,19 @@ services:
     tmpfs:
       - /data:mode=1777,size=64m
     networks: [extract-backend]
-    command: ["redis-server", "--bind", "0.0.0.0", "--save", "", "--appendonly", "no"]
+    # Rotate the json-file log so a chatty container cannot fill the SD card.
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    command: ["redis-server", "--bind", "0.0.0.0", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 15s
       timeout: 3s
       retries: 6
       start_period: 10s
-
-  # The queue broker. NNP_ONLY: the image entrypoint starts as root to chown
-  # its mnesia directory and then drops to the rabbitmq user, so cap_drop ALL
-  # would break first boot.
-  firecrawl-rabbitmq:
-    build:
-      context: ./firecrawl
-      dockerfile: Dockerfile.rabbitmq
-    image: clanka/firecrawl-rabbitmq:${CLANKA_TAG_FIRECRAWL_RABBITMQ:-${GIT_SHA:-dev}}
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 256
-    mem_limit: 512m
-    memswap_limit: 512m
-    tmpfs:
-      - /var/lib/rabbitmq:mode=1777,size=256m
-    networks: [extract-backend]
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
-      interval: 15s
-      timeout: 10s
-      retries: 6
-      start_period: 40s
-
-  # The NUQ job store. The upstream entrypoint needs root to chown its data
-  # directory and drop to postgres, so this is NNP_ONLY rather than cap_drop
-  # ALL. The named volume is the only durable Firecrawl state.
-  firecrawl-postgres:
-    build:
-      context: ./firecrawl
-      dockerfile: Dockerfile.postgres
-    image: clanka/firecrawl-postgres:${CLANKA_TAG_FIRECRAWL_POSTGRES:-${GIT_SHA:-dev}}
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 256
-    mem_limit: 512m
-    memswap_limit: 512m
-    networks: [extract-backend]
-    environment:
-      POSTGRES_USER: "postgres"
-      POSTGRES_PASSWORD: ${FIRECRAWL_POSTGRES_PASSWORD:-clanka-firecrawl-internal}
-      POSTGRES_DB: "postgres"
-      TZ: ${TZ:-UTC}
-    volumes:
-      - firecrawl-postgres-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "postgres"]
-      interval: 15s
-      timeout: 5s
-      retries: 6
-      start_period: 20s
 
   # Hermes Agent v1.0.0, the persistent core (ADR-0009). One gateway serves the
   # API (:8642) and the stock Webapp (:9120); both host publications are
@@ -1012,9 +978,6 @@ networks:
     internal: true
 
 volumes:
-  # Firecrawl's NUQ job store. The only durable Firecrawl state; redis and
-  # rabbitmq are deliberately ephemeral.
-  firecrawl-postgres-data:
   voice-state:
   # Hermes core state (ADR-0009): state.db, sessions, memories, skills, cron and
   # the seeded config/.env. Only core mounts this; never run a second gateway

@@ -8,15 +8,20 @@ searxng` with `SEARXNG_URL`, and `web.extract_backend: firecrawl` with
 extract-only and neither backend can fall through to Exa, Parallel, Firecrawl
 cloud or Keenable.
 
-Firecrawl runs as five `firecrawl-*` Compose services: the API (the only one
+Firecrawl runs as three `firecrawl-*` Compose services: the API (the only one
 core can reach, over the internal `core-extract` link), Playwright for page
-rendering, and redis, RabbitMQ and NUQ-Postgres on the internal
-`extract-backend` bridge. Only the API and Playwright join `extract-egress`.
+rendering, and redis on the internal `extract-backend` bridge. Only the API
+and Playwright join `extract-egress`. (Amended 2026-12-14: the API image runs
+`dist/src/index.js` directly instead of upstream's harness. Single-URL
+`/scrape` runs inline (`skipNuq`), so the NUQ queue workers, RabbitMQ and
+NUQ-Postgres were dropped; queued endpoints such as crawl, batch-scrape and
+`/extract` are unavailable. `firecrawl/Dockerfile.api` fails the build if an
+upstream bump stops scraping inline. Measured on the Pi: ~2.6 GB of Firecrawl
+processes down to ~0.6 GB.)
 Compose publishes no host port; the bare Pi install publishes the API on
 `127.0.0.1:3002` through its local override, like SearXNG on `127.0.0.1:8888`.
-The API image is pinned to release `v2.11.162`; Playwright and NUQ-Postgres
-publish no release tags, so they are pinned by their newest multi-arch sha tag
-and digest.
+The API image is pinned to release `v2.11.162`; Playwright publishes no
+release tags, so it is pinned by its newest multi-arch sha tag and digest.
 
 `core` does not `depends_on` Firecrawl. Extraction is optional at runtime, the
 same way `web.search` is: an unhealthy stack fails the tool call, not the
@@ -40,22 +45,18 @@ gateway, voice or timers.
 
 ## Consequences
 
-- The Pi carries one more always-on stack (about 5 GiB of memory limits across
-  five services, mostly the API's several Node processes). Core stays healthy
+- The Pi carries one more always-on stack (about 2.25 GiB of memory limits
+  across three services; ~0.6 GB resident). Core stays healthy
   without it, but `scripts/deploy.sh` waits for every Compose service, so an
   unhealthy Firecrawl service fails a deploy. A 4 GB Pi is too small once voice
   and the other services are running.
-- `FIRECRAWL_POSTGRES_PASSWORD` should be a private random `.env` value on the
-  Pi; local runs fall back to a non-secret internal default. `POSTGRES_DB` must
-  remain `postgres` for the upstream image.
-- The durable Firecrawl state is one named volume (`firecrawl-postgres-data`).
-  Redis and RabbitMQ are intentionally ephemeral.
+- Firecrawl keeps no durable state and needs no secrets; redis is ephemeral.
 - The legacy Go `assistant/tools/web/` tool is untouched; this changes the
   Hermes core only.
-- The Playwright and NUQ-Postgres pins are newer upstream builds than the
-  `v2.11.162` API. A live scrape of a static page and a JavaScript-rendered page
-  through Playwright and the NUQ queue passed on this combination; re-run that
-  smoke whenever any of the three pins changes.
+- The Playwright pin is a newer upstream build than the `v2.11.162` API. A
+  live scrape of a static page and a JavaScript-rendered page through
+  Playwright passed on this combination; re-run that smoke whenever either pin
+  changes.
 - `firecrawl-api` parses untrusted pages and shares `core-extract` with core,
   so it can reach the core API on `:8642`. That API requires
   `CLANKA_CORE_API_KEY`, which `scripts/doctor.sh` fails the deploy without.

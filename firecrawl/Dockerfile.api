@@ -1,16 +1,43 @@
-# Firecrawl API, pinned to the v2.11.162 release image. The local one-line
-# wrapper keeps the repo convention that every service has a
+# Firecrawl API, pinned to the v2.11.162 release image. The local wrapper
+# keeps the repo convention that every service has a
 # clanka/firecrawl-api:<content-key> image for rollback. The upstream manifest
 # list publishes linux/amd64 and linux/arm64, so the Pi pulls its own layer set.
 FROM ghcr.io/firecrawl/firecrawl:2.11.162@sha256:1b223ef18d410f67615f32ccaa3dcedfc26af4286f096247bddca3b624545e63
 
-# The harness always starts `worker` (deep-research and llms.txt queues) and
-# `extract-worker` (/extract). Both serve LLM features clanka does not use and
-# cost ~400 MB each on the Pi. FIRECRAWL_LLM_WORKERS=false skips them; every
-# later use of the handles in harness.js is already optional. The grep fails
-# the build if an upstream bump changes these lines.
-RUN sed -i \
-      -e 's|^    const worker = execForward("worker",|    const worker = process.env.FIRECRAWL_LLM_WORKERS === "false" ? undefined : execForward("worker",|' \
-      -e 's|^    const extractWorker = execForward("extract-worker",|    const extractWorker = process.env.FIRECRAWL_LLM_WORKERS === "false" ? undefined : execForward("extract-worker",|' \
-      dist/src/harness.js \
- && test "$(grep -c 'FIRECRAWL_LLM_WORKERS === "false"' dist/src/harness.js)" = 2
+# Run only the API process, not harness.js. Clanka uses single-URL /scrape,
+# which both controllers run inline (skipNuq) without the NUQ queue, so the
+# harness's queue workers (~700 MB on the Pi), RabbitMQ and Postgres are not
+# needed. Running the API as PID 1's child also lets `restart: unless-stopped`
+# recover a crashed API; the harness never restarted its children. The greps
+# fail the build if an upstream bump stops scraping inline.
+RUN set -eu; \
+    for f in dist/src/controllers/v1/scrape.js dist/src/controllers/v2/scrape.js; do \
+      grep -Fq 'skipNuq: true,' "$f"; \
+      grep -Fq 'scrape_worker_1.processJobInternal)(job)' "$f"; \
+    done
+
+# Defer three modules that the API loads at startup but a markdown scrape never
+# calls: the billing SDK (unused without AUTUMN_SECRET_KEY), the
+# deterministic-JSON extractor (pulls in jsdom and the TypeScript compiler) and
+# the DuckDuckGo search parser (jsdom). Each eager require becomes a getter, so
+# call sites are unchanged. Saves ~170 MB RSS. The count checks fail the build
+# if an upstream bump changes these lines.
+RUN set -eu; \
+    sed -i 's|^const autumn_js_1 = require("autumn-js");$|const autumn_js_1 = { get Autumn() { return require("autumn-js").Autumn; } };|' \
+      dist/src/services/autumn/client.js; \
+    sed -i 's|^const extract_1 = require("../../../lib/deterministicJson/extract");$|const extract_1 = { get extractDeterministicJson() { return require("../../../lib/deterministicJson/extract").extractDeterministicJson; } };|' \
+      dist/src/scraper/scrapeURL/transformers/deterministicJson.js; \
+    sed -i 's|^const jsdom_1 = require("jsdom");$|const jsdom_1 = { get JSDOM() { return require("jsdom").JSDOM; } };|' \
+      dist/src/search/v2/ddgsearch.js; \
+    test "$(grep -c '^const autumn_js_1 = { get Autumn()' dist/src/services/autumn/client.js)" = 1; \
+    test "$(grep -c '^const extract_1 = { get extractDeterministicJson()' dist/src/scraper/scrapeURL/transformers/deterministicJson.js)" = 1; \
+    test "$(grep -c '^const jsdom_1 = { get JSDOM()' dist/src/search/v2/ddgsearch.js)" = 1; \
+    test "$(grep -c 'autumn_js_1\.' dist/src/services/autumn/client.js)" = 1; \
+    test "$(grep -c 'extract_1\.' dist/src/scraper/scrapeURL/transformers/deterministicJson.js)" = 1; \
+    test "$(grep -c 'jsdom_1\.' dist/src/search/v2/ddgsearch.js)" = 1; \
+    node --check dist/src/services/autumn/client.js; \
+    node --check dist/src/scraper/scrapeURL/transformers/deterministicJson.js; \
+    node --check dist/src/search/v2/ddgsearch.js
+
+ENV NUQ_POD_NAME=api
+CMD ["node", "dist/src/index.js"]

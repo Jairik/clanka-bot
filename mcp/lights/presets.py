@@ -95,20 +95,21 @@ class PresetStore:
 def steps(setting: dict) -> list[tuple[str, str]]:
     if setting.get("power") == "off":
         return [("power", "off")]
+    # The service switches a light on before a mode or colour.
     if "mode" in setting:
-        return [("power", "on"), ("mode", setting["mode"])]
+        return [("mode", setting["mode"])]
     # Colour before brightness: HappyLighting brightness scales the last colour.
-    return [("power", "on"), ("color", setting["color"]), ("brightness", str(setting["brightness"]))]
+    return [("color", setting["color"]), ("brightness", str(setting["brightness"]))]
 
 
 async def apply(service: LightService, preset: dict) -> tuple[bool, str]:
-    async def one(light: str, setting: dict) -> Optional[str]:
+    async def one(light: str, setting: dict) -> Optional[tuple[str, str]]:
         try:
             chosen = select(light, service.devices)
             for operation, value in steps(setting):
                 await service.apply_to(chosen, operation, value)
         except LightsError as exc:
-            return f"{light}: {exc}"
+            return light, str(exc)
         return None
 
     items = list(preset["lights"].items())
@@ -116,4 +117,12 @@ async def apply(service: LightService, preset: dict) -> tuple[bool, str]:
     if not failures:
         return True, f"Preset {preset['name']} sent."
     done = len(items) - len(failures)
-    return False, f"Preset {preset['name']}: {done} of {len(items)} lights; " + "; ".join(failures)
+    queued = set(service.pending_names())
+    retrying = [light for light, _ in failures if light in queued]
+    failed = [f"{light}: {why}" for light, why in failures if light not in queued]
+    parts = [f"Preset {preset['name']}: {done} of {len(items)} lights."]
+    if retrying:
+        parts.append(f"Retrying {', '.join(retrying)}.")
+    if failed:
+        parts.append("; ".join(failed) + ".")
+    return False, " ".join(parts)

@@ -552,8 +552,27 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await brightness, "Light command sent.")
         self.assertEqual(
             [data.hex() for _, data in client.writes],
-            ["56ff000000f0aa", "5680000000f0aa"],
+            ["cc2333", "56ff000000f0aa", "5680000000f0aa"],
         )
+
+    async def test_color_and_mode_switch_the_light_on_first(self):
+        factory = ClientFactory()
+        service = LightService(
+            parse_devices(
+                json.dumps([{"address": "AA:BB:CC:DD:EE:FF", "name": "Desk", "protocol": "happy"}])
+            ),
+            BleSessions(client_factory=factory),
+        )
+        await service.apply("Desk", "color", "#ff0000")
+        await service.apply("Desk", "brightness", "50")
+        await service.apply("Desk", "mode", "pulse")
+        power_on = protocol.encode("happy", "power", "on", "")
+        writes = [data for c in factory.clients for _, data in c.writes]
+        self.assertEqual(writes[0], power_on)
+        self.assertEqual(writes[1], protocol.encode("happy", "color", "#ff0000", ""))
+        # Brightness is not preceded by a power-on; the mode is.
+        self.assertEqual(writes[3], power_on)
+        self.assertEqual(len(writes), 5)
 
 
 class McpSurfaceTests(unittest.IsolatedAsyncioTestCase):

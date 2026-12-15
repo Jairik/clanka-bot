@@ -56,6 +56,7 @@ def snapshot(service: LightService, store: PresetStore) -> dict:
                 "name": d.name,
                 "modes": d.protocol != openrgb.PROTOCOL_NAME,
                 "retrying": d.name in service.pending_names(),
+                "link": service.link(d),
             }
             for d in service.devices
         ],
@@ -188,11 +189,11 @@ PAGE = """<!doctype html>
 <link rel="apple-touch-icon" sizes="180x180" href="/static/icon-180.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Lights">
+<meta name="apple-mobile-web-app-title" content="lights n' shii">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f4f8">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#15151e">
 <meta name="color-scheme" content="light dark">
-<title>Lights</title>
+<title>lights n' shii</title>
 <style>
 /* Keep the page chrome quiet around the colour controls. */
 :root{--bg:#f4f4f8;--card:#fff;--fg:#222135;--mute:#606077;--line:#dfdfe8;--btn:#eeeef5;--ok:#137048;--bad:#b12931}
@@ -207,7 +208,9 @@ header img{border-radius:13px}
 h1,h2{margin:0;letter-spacing:-.03em;font-size:18px}
 h1{font-size:25px}
 #status,label{color:var(--mute);font-size:14px}
-#status{max-height:22vh;overflow:auto}
+#status{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+#status.open{white-space:normal}
+header>div{min-width:0;flex:1}
 #status.ok{color:var(--ok)}#status.bad{color:var(--bad)}
 #status.ok:before{content:"✓ "}#status.bad:before{content:"⚠ "}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:10px 14px;margin-bottom:10px}
@@ -219,7 +222,13 @@ button,select,input[type=text]{border:0;background:var(--btn);border-radius:10px
 button{font-weight:600;font-size:15px}
 button:active{transform:translateY(1px)}button:disabled,input:disabled,select:disabled{opacity:.5}
 .link,.name{background:none;padding:0}
-.retry{font-size:12px;font-weight:500;color:var(--bad);letter-spacing:0}
+.link-state{flex:none;width:16px;height:16px;display:inline-grid;place-items:center;font-size:15px;font-weight:700;line-height:1}
+.link-state.ok{color:var(--ok)}.link-state.ok:after{content:"✓"}
+.link-state.offline{color:var(--mute)}.link-state.offline:after{content:"○"}
+.link-state.busy{border:2px solid var(--line);border-top-color:var(--fg);border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.link-state.busy{animation-duration:2.4s}}
+@media (max-width:640px){header{position:static}}
 .link{color:var(--mute)}
 .name{display:flex;align-items:center;gap:12px;font-size:18px;text-align:left;flex:1;letter-spacing:-.02em}
 .name:before{content:"";width:7px;height:7px;flex:none;border:solid var(--mute);border-width:0 2px 2px 0;transform:rotate(-45deg)}
@@ -249,7 +258,7 @@ output{min-width:44px;text-align:right;font-size:14px;font-variant-numeric:tabul
 <main>
 <header>
 <img src="/static/icon.svg" width="50" height="50" alt="">
-<div><h1>Lights</h1><div id="status" role="status">Loading…</div></div>
+<div><h1>lights n' shii</h1><div id="status" role="status">Loading…</div></div>
 </header>
 <section class="card hidden" id="presets">
 <div class="head"><h2>Presets</h2><button class="link" id="edit">Edit</button></div>
@@ -287,10 +296,13 @@ output{min-width:44px;text-align:right;font-size:14px;font-variant-numeric:tabul
 <script>
 const $=s=>document.querySelector(s);
 const statusEl=$('#status');
-let LIGHTS=[],PRESETS=[];
-function show(text,cls){statusEl.textContent=text;statusEl.className=cls||''}
-async function post(path,body,lock){
+let LIGHTS=[],PRESETS=[];const BUSY=new Set();
+function show(text,cls){statusEl.textContent=text;statusEl.title=text;statusEl.className=cls||''}
+// The status is one truncated line; tap it to read the whole message.
+statusEl.onclick=()=>statusEl.classList.toggle('open');
+async function post(path,body,lock,names){
   const fields=lock.querySelectorAll('button,input,select');fields.forEach(b=>b.disabled=true);
+  (names||[]).forEach(n=>BUSY.add(n));paint();
   show('Sending…');
   try{
     const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -298,14 +310,14 @@ async function post(path,body,lock){
     show(j.text||j.error||'Unexpected response',j.ok?'ok':'bad');
     return j;
   }catch(e){show('Request failed: '+e,'bad')}
-  finally{fields.forEach(b=>b.disabled=false)}
+  finally{fields.forEach(b=>b.disabled=false);(names||[]).forEach(n=>BUSY.delete(n));refresh()}
 }
 function addCard(name,target,modes){
   const card=$('#card').content.firstElementChild.cloneNode(true);
   // Keep power available even when the other controls are folded.
   const toggle=card.querySelector('.name'),controls=card.querySelector('.controls');
   toggle.textContent=name;
-  if(target!==null){const tag=document.createElement('small');tag.className='retry hidden';tag.textContent='retrying…';tag.dataset.light=name;toggle.append(tag)}
+  if(target!==null){const tag=document.createElement('span');tag.className='link-state';tag.dataset.light=name;toggle.append(tag)}
   card.setAttribute('aria-label',name);
   function expand(open){
     toggle.setAttribute('aria-expanded',String(open));
@@ -321,7 +333,7 @@ function addCard(name,target,modes){
     devices=op=>({devices:op==='mode'?chosen().filter(n=>LIGHTS.find(l=>l.name===n).modes):chosen()});
   }
   if(!modes)card.querySelector('.modes').remove();
-  const send=(op,v)=>{const d=devices(op);if(d.devices&&!d.devices.length){show('Pick at least one light','bad');return}post('/api/set',{...d,operation:op,value:v},card)};
+  const send=(op,v)=>{const d=devices(op);if(d.devices&&!d.devices.length){show('Pick at least one light','bad');return}post('/api/set',{...d,operation:op,value:v},card,d.devices||[target])};
   card.querySelectorAll('button[data-op]').forEach(b=>b.onclick=()=>send(b.dataset.op,b.dataset.v));
   card.querySelector('input[type=color]').onchange=e=>send('color',e.target.value);
   const slider=card.querySelector('input[type=range]');
@@ -331,7 +343,7 @@ function addCard(name,target,modes){
 }
 function renderPresets(){
   const box=$('#preset-buttons');box.replaceChildren();
-  PRESETS.forEach(p=>{const b=document.createElement('button');b.textContent=p.name;b.onclick=()=>post('/api/preset',{name:p.name},$('#presets'));box.append(b)});
+  PRESETS.forEach(p=>{const b=document.createElement('button');b.textContent=p.name;b.onclick=()=>post('/api/preset',{name:p.name},$('#presets'),Object.keys(p.lights));box.append(b)});
   if(!PRESETS.length){const l=document.createElement('label');l.textContent='No presets yet. Use Edit to add one.';box.append(l)}
 }
 function el(tag,props,...kids){const e=Object.assign(document.createElement(tag),props||{});e.append(...kids);return e}
@@ -379,11 +391,17 @@ fetch('/api/lights').then(r=>r.json()).then(j=>{
   if(LIGHTS.length>1)addCard('All lights',null,LIGHTS.some(l=>l.modes));
   LIGHTS.forEach(l=>addCard(l.name,l.name,l.modes));
   show(j.status);
-  marks(j.lights);
-  // Background retries finish on their own; refresh their tags quietly.
-  setInterval(()=>fetch('/api/lights').then(r=>r.json()).then(k=>k.lights&&marks(k.lights)).catch(()=>{}),5000);
+  paint();
+  // Background retries and reconnects finish on their own; refresh quietly.
+  setInterval(refresh,4000);
 }).catch(e=>show('Could not load lights: '+e,'bad'));
-function marks(list){list.forEach(l=>{const t=document.querySelector('.retry[data-light="'+CSS.escape(l.name)+'"]');if(t)t.classList.toggle('hidden',!l.retrying)})}
+function refresh(){fetch('/api/lights').then(r=>r.json()).then(k=>{if(k.lights){LIGHTS=k.lights;paint()}}).catch(()=>{})}
+// Spinner while a command is in flight or queued, a check when linked.
+function paint(){LIGHTS.forEach(l=>{const t=document.querySelector('.link-state[data-light="'+CSS.escape(l.name)+'"]');if(!t)return;
+  const state=BUSY.has(l.name)||l.link==='retrying'?'busy':l.link;
+  t.className='link-state '+state;
+  const label={busy:l.link==='retrying'?'Retrying':'Sending',ok:'Connected',offline:'Not connected'}[state]||'';
+  t.title=label;t.setAttribute('aria-label',label);t.setAttribute('role',label?'img':'presentation')})}
 </script>
 </body>
 </html>

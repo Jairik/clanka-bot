@@ -32,6 +32,8 @@ RETRY_FIRST = 3.0
 RETRY_STEP = 5.0
 RETRY_CAP = 60.0
 RETRY_TTL = 600.0
+# BLE operations that are sent after an explicit power-on.
+POWER_FIRST = frozenset({"color", "mode"})
 
 
 def retry_delay(attempts: int) -> float:
@@ -227,6 +229,9 @@ class LightService:
         self._retrying: set[str] = set()
         self.sessions = sessions or BleSessions()
         self._colors: dict[str, str] = {}
+        # Whether each OpenRGB light answered its last command. BLE lights
+        # report their link from the session instead.
+        self._answered: dict[str, bool] = {}
         # One lock per controller covers the cached-colour read, packet build,
         # BLE write and cache update. Without it a concurrent brightness write
         # can encode against a stale colour and overwrite a just-completed
@@ -294,30 +299,39 @@ class LightService:
             return openrgb.scale_color(openrgb.canonical_color(colour), int(value))
         raise LightsError("mode is not supported for OpenRGB lights")
 
-    async def _write_one(self, item: Device, operation: str, value: str, deadline: float) -> None:
-        """Send one command to one BLE controller or raise."""
+    async def _write_one(self, item: Device, ops: list[tuple[str, str]], deadline: float) -> None:
+        """Send commands in order to one BLE controller or raise.
+
+        The lock is held for the whole sequence so another command cannot land
+        between a power-on and the colour it was sent for.
+        """
         # The budget also covers waiting for another command on the same
         # controller, not just the write itself.
         async with asyncio.timeout(max(0.001, deadline - time.monotonic())):
             async with self._lock(item.address):
-                colour = self._colors.get(item.address, "") if operation == "brightness" else ""
-                try:
-                    payload = protocol.encode(item.protocol, operation, value, colour)
-                except ValueError as exc:
-                    raise LightsError(str(exc)) from exc
-                await self.sessions.write(
-                    item.address,
-                    protocol.characteristic(item.protocol),
-                    payload,
-                    deadline=deadline,
-                )
-                if operation == "color":
-                    self._colors[item.address] = protocol.canonical_color(value)
-                pending = self._pending.get(item.address)
-                if pending is not None:
-                    settle_op(pending.ops, operation, value)
-                    if not pending.ops:
-                        self._pending.pop(item.address, None)
+                for operation, value in ops:
+                    await self._write_locked(item, operation, value, deadline)
+
+    async def _write_locked(self, item: Device, operation: str, value: str, deadline: float) -> None:
+        """Send one command; the caller holds this controller's lock."""
+        colour = self._colors.get(item.address, "") if operation == "brightness" else ""
+        try:
+            payload = protocol.encode(item.protocol, operation, value, colour)
+        except ValueError as exc:
+            raise LightsError(str(exc)) from exc
+        await self.sessions.write(
+            item.address,
+            protocol.characteristic(item.protocol),
+            payload,
+            deadline=deadline,
+        )
+        if operation == "color":
+            self._colors[item.address] = protocol.canonical_color(value)
+        pending = self._pending.get(item.address)
+        if pending is not None:
+            settle_op(pending.ops, operation, value)
+            if not pending.ops:
+                self._pending.pop(item.address, None)
 
     def _queue(self, item: Device, operation: str, value: str, why: str) -> str:
         if self.retry_ttl <= 0:
@@ -334,6 +348,15 @@ class LightService:
         pending.next_try = now + RETRY_FIRST
         return f"{item.name}: {why}; retrying"
 
+    def link(self, item: Device) -> str:
+        """``retrying``, ``ok``, ``offline`` or ``unknown`` for one light."""
+        if item.address in self._pending:
+            return "retrying"
+        if item.protocol == openrgb.PROTOCOL_NAME:
+            answered = self._answered.get(item.address)
+            return "unknown" if answered is None else "ok" if answered else "offline"
+        return "ok" if self.sessions.is_connected(item.address) else "offline"
+
     def pending_names(self) -> list[str]:
         return [d.name for d in self.devices if d.address in self._pending]
 
@@ -343,8 +366,7 @@ class LightService:
             return
         deadline = time.monotonic() + WRITE_BUDGET
         try:
-            for operation, value in list(pending.ops.items()):
-                await self._write_one(item, operation, value, deadline)
+            await self._write_one(item, list(pending.ops.items()), deadline)
         except Exception as exc:  # noqa: BLE001 - retried on the schedule
             current = self._pending.get(item.address)
             if current is pending:
@@ -394,15 +416,24 @@ class LightService:
     ) -> tuple[int, list[str]]:
         # Each controller gets the whole budget in parallel: one slow connect
         # must not starve the lights after it in a group command.
+        # A colour or mode is ignored by a controller that is off, and the
+        # service cannot read the power state, so always switch it on first.
+        ops = [("power", "on"), (operation, value)] if operation in POWER_FIRST else [(operation, value)]
+
+        def queue(item: Device, why: str) -> str:
+            for op, val in ops:
+                text = self._queue(item, op, val, why)
+            return text
+
         async def one(item: Device) -> Optional[str]:
             try:
-                await self._write_one(item, operation, value, deadline)
+                await self._write_one(item, ops, deadline)
             except LightsError:
                 raise
             except TimeoutError:
-                return self._queue(item, operation, value, f"no answer within {WRITE_BUDGET:g}s")
+                return queue(item, f"no answer within {WRITE_BUDGET:g}s")
             except Exception as exc:  # noqa: BLE001 - report the controller reason
-                return self._queue(item, operation, value, reason(exc))
+                return queue(item, reason(exc))
             return None
 
         # Connects share one adapter and its lock is first come, first served:
@@ -435,8 +466,10 @@ class LightService:
                             ) as client:
                                 await client.set_color(rgb)
                         except Exception as exc:  # noqa: BLE001 - report the desktop reason
+                            self._answered[item.address] = False
                             failures.append(f"{item.name}: {reason(exc)}")
                             continue
+                        self._answered[item.address] = True
                         if operation == "color":
                             self._colors[item.address] = protocol.canonical_color(value)
                         done += 1

@@ -88,6 +88,7 @@ def build_parser(parser: Optional[argparse.ArgumentParser] = None) -> argparse.A
     p.add_argument("--no-debrief", dest="debrief", action="store_false")
     p.add_argument("--volume", type=int, help="percent, 1-150")
     p.add_argument("--ramp", type=int, help="seconds to fade in")
+    p.add_argument("--from", dest="start_volume", type=int, help="percent the fade-in starts at")
 
     p = sub.add_parser("timer", help="start a timer: alarm timer 10m [label]")
     p.add_argument("duration")
@@ -120,6 +121,7 @@ def build_parser(parser: Optional[argparse.ArgumentParser] = None) -> argparse.A
     p.add_argument("--no-debrief", dest="debrief", action="store_false")
     p.add_argument("--volume", type=int)
     p.add_argument("--ramp", type=int)
+    p.add_argument("--from", dest="start_volume", type=int)
 
     p = sub.add_parser("sounds", help="list, add, remove, test sounds")
     p.add_argument("action", nargs="?", default="list", choices=["list", "add", "rm", "remove", "default", "test", "stop"])
@@ -209,7 +211,8 @@ def _run(client: Client, cmd: str, args: argparse.Namespace, as_json: bool) -> i
             body = {"when": args.duration, "label": " ".join(args.label), "sound": args.sound, "bare_minutes": True}
         else:
             body = {"when": " ".join(args.when), "label": args.label or "", "repeat": args.repeat, "sound": args.sound,
-                    "debrief": args.debrief, "volume": args.volume, "ramp": args.ramp}
+                    "debrief": args.debrief, "volume": args.volume, "ramp": args.ramp,
+                    "start_volume": args.start_volume}
         alarm = client.post("/api/alarms", {k: v for k, v in body.items() if v is not None})["alarm"]
         _out(as_json, alarm, "Set " + _line(alarm))
         return 0
@@ -237,7 +240,8 @@ def _run(client: Client, cmd: str, args: argparse.Namespace, as_json: bool) -> i
         return 0
     if cmd == "edit":
         body = {"when": args.when, "label": args.label, "repeat": args.repeat, "sound": args.sound,
-                "debrief": args.debrief, "volume": args.volume, "ramp": args.ramp}
+                "debrief": args.debrief, "volume": args.volume, "ramp": args.ramp,
+                    "start_volume": args.start_volume}
         alarm = client.post("/api/alarms/" + seg(args.id), {k: v for k, v in body.items() if v is not None})["alarm"]
         _out(as_json, alarm, _line(alarm))
         return 0

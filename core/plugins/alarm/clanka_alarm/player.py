@@ -3,8 +3,10 @@
 Backends, best first:
 
 * ``ffmpeg | pacat``: decodes any format and fades in from ``start_volume`` with
-  one filter expression.
-* ``paplay --volume``: libsndfile formats only; the fade steps once per loop.
+  one filter expression. The samples pass through this process on the way, so a
+  stop can fade them out (``Fade``) before the processes are killed.
+* ``paplay --volume``: libsndfile formats only; the fade-in steps once per loop and
+  a stop is always instant.
 
 A pause (the wake word was heard) freezes the processes with SIGSTOP and resumes
 them with SIGCONT, so a song carries on from the same spot instead of restarting.
@@ -17,6 +19,7 @@ the built-in beep, and a loop that runs far past its expected length is killed.
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import shutil
@@ -25,6 +28,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -32,6 +36,11 @@ from typing import Callable, Optional
 log = logging.getLogger("alarm.player")
 
 PULSE_SOCKET = "/run/clanka-audio/native"
+PACAT_LATENCY_S = 0.12   # matches --latency-msec below
+# The pipe into pacat holds audio already past the gain. The default 64 KiB is 0.34 s, which would
+# delay a fade by that much; 16 KiB (85 ms) plus pacat's buffer still covers a stall in this process.
+PUMP_PIPE_BYTES = 16384
+PUMP_PIPE_S = PUMP_PIPE_BYTES / 192000
 
 
 @dataclass
@@ -46,6 +55,81 @@ class Session:
     announce: Optional[str] = None   # spoken once after the first loop
     loops: Optional[int] = None      # None = until stopped (previews use 1)
     started: float = field(default_factory=time.monotonic)
+
+
+@dataclass(frozen=True)
+class Fade:
+    """Fade the sound from where it is down to ``to`` (fraction of now) over ``seconds``, then stop."""
+    seconds: float
+    to: float = 0.0
+
+
+class Gain:
+    """A multiplier the pump applies to every sample: 1.0 until ``fade`` starts a ramp.
+
+    The ramp is linear in "slider" terms and cubed into amplitude, the curve volume sliders use,
+    so a fade sounds even instead of hanging loud and dropping at the end.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._from = self._to = 1.0
+        self._t0 = 0.0
+        self._seconds = 0.0
+
+    def level(self) -> float:
+        with self._lock:
+            if self._seconds <= 0:
+                return self._to
+            frac = min(1.0, max(0.0, (self._clock() - self._t0) / self._seconds))
+            return self._from + (self._to - self._from) * frac
+
+    def amplitude(self) -> float:
+        return self.level() ** 3
+
+    def fade(self, to: float, seconds: float) -> None:
+        start = self.level()
+        with self._lock:
+            self._from, self._to = start, max(0.0, min(1.0, to))
+            self._t0, self._seconds = self._clock(), max(0.0, seconds)
+
+
+PUMP_CHUNK = 4800   # bytes of s16le stereo at 48 kHz: 25 ms
+
+
+def scale(chunk: bytes, start: float, end: float) -> bytes:
+    """``chunk`` (s16le) with its gain moving from ``start`` to ``end`` across it."""
+    if start >= 0.9999 and end >= 0.9999:
+        return chunk
+    samples = array("h")
+    samples.frombytes(chunk[: len(chunk) & ~1])
+    n = len(samples) or 1
+    step = (end - start) / n
+    samples = array("h", [int(v * (start + step * i)) for i, v in enumerate(samples)])
+    return samples.tobytes()
+
+
+def pump(src, dst, gain: Gain) -> None:
+    """Copy decoded audio from ffmpeg to pacat, applying ``gain``. Ends when either side closes."""
+    last = gain.amplitude()
+    try:
+        while True:
+            chunk = src.read(PUMP_CHUNK)
+            if not chunk:
+                break
+            now = gain.amplitude()
+            dst.write(scale(chunk, last, now))
+            dst.flush()   # a buffered pipe would hold up to 128 KiB (0.7 s), so the fade would land late
+            last = now
+    except (OSError, ValueError):
+        pass   # the player killed a side: normal at every stop
+    finally:
+        for end in (dst, src):
+            try:
+                end.close()
+            except (OSError, ValueError):
+                pass
 
 
 def audio_env(settings: dict) -> dict[str, str]:
@@ -147,6 +231,7 @@ class Player:
         self._session: Optional[Session] = None
         self._paused_until = 0.0
         self._procs: list[subprocess.Popen] = []
+        self._fade: Optional[Fade] = None     # how the next stop should sound
         self._frozen = False
         self._stopping = False
         self.last_error: Optional[str] = None
@@ -158,13 +243,17 @@ class Player:
 
     # -- control --------------------------------------------------------------------------------
 
-    def ring(self, session: Optional[Session]) -> None:
-        """Play ``session`` (replacing any other), or stop with ``None``. Same key = no restart."""
+    def ring(self, session: Optional[Session], fade: Optional[Fade] = None) -> None:
+        """Play ``session`` (replacing any other), or stop with ``None``. Same key = no restart.
+
+        ``fade`` applies to a stop (``None``): the sound fades out before the processes go.
+        """
         with self._lock:
             current = self._session
             if session is not None and current is not None and current.key == session.key:
                 return
             self._session = session
+            self._fade = fade if session is None and fade and fade.seconds > 0 else None
             if session is None or (current is not None and current.key != session.key):
                 self._paused_until = 0.0
         self._changed.set()
@@ -276,7 +365,7 @@ class Player:
             decode = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
                       "-af", f"volume='{expr}':eval=frame", "-ac", "2", "-ar", "48000", "-f", "s16le", "-"]
             play = ["pacat", "--playback", "--raw", "--format=s16le", "--rate=48000", "--channels=2",
-                    "--latency-msec=120", "--client-name=clanka-alarm", f"--stream-name={name}",
+                    f"--latency-msec={int(PACAT_LATENCY_S * 1000)}", "--client-name=clanka-alarm", f"--stream-name={name}",
                     "--property=media.role=alarm"] + ([f"--device={sink}"] if sink else [])
             return [decode, play], "ffmpeg+pacat"
         volume = ramp_volume(session, offset)
@@ -299,6 +388,7 @@ class Player:
             if self._session is not session or self._stopping:
                 return True, True
         errlog = tempfile.TemporaryFile()
+        gain, pumper = Gain(), None
         try:
             first = subprocess.Popen(guard + commands[0], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE if len(commands) > 1 else subprocess.DEVNULL,
@@ -306,11 +396,19 @@ class Player:
             procs = [first]
             if len(commands) > 1:
                 try:
-                    second = subprocess.Popen(guard + commands[1], stdin=first.stdout, stdout=subprocess.DEVNULL,
+                    second = subprocess.Popen(guard + commands[1], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                               stderr=errlog, env=env, process_group=first.pid)
-                finally:
+                except BaseException:
                     first.stdout.close()
+                    raise
                 procs.append(second)
+                try:
+                    fcntl.fcntl(second.stdin.fileno(), getattr(fcntl, "F_SETPIPE_SZ", 1031), PUMP_PIPE_BYTES)
+                except OSError:
+                    pass   # the default size only makes a fade start a little late
+                pumper = threading.Thread(target=pump, args=(first.stdout, second.stdin, gain),
+                                          name="alarm-pump", daemon=True)
+                pumper.start()
         except (OSError, ValueError) as exc:
             if "first" in locals():
                 with self._lock:
@@ -331,6 +429,8 @@ class Player:
                     held = self._hold(session, procs)
                     if held is None:
                         interrupted = True
+                        if pumper is not None:
+                            self._fade_out(gain, procs)
                         break
                     started += held
                     continue
@@ -340,6 +440,8 @@ class Player:
                     break
         finally:
             self._kill()
+            if pumper is not None:
+                pumper.join(timeout=2)
             self.playing = False
         try:
             if interrupted:
@@ -355,6 +457,25 @@ class Player:
             return False, False
         finally:
             errlog.close()
+
+    def _fade_out(self, gain: Gain, procs: list[subprocess.Popen]) -> None:
+        """Run the stop's fade, if it asked for one, before the caller kills ``procs``.
+
+        A new ring or a shutdown cuts the fade short. The extra wait lets the audio still in the
+        pipe and pacat's buffer reach the speaker before the kill.
+        """
+        with self._lock:
+            fade, self._fade = self._fade, None
+            if fade is None or self._frozen or self._session is not None:
+                return
+        gain.fade(fade.to, fade.seconds)
+        deadline = time.monotonic() + fade.seconds + PACAT_LATENCY_S + PUMP_PIPE_S
+        while time.monotonic() < deadline and any(p.poll() is None for p in procs):
+            if self._changed.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic()))):
+                self._changed.clear()
+                with self._lock:
+                    if self._session is not None or self._stopping:
+                        return
 
     def _hold(self, session: Session, procs: list[subprocess.Popen]) -> Optional[float]:
         """Freeze ``procs`` in place while ``session`` is paused.

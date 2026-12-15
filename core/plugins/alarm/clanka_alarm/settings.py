@@ -33,9 +33,11 @@ DEFAULTS: dict[str, Any] = {
     "timezone": "",               # IANA name; empty = the system zone
     "default_sound": "beep",
     "volume": 100,                # percent of unity, 1-150
-    "start_volume": 25,           # ramp start, percent
-    "alarm_ramp_seconds": 30,     # wall-clock alarms ramp up; timers start at full volume
-    "timer_ramp_seconds": 0,
+    "start_volume": 25,           # fade-in start, percent
+    "alarm_ramp_seconds": 3,      # fade-in length for clock alarms ...
+    "timer_ramp_seconds": 3,      # ... and for timers
+    "fade_out_seconds": 1.0,      # a voice stop or snooze fades the sound out this long (0 = cut)
+    "fade_out_volume": 0,         # ... down to this percent of where it was, then stops
     "ring_timeout_minutes": 20,   # stop ringing and record "missed" after this long
     "snooze_minutes": 9,
     "gap_seconds": 0.8,           # silence between loops of the sound
@@ -73,6 +75,7 @@ DEFAULTS: dict[str, Any] = {
 # therefore tune volumes and snooze, but never choose what runs or where the API key is sent.
 REMOTE_KEYS = frozenset({
     "default_sound", "volume", "start_volume", "alarm_ramp_seconds", "timer_ramp_seconds",
+    "fade_out_seconds", "fade_out_volume",
     "ring_timeout_minutes", "snooze_minutes", "gap_seconds", "voice_pause_seconds", "announce_label",
     "voice_stop", "voice_stop_threshold", "voice_stop_boost",
     "debrief_alarms", "debrief_timers", "debrief_lead_seconds",
@@ -80,6 +83,7 @@ REMOTE_KEYS = frozenset({
 
 _RANGES = {
     "volume": (1, 150), "start_volume": (0, 150), "alarm_ramp_seconds": (0, 600), "timer_ramp_seconds": (0, 600),
+    "fade_out_seconds": (0, 10), "fade_out_volume": (0, 100),
     "ring_timeout_minutes": (1, 240), "snooze_minutes": (1, 120), "gap_seconds": (0, 30),
     "voice_pause_seconds": (0, 60), "voice_stop_threshold": (0.01, 0.9), "voice_stop_boost": (0.1, 10),
     "debrief_lead_seconds": (0, 3600), "debrief_timeout_seconds": (10, 600), "debrief_max_age_minutes": (1, 720),

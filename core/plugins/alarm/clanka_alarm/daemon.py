@@ -9,8 +9,8 @@ instance.
 HTTP API (JSON; every non-GET needs ``X-Alarm-Client: 1``):
 
     GET  /api/health  /api/state  /api/sounds  /api/settings
-    POST /api/alarms            {when, label?, repeat?, sound?, debrief?, volume?, ramp?}
-    POST /api/alarms/<id>       {enabled?, label?, sound?, debrief?, volume?, ramp?, when?, repeat?,
+    POST /api/alarms            {when, label?, repeat?, sound?, debrief?, volume?, ramp?, start_volume?}
+    POST /api/alarms/<id>       {enabled?, label?, sound?, debrief?, volume?, ramp?, start_volume?, when?, repeat?,
                                  skip_next?, delete?}
     POST /api/dismiss           {ids?, ring_ids?, source?, debrief?: speak|return|none, wait?}
     POST /api/snooze            {ids?, minutes?, source?}
@@ -45,7 +45,7 @@ from typing import Any, Callable, Optional
 from . import __version__, settings as settings_mod, timeparse
 from .book import Alarm, AlarmBook, BookError
 from .debrief import Debriefs, ask_hermes, build_prompt, speak, speech_recent, stop_speech
-from .player import Player, Session, audio_problem
+from .player import Fade, Player, Session, audio_problem
 from .sounds import SoundError, SoundLibrary
 from .voicestop import StopListener
 from .wakewatch import LogWatcher
@@ -162,15 +162,19 @@ class AlarmService:
         if cfg["announce_label"] and alarm.label:
             label = alarm.label.rstrip(".")
             announce = f"{label} timer is done." if alarm.kind == "timer" and "timer" not in label.lower() else f"{label}."
-        return Session(key=alarm.ring_id or alarm.id, path=path, label=alarm.label, volume=alarm.volume or cfg["volume"],
-                       start_volume=min(cfg["start_volume"], alarm.volume or cfg["volume"]), ramp=float(ramp or 0),
+        volume = alarm.volume or cfg["volume"]
+        start = alarm.start_volume if alarm.start_volume is not None else cfg["start_volume"]
+        return Session(key=alarm.ring_id or alarm.id, path=path, label=alarm.label, volume=volume,
+                       start_volume=min(start, volume), ramp=float(ramp or 0),
                        duration=self.sounds.duration(path), announce=announce)
 
-    def _sync_player_locked(self) -> None:
+    def _sync_player_locked(self, fade: bool = False) -> None:
+        """Make the player match the book. ``fade``: a stop fades out (``fade_out_*`` settings)."""
         ringing = self.book.ringing()
         if not ringing:
             if self.player.current_key() and not self.player.current_key().startswith("test-"):
-                self.player.ring(None)
+                cfg = self.settings()
+                self.player.ring(None, Fade(cfg["fade_out_seconds"], cfg["fade_out_volume"] / 100) if fade else None)
                 stop_speech()   # a label announcement still talking about an alarm that's gone
             self.wake.stop()
             self.ears.stop()
@@ -280,7 +284,8 @@ class AlarmService:
                 schedule = timeparse.parse(when, repeat=body.get("repeat") or None, now=self.book.now_dt(), tz=self.tz,
                                            bare_unit=60 if body.get("bare_minutes") else None)
                 alarm = self.book.add(schedule, label=str(body.get("label") or ""), sound=self._check_sound(body.get("sound")),
-                                      debrief=body.get("debrief"), volume=body.get("volume"), ramp=body.get("ramp"))
+                                      debrief=body.get("debrief"), volume=body.get("volume"), ramp=body.get("ramp"),
+                                      start_volume=body.get("start_volume"))
             except (timeparse.ParseError, BookError) as exc:
                 raise ApiError(str(exc)) from None
             self.notify()
@@ -319,7 +324,8 @@ class AlarmService:
                 alarm = self.book.update(
                     ident, enabled=body.get("enabled"), label=body.get("label"),
                     sound=self._check_sound(body.get("sound")) if body.get("sound") else (None if body.get("sound") is None else ""),
-                    debrief=body.get("debrief"), volume=body.get("volume"), ramp=body.get("ramp"), schedule=schedule)
+                    debrief=body.get("debrief"), volume=body.get("volume"), ramp=body.get("ramp"),
+                    start_volume=body.get("start_volume"), schedule=schedule)
             except (timeparse.ParseError, BookError) as exc:
                 raise ApiError(str(exc)) from None
             self._sync_player_locked()
@@ -337,7 +343,7 @@ class AlarmService:
                                          ring_ids=body.get("ring_ids") or None)
             except BookError as exc:
                 raise ApiError(str(exc)) from None
-            self._sync_player_locked()
+            self._sync_player_locked(fade=body.get("source") == "voice")
             if done:
                 stop_speech()  # cut a label announcement that is still talking
             keys = []
@@ -375,7 +381,7 @@ class AlarmService:
                                         source=str(body.get("source") or ""), ring_ids=body.get("ring_ids") or None)
             except BookError as exc:
                 raise ApiError(str(exc)) from None
-            self._sync_player_locked()
+            self._sync_player_locked(fade=body.get("source") == "voice")
             if done:
                 stop_speech()
             self.notify()

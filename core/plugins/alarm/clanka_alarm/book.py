@@ -53,6 +53,7 @@ class Alarm:
     debrief: bool = False
     volume: Optional[int] = None        # percent; None = setting
     ramp: Optional[int] = None          # seconds; None = setting for the kind
+    start_volume: Optional[int] = None  # fade-in start, percent; None = setting
     duration: Optional[float] = None    # a timer's length
 
     @property
@@ -191,7 +192,8 @@ class AlarmBook:
     # -- commands -------------------------------------------------------------------------------
 
     def add(self, schedule: timeparse.Schedule, *, label: str = "", sound: Optional[str] = None,
-            debrief: Optional[bool] = None, volume: Optional[int] = None, ramp: Optional[int] = None) -> Alarm:
+            debrief: Optional[bool] = None, volume: Optional[int] = None, ramp: Optional[int] = None,
+            start_volume: Optional[int] = None) -> Alarm:
         label = clean_label(label)
         if len(self.alarms) >= MAX_ALARMS:
             raise BookError(f"there are already {MAX_ALARMS} alarms and timers; delete some first")
@@ -207,7 +209,7 @@ class AlarmBook:
             id=self._new_id(), due=schedule.due.timestamp(), kind=schedule.kind, label=label,
             wall=schedule.wall, days=list(schedule.days) if schedule.days else None, sound=sound or None,
             created=now, occurrence=schedule.due.timestamp(), debrief=bool(debrief),
-            volume=_bounded(volume, 1, 150), ramp=_bounded(ramp, 0, 600),
+            volume=_bounded(volume, 1, 150), ramp=_bounded(ramp, 0, 600), start_volume=_bounded(start_volume, 0, 150),
             duration=schedule.duration,
         )
         self.alarms[alarm.id] = alarm
@@ -278,12 +280,13 @@ class AlarmBook:
 
     def update(self, ident: str, *, enabled: Optional[bool] = None, label: Optional[str] = None,
                sound: Optional[str] = None, debrief: Optional[bool] = None, volume: Optional[int] = None,
-               ramp: Optional[int] = None, schedule: Optional[timeparse.Schedule] = None) -> Alarm:
+               ramp: Optional[int] = None, start_volume: Optional[int] = None,
+               schedule: Optional[timeparse.Schedule] = None) -> Alarm:
         alarm = self.find(ident)
         before, history_len = asdict(alarm), len(self.history)
         try:
             self._apply_update(alarm, enabled=enabled, label=label, sound=sound, debrief=debrief, volume=volume,
-                               ramp=ramp, schedule=schedule)
+                               ramp=ramp, start_volume=start_volume, schedule=schedule)
         except Exception:
             # All or nothing: a rejected field must not leave the others (or `enabled`) applied.
             self.alarms[alarm.id] = Alarm.from_dict(before)
@@ -292,7 +295,8 @@ class AlarmBook:
         self.save()
         return self.alarms.get(alarm.id, alarm)
 
-    def _apply_update(self, alarm: Alarm, *, enabled, label, sound, debrief, volume, ramp, schedule) -> None:
+    def _apply_update(self, alarm: Alarm, *, enabled, label, sound, debrief, volume, ramp, start_volume,
+                      schedule) -> None:
         now = self.clock()
         if label is not None:
             alarm.label = clean_label(label)
@@ -306,6 +310,8 @@ class AlarmBook:
             alarm.volume = int(volume)
         if ramp is not None:
             alarm.ramp = _bounded(ramp, 0, 600)
+        if start_volume is not None:
+            alarm.start_volume = _bounded(start_volume, 0, 150)
         if schedule is not None:
             if alarm.state == "ringing":
                 raise BookError("that alarm is ringing; dismiss it before changing its time")

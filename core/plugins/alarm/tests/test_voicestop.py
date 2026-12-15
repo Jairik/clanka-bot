@@ -9,6 +9,8 @@ import time
 import pytest
 
 from alarm_plugin.clanka_alarm import settings as settings_mod
+from alarm_plugin.clanka_alarm import daemon as daemon_mod
+from alarm_plugin.clanka_alarm import player as pl
 from alarm_plugin.clanka_alarm import voicestop as vs
 from alarm_plugin.clanka_alarm.player import Player, Session
 
@@ -295,3 +297,25 @@ def test_snooze_honours_ring_ids(harness):
     ring_now(harness)
     assert harness.call("POST", "/api/snooze", {"ring_ids": ["nope"]})[1]["snoozed"] == []
     assert harness.service.book.ringing()
+
+
+def test_a_voice_stop_fades_out(harness, fake_ears, write_settings, monkeypatch):
+    monkeypatch.setattr(daemon_mod, "speech_recent", lambda: False)   # an earlier test's speech
+    write_settings(fade_out_seconds=1.5, fade_out_volume=10)
+    ring_now(harness)
+    fake_ears.hear("stop")
+    assert wait_for(lambda: harness.player.fades[-1] == pl.Fade(1.5, 0.1))
+    assert harness.player.sessions[-1] is None
+
+
+def test_a_button_stop_is_instant(harness):
+    ring_now(harness)
+    harness.call("POST", "/api/dismiss", {"debrief": "none"})
+    assert harness.player.sessions[-1] is None and harness.player.fades[-1] is None
+
+
+def test_a_voice_snooze_fades_out(harness, fake_ears, monkeypatch):
+    monkeypatch.setattr(daemon_mod, "speech_recent", lambda: False)
+    ring_now(harness)
+    fake_ears.hear("snooze")
+    assert wait_for(lambda: harness.player.fades[-1] == pl.Fade(1.0, 0.0))

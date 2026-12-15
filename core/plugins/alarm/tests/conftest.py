@@ -177,6 +177,7 @@ class FakePlayer:
 
     def __init__(self):
         self.sessions: list = []      # every ring(session) call, None included
+        self.fades: list = []         # the fade passed with each ring() call
         self.pauses: list[float] = []
         self.playing = False
         self.backend = "fake"
@@ -185,8 +186,9 @@ class FakePlayer:
         self._current = None
         self.shut = False
 
-    def ring(self, session):
+    def ring(self, session, fade=None):
         self.sessions.append(session)
+        self.fades.append(fade)
         self._current = session
 
     def pause(self, seconds):

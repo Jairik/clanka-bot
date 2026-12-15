@@ -389,3 +389,111 @@ def test_the_fallback_beep_sticks_for_the_rest_of_the_ring(sandbox, tmp_path, ma
     player.ring(None)
     order = ["broken" if "broken" in ln else "beep" for ln in sandbox.log_lines("ffmpeg ")]
     assert order[:3] == ["broken"] * 3 and set(order[3:]) == {"beep"}, order
+
+
+# --- fade-out -----------------------------------------------------------------------------------
+
+# ffmpeg stub: an endless stream of one loud sample value; pacat stub: copy stdin to a file.
+LOUD_FFMPEG = ('echo "ffmpeg $$ $*" >> "$LOG"\n'
+               'exec python3 -c "import sys,time\n'
+               'chunk = (10000).to_bytes(2, \'little\', signed=True) * 2400\n'
+               'while True:\n'
+               '    sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush(); time.sleep(0.025)"')
+
+
+def capture_pacat(sandbox, out):
+    # Not `cat`: coreutils cat may hold piped data in the kernel and lose it when killed.
+    sandbox.stub("pacat", f'echo "pacat $$ $*" >> "$LOG"\nexec python3 -c "import os\n'
+                          f'f = open(\'{out}\', \'wb\', 0)\n'
+                          f'while chunk := os.read(0, 65536):\n'
+                          f'    f.write(chunk)"')
+
+
+def samples(path):
+    data = path.read_bytes()
+    return [int.from_bytes(data[i:i + 2], "little", signed=True) for i in range(0, len(data) - 1, 2)]
+
+
+def test_gain_ramps_on_the_slider_curve():
+    now = [0.0]
+    gain = pl.Gain(clock=lambda: now[0])
+    assert gain.amplitude() == 1.0
+    gain.fade(0.0, 1.0)
+    now[0] = 0.5
+    assert gain.level() == pytest.approx(0.5) and gain.amplitude() == pytest.approx(0.125)
+    now[0] = 2.0
+    assert gain.amplitude() == 0.0
+
+
+def test_gain_fade_to_a_level_and_clamped():
+    now = [0.0]
+    gain = pl.Gain(clock=lambda: now[0])
+    gain.fade(1.7, 1.0)
+    assert gain.level() == 1.0
+    gain.fade(0.5, 0)
+    assert gain.level() == 0.5
+
+
+def test_scale_interpolates_across_the_chunk():
+    loud = (1000).to_bytes(2, "little", signed=True) * 4
+    assert pl.scale(loud, 1.0, 1.0) is loud
+    out = pl.scale(loud, 1.0, 0.0)
+    values = [int.from_bytes(out[i:i + 2], "little", signed=True) for i in range(0, 8, 2)]
+    assert values == [1000, 750, 500, 250]
+    assert pl.scale(loud + b"\x01", 0.5, 0.5) == (500).to_bytes(2, "little", signed=True) * 4   # odd tail dropped
+
+
+def test_audio_passes_through_the_pump_untouched(sandbox, audio, make_player, tmp_path):
+    out = tmp_path / "played.raw"
+    sandbox.stub("ffmpeg", LOUD_FFMPEG)
+    capture_pacat(sandbox, out)
+    player = make_player()
+    player.ring(session(audio))
+    assert wait_for(lambda: out.exists() and out.stat().st_size > 20000)
+    assert set(samples(out)[:10000]) == {10000}
+
+
+def test_a_fading_stop_lowers_the_sound_then_kills(sandbox, audio, make_player, tmp_path):
+    out = tmp_path / "played.raw"
+    sandbox.stub("ffmpeg", LOUD_FFMPEG)
+    capture_pacat(sandbox, out)
+    player = make_player()
+    player.ring(session(audio))
+    assert wait_for(lambda: out.exists() and out.stat().st_size > 20000)
+    started = pids(sandbox, "ffmpeg") + pids(sandbox, "pacat")
+    t0 = time.monotonic()
+    player.ring(None, pl.Fade(0.5))
+    time.sleep(0.25)
+    assert all(alive(p) for p in started), "the fade must keep playing"
+    assert wait_for(lambda: not any(alive(p) for p in started), timeout=5)
+    assert 0.5 <= time.monotonic() - t0 < 2.0
+    got = samples(out)
+    assert got[0] == 10000 and min(abs(v) for v in got[-2400:]) < 100   # ends near silence
+    assert any(0 < v < 9000 for v in got)                                # with steps in between
+
+
+def test_a_new_ring_cuts_a_fade_short(sandbox, audio, make_player, tmp_path):
+    out = tmp_path / "played.raw"
+    sandbox.stub("ffmpeg", LOUD_FFMPEG)
+    capture_pacat(sandbox, out)
+    player = make_player()
+    player.ring(session(audio))
+    assert wait_for(lambda: pids(sandbox, "pacat"))
+    first = pids(sandbox, "ffmpeg") + pids(sandbox, "pacat")
+    player.ring(None, pl.Fade(5))
+    time.sleep(0.1)
+    player.ring(session(audio, key="ring-2"))
+    assert wait_for(lambda: not any(alive(p) for p in first), timeout=2)
+    assert wait_for(lambda: player.current_key() == "ring-2" and len(pids(sandbox, "pacat")) == 2)
+
+
+def test_a_paused_ring_stops_without_a_fade(sandbox, audio, make_player):
+    long_stubs(sandbox)
+    player = make_player()
+    player.ring(session(audio))
+    assert wait_for(lambda: pids(sandbox, "pacat"))
+    started = pids(sandbox, "ffmpeg") + pids(sandbox, "pacat")
+    player.pause(30)
+    assert wait_for(lambda: player._frozen)
+    player.ring(None, pl.Fade(5))
+    assert wait_for(lambda: not any(alive(p) for p in started), timeout=2)

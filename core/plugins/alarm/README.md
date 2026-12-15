@@ -69,7 +69,7 @@ work at once.
 | Voice / chat | "set a timer for 10 minutes for the pasta", "wake me at 6:45 on weekdays", "how long is left?", "stop", "snooze 5 minutes" |
 | `alarm` CLI | `alarm set 7:30am -l "wake up" -r weekdays`, `alarm timer 10m pasta`, `alarm`, `alarm stop`, `alarm snooze -m 5`, `alarm skip ID`, `alarm disable ID` |
 | Slash | `/alarm`, `/alarm stop`, `/alarm snooze 5`, `/alarm set 6:30am wake up`, `/alarm timer 10 tea` |
-| Web | `https://pi.<tailnet>.ts.net:8445`: full-screen Stop/Snooze while ringing, on/off switches, alarm editor, one-tap timers, sounds and uploads, volume and fade-in |
+| Web | `https://pi.<tailnet>.ts.net:8445`: full-screen Stop/Snooze while ringing, on/off switches, alarm editor, one-tap timers, sounds and uploads, volume, fade-in and fade-out |
 
 Times are local (`America/New_York` on the Pi). A duration needs a unit (`10m`,
 `1h30m`, "half an hour"); `alarm timer 10` means minutes. A bare `7:30` means
@@ -174,8 +174,9 @@ Settings live in `plugin-data/alarm/settings.json`. Change them with
 
 | Key | Default | What |
 | --- | --- | --- |
-| `volume` / `start_volume` | 100 / 25 | percent; alarms fade from start to volume |
-| `alarm_ramp_seconds` / `timer_ramp_seconds` | 30 / 0 | fade-in length |
+| `volume` / `start_volume` | 100 / 25 | percent; a ring fades in from start to volume (per alarm: `--volume`, `--from`) |
+| `alarm_ramp_seconds` / `timer_ramp_seconds` | 3 / 3 | fade-in length (per alarm: `--ramp`) |
+| `fade_out_seconds` / `fade_out_volume` | 1 / 0 | a voice stop or snooze fades out this long, to this percent of the current level, then stops; buttons and the CLI stop at once; `0` s = cut |
 | `snooze_minutes` | 9 | |
 | `ring_timeout_minutes` | 20 | then stop and log `missed` |
 | `voice_pause_seconds` | 12 | pause after the wake word while ringing |

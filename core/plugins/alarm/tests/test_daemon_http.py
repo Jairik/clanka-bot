@@ -654,3 +654,16 @@ def test_startup_state_survives_a_restart(harness, sandbox, clock, fake_player):
                                     watch_wake=False)
     assert [a.label for a in again.book.alarms.values()] == ["wake"]
     again.shutdown()
+
+
+def test_an_alarm_can_set_its_own_fade_in_start(harness):
+    harness.call("POST", "/api/settings", {"start_volume": 30})
+    ring_one(harness, start_volume=5, ramp=8)
+    s = harness.player.sessions[-1]
+    assert (s.start_volume, s.ramp) == (5, 8.0)
+
+
+def test_fade_in_defaults_are_25_percent_over_3_seconds(harness):
+    ring_one(harness)
+    s = harness.player.sessions[-1]
+    assert (s.start_volume, s.volume, s.ramp) == (25, 100, 3.0)

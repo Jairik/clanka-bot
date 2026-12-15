@@ -717,7 +717,10 @@ function renderSettings() {
   const ears = (S.st && S.st.voice_stop) || {};
   box.append(
     rangeSetting("volume", "Volume", 10, 150, 5, (v) => v + "%"),
-    rangeSetting("alarm_ramp_seconds", "Fade in", 0, 120, 5, (v) => (v ? v + " s from " + c.start_volume + "%" : "Off")),
+    rangeSetting("start_volume", "Fade in from", 0, 100, 5, (v) => v + "%"),
+    rangeSetting("alarm_ramp_seconds", "Alarm fade in", 0, 60, 1, (v) => (v ? v + " s" : "Off")),
+    rangeSetting("timer_ramp_seconds", "Timer fade in", 0, 60, 1, (v) => (v ? v + " s" : "Off")),
+    rangeSetting("fade_out_seconds", "Fade out on voice stop", 0, 5, 0.25, (v) => (v ? v + " s to " + c.fade_out_volume + "%" : "Off")),
     selectSetting("snooze_minutes", "Snooze length", [5, 9, 10, 15, 20, 30], (v) => v + " min"),
     selectSetting("ring_timeout_minutes", "Give up ringing after", [5, 10, 15, 20, 30, 60], (v) => v + " min"),
     el("label", { class: "toggle", for: "set-debrief_alarms" }, el("span", {}, "Debrief new morning alarms"), deb),
@@ -725,7 +728,7 @@ function renderSettings() {
     el("p", { class: "note" }, "While an alarm rings, the Pi listens for " + (c.stop_phrases || []).map((x) => "“" + x + "”").join(", ")
       + " and " + (c.snooze_phrases || []).map((x) => "“" + x + "”").join(", ") + ", with the alarm's own sound removed from the mic."
       + (ears.problem ? " Not available right now: " + ears.problem + "." : "")),
-    el("p", { class: "note" }, "Fade in applies to clock alarms; timers start at full volume."));
+    el("p", { class: "note" }, "Alarms rise from the fade-in volume to full volume. Saying “stop” or “snooze” fades the sound out; the buttons stop it at once."));
 }
 
 /* ---------- history and debrief ---------- */

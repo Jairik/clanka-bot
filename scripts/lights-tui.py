@@ -8,8 +8,8 @@ needed on this machine.
     python3 scripts/lights-tui.py
     python3 scripts/lights-tui.py --host rbpi@pi.tail9fc2ef.ts.net
 
-Keys: o on, x off, c color, b brightness, m mode (BLE only), n rename,
-a target all, r refresh, q quit.
+Keys: o on, x off, c color, b brightness, m mode (BLE only), p preset,
+n rename, a target all, r refresh, q quit.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ PALETTE = [
     ("purple", "#8000ff"),
     ("pink", "#ff00aa"),
     ("white", "#ffffff"),
-    ("warm", "#ffd9a0"),
+    ("warm", "#ffa94d"),
 ]
 MODES = [("rainbow", "rainbow"), ("pulse", "pulse"), ("strobe", "strobe")]
 
@@ -121,6 +121,12 @@ class Remote:
     def rename(self, device: str, name: str) -> dict:
         return self.call("rename", "--device", device, "--name", name)
 
+    def presets(self) -> dict:
+        return self.call("presets")
+
+    def preset(self, name: str) -> dict:
+        return self.call("preset", "--name", name)
+
 
 class App:
     def __init__(self, remote: Remote) -> None:
@@ -175,6 +181,29 @@ class App:
             self.status = str(reply.get("message") or "Command sent.")
         else:
             self.status = str(reply.get("error") or "Command failed.")
+
+    def preset(self, stdscr: "curses.window") -> None:
+        try:
+            reply = self.remote.presets()
+        except RemoteError as exc:
+            self.status = str(exc)
+            return
+        names = [str(p.get("name", "")) for p in reply.get("presets") or []]
+        if not reply.get("ok") or not names:
+            self.status = str(reply.get("error") or "No presets saved; add one on the web page.")
+            return
+        name = self.choose(stdscr, "Preset", [(n, n) for n in names[:10]])
+        if not name or name == "hex":
+            self.status = "Preset cancelled."
+            return
+        self.status = f"Applying {name}..."
+        self.draw(stdscr)
+        try:
+            reply = self.remote.preset(name)
+        except RemoteError as exc:
+            self.status = str(exc)
+            return
+        self.status = str(reply.get("message") or reply.get("error") or "Preset sent.")
 
     def rename(self, stdscr: "curses.window") -> None:
         item = self.selected()
@@ -256,7 +285,7 @@ class App:
             line = f"{marker} {item.get('name', '?'):<28} {protocol:<8}"
             attr = curses.A_REVERSE if position == self.index else curses.A_NORMAL
             stdscr.addnstr(row, 0, line, max(1, width - 1), attr)
-        footer = "o on  x off  c color  b brightness  m mode  n rename  a all  r refresh  q quit"
+        footer = "o on  x off  c color  b brightness  m mode  p preset  n rename  a all  r refresh  q quit"
         stdscr.addnstr(max(0, height - 3), 0, footer, max(1, width - 1), curses.A_DIM)
         stdscr.addnstr(max(0, height - 2), 0, self.status, max(1, width - 1))
         stdscr.refresh()
@@ -319,6 +348,8 @@ class App:
                         self.apply("mode", value)
                     else:
                         self.status = "Mode cancelled."
+            elif key in (ord("p"), ord("P")):
+                self.preset(stdscr)
             elif key in (ord("n"), ord("N")):
                 self.rename(stdscr)
 

@@ -128,6 +128,11 @@ class ProtocolTests(unittest.TestCase):
             ("lotus", "brightness", "50", "7e000132ff00ff00ef"),
             ("lotus", "mode", "rainbow", "7e00038803000000ef"),
             ("lotus", "mode", "pulse", "7e00038b03000000ef"),
+            ("bledob", "power", "on", "7e0704ff00010201ef"),
+            ("bledob", "power", "off", "7e07040000000201ef"),
+            ("bledob", "color", "#ffa94d", "7e070503ffa94d10ef"),
+            ("bledob", "brightness", "50", "7e04013201ff0201ef"),
+            ("bledob", "mode", "pulse", "7e07038b03ffff00ef"),
             ("lotus", "mode", "strobe", "7e00039603000000ef"),
             ("happy", "power", "on", "cc2333"),
             ("happy", "power", "off", "cc2433"),
@@ -226,18 +231,33 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         # The dead client is already disconnected; no close I/O is attempted.
         self.assertFalse(factory.clients[0].connected)
 
-    async def test_does_not_resend_after_an_ambiguous_write_failure(self):
+    async def test_failed_write_is_retried_once_on_a_fresh_link(self):
         factory = ClientFactory()
-        sessions = BleSessions(client_factory=factory)
+        sessions = BleSessions(client_factory=factory, pace=0)
         await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"first")
         factory.clients[0].fail_next_writes = 1
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"retry")
+        # Every command is an absolute state, so resending is harmless: the
+        # dead link is dropped and the write lands on a new connection.
+        self.assertEqual(len(factory.clients), 2)
+        self.assertEqual([data for _, data in factory.clients[1].writes], [b"retry"])
+
+    async def test_write_failure_on_every_attempt_is_reported(self):
+        factory = ClientFactory()
+        factory.fail_writes = 3
+        sessions = BleSessions(client_factory=factory, pace=0)
         with self.assertRaisesRegex(OSError, "synthetic lost link"):
-            await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"retry")
-        # The write may already have reached the controller; do not send it
-        # again. The link is dropped and the caller sees the failure.
-        self.assertEqual(len(factory.clients), 1)
-        self.assertEqual([data for _, data in factory.clients[0].writes], [b"first"])
+            await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"x")
+        self.assertEqual(len(factory.clients), 3)
         self.assertEqual(sessions.sessions, {})
+
+    async def test_writes_to_one_light_are_paced(self):
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory, pace=0.1)
+        started = time.monotonic()
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"a")
+        await sessions.write("AA:BB:CC:DD:EE:FF", "char", b"b")
+        self.assertGreaterEqual(time.monotonic() - started, 0.09)
 
     async def test_deadline_stops_before_another_attempt(self):
         factory = ClientFactory()
@@ -300,7 +320,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sessions.sessions, {})
         self.assertEqual(factory.clients[0].disconnects, 1)
 
-    async def test_a_slow_connect_does_not_block_another_controller(self):
+    async def test_a_slow_connect_does_not_block_a_linked_controller(self):
         slow = "AA:BB:CC:DD:EE:FF"
         fast = "BB:CC:DD:EE:FF:AA"
 
@@ -310,13 +330,57 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 client.connect_delay = 0.3
             return client
 
-        sessions = BleSessions(client_factory=factory)
+        sessions = BleSessions(client_factory=factory, pace=0)
+        await sessions.write(fast, "char", b"link")
         first = asyncio.create_task(sessions.write(slow, "char", b"slow"))
         await asyncio.sleep(0.02)
         started = time.monotonic()
         await sessions.write(fast, "char", b"fast")
         self.assertLess(time.monotonic() - started, 0.2)
         await first
+
+    async def test_connects_never_overlap_on_the_adapter(self):
+        active = 0
+        peak = 0
+
+        class Tracking(FakeClient):
+            async def connect(self):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                await asyncio.sleep(0.05)
+                active -= 1
+                self.connected = True
+
+        sessions = BleSessions(client_factory=lambda a, timeout=10: Tracking(a, timeout))
+        await asyncio.gather(
+            sessions.write("AA:BB:CC:DD:EE:FF", "char", b"a"),
+            sessions.write("BB:CC:DD:EE:FF:AA", "char", b"b"),
+        )
+        self.assertEqual(peak, 1)
+
+    async def test_command_preempts_a_background_connect(self):
+        stuck = "AA:BB:CC:DD:EE:FF"
+        healthy = "BB:CC:DD:EE:FF:AA"
+
+        def factory(address, timeout=10):
+            client = FakeClient(address, timeout)
+            if address == stuck:
+                client.connect_delay = 5
+            return client
+
+        sessions = BleSessions(client_factory=factory, idle_s=0)
+        keepalive = asyncio.create_task(sessions.maintain([stuck], interval=0.01))
+        for _ in range(100):
+            if sessions._background is not None:
+                break
+            await asyncio.sleep(0.01)
+        started = time.monotonic()
+        await sessions.write(healthy, "char", b"now")
+        self.assertLess(time.monotonic() - started, 1.0)
+        keepalive.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await keepalive
 
     def test_reason_masks_colon_hyphen_compact_and_dotted_addresses(self):
         text = _reason(
@@ -432,7 +496,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         factory.clients[1].fail_next_writes = 2
         factory.fail_writes = 2
         result = await service.apply("", "power", "off")
-        self.assertEqual(result, "Done for 1 of 2 lights.")
+        self.assertEqual(result, "Done for 1 of 2 lights. Retrying Shelf in the background.")
         self.assertIn("Shelf:", service.describe())
 
     async def test_timeout_replaces_the_last_success_in_the_list(self):
@@ -452,7 +516,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertRaisesRegex(LightsError, "no answer within"),
         ):
             await service.apply("Desk", "power", "off")
-        self.assertIn("0 of 1 answered; no answer within", service.describe())
+        self.assertIn("0 of 1 answered; Desk: no answer within", service.describe())
         gate.set()
 
     async def test_unknown_and_disabled(self):

@@ -20,10 +20,14 @@ import json
 import logging
 import os
 import signal
+from pathlib import Path
 from typing import Any, Optional
 
+from . import protocol
 from .ble import BleSessions
+from .presets import PresetStore
 from .service import LightService, LightsError, parse_devices, parse_openrgb
+from .web import handle_web
 
 VERSION = "1.0.0"
 MAX_BODY = 1 << 20
@@ -194,7 +198,7 @@ async def read_request(reader: asyncio.StreamReader) -> Optional[tuple[str, str,
 
 
 async def send(writer: asyncio.StreamWriter, status: int, body: bytes = b"", content_type: str = "application/json") -> None:
-    reason = {200: "OK", 202: "Accepted", 204: "No Content", 401: "Unauthorized", 404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large", 503: "Service Unavailable"}.get(status, "Error")
+    reason = {200: "OK", 202: "Accepted", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large", 415: "Unsupported Media Type", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "Error")
     headers = [
         f"HTTP/1.1 {status} {reason}",
         f"Content-Type: {content_type}",
@@ -279,6 +283,11 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, mcp
         writer.close()
 
 
+def split_addr(addr: str) -> tuple[str, int]:
+    host, _, port_text = addr.rpartition(":")
+    return host or "0.0.0.0", int(port_text)
+
+
 async def serve(
     addr: str,
     token: str,
@@ -286,22 +295,37 @@ async def serve(
     openrgb_raw: str,
     idle_s: float,
     enabled: bool,
+    web_addr: str = "",
+    state_dir: str = "",
+    retry_ttl: float = 600.0,
 ) -> None:
-    host, _, port_text = addr.rpartition(":")
-    host = host or "0.0.0.0"
-    port = int(port_text)
+    host, port = split_addr(addr)
     service: Optional[LightService] = None
     mcp: Optional[LightsMcp] = None
     if enabled:
         devices = parse_devices(devices_raw) + parse_openrgb(openrgb_raw)
         if len(devices) > 20:
             raise LightsError("at most 20 lights")
-        service = LightService(devices, BleSessions(idle_s=idle_s))
+        service = LightService(devices, BleSessions(idle_s=idle_s), retry_ttl=retry_ttl)
         mcp = LightsMcp(service, token)
     server = await asyncio.start_server(
         lambda r, w: handle(r, w, mcp, token), host=host, port=port, limit=MAX_BODY + 65536
     )
+    web = None
+    store = PresetStore(Path(state_dir) / "presets.json" if state_dir else None)
+    if web_addr:
+        web_host, web_port = split_addr(web_addr)
+        web = await asyncio.start_server(
+            lambda r, w: handle_web(r, w, service, store), host=web_host, port=web_port, limit=MAX_BODY + 65536
+        )
+        log.info("lights: web page listening addr=%s", web_addr)
     expiry = asyncio.create_task(service.sessions.run_idle_expiry()) if service else None
+    keepalive = None
+    if service and idle_s <= 0:
+        ble = [d.address for d in service.devices if d.protocol in protocol.PROTOCOLS]
+        keepalive = asyncio.create_task(service.sessions.maintain(ble))
+        log.info("lights: keeping %d BLE light(s) connected", len(ble))
+    retries = asyncio.create_task(service.run_retries()) if service else None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signame in (signal.SIGINT, signal.SIGTERM):
@@ -317,10 +341,14 @@ async def serve(
     )
     async with server:
         await stop.wait()
-    if expiry:
-        expiry.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await expiry
+    if web:
+        web.close()
+        await web.wait_closed()
+    for task in (expiry, keepalive, retries):
+        if task:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
     if service:
         await service.sessions.close_all()
     log.info("lights: stopped")
@@ -334,15 +362,20 @@ def main() -> int:
     token = os.environ.get("LIGHTS_MCP_TOKEN", "").strip()
     devices = os.environ.get("LIGHTS_DEVICES", "").strip()
     if devices.startswith("@"):
-        from pathlib import Path
-
         devices = Path(devices[1:]).read_text(encoding="utf-8")
     openrgb = os.environ.get("LIGHTS_OPENRGB_DEVICES", "").strip()
     if openrgb.startswith("@"):
-        from pathlib import Path
-
         openrgb = Path(openrgb[1:]).read_text(encoding="utf-8")
     addr = os.environ.get("LIGHTS_MCP_ADDR", ":8790")
+    # Optional browser page; empty keeps it off. See web.py for its trust model.
+    web_addr = os.environ.get("LIGHTS_WEB_ADDR", "").strip()
+    # Writable directory for web presets; empty hides the presets panel.
+    state_dir = os.environ.get("LIGHTS_STATE_DIR", "").strip()
+    # Seconds a failed BLE command keeps retrying in the background; 0 disables.
+    try:
+        retry_ttl = float(os.environ.get("LIGHTS_RETRY_TTL", "600"))
+    except ValueError:
+        retry_ttl = 600.0
     try:
         idle_s = float(os.environ.get("LIGHTS_IDLE_SECONDS", "60"))
     except ValueError:
@@ -353,7 +386,7 @@ def main() -> int:
     if not enabled:
         log.info("lights: MCP disabled until opt-in, bearer and device list are configured")
     try:
-        asyncio.run(serve(addr, token, devices, openrgb, idle_s, enabled))
+        asyncio.run(serve(addr, token, devices, openrgb, idle_s, enabled, web_addr, state_dir, retry_ttl))
     except (OSError, ValueError, LightsError) as exc:
         log.error("lights: %s", exc)
         return 1

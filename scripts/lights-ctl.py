@@ -9,6 +9,12 @@ never leave the Pi. It is not an MCP tool and the model cannot call it.
     lights-ctl.py set --operation power --value on [--device NAME]
     lights-ctl.py set --operation color --value '#ff0000' --device NAME
     lights-ctl.py rename --device OLD --name NEW
+    lights-ctl.py presets
+    lights-ctl.py preset --name NAME
+
+Presets are the ones saved from the web page. They live in the service's
+``lights-state`` volume and are read and applied through the page's loopback
+API, so the page, this helper and the TUI share one list.
 """
 
 from __future__ import annotations
@@ -20,6 +26,8 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -325,6 +333,46 @@ def rename_light(args: argparse.Namespace) -> tuple[dict, int]:
     }, 0
 
 
+def web_call(path: str, body: object | None = None) -> dict:
+    """Call the lights web API on the Pi's loopback (published by Compose)."""
+    port = os.environ.get("CLANKA_LIGHTS_WEB_PORT", "").strip() or "8791"
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=40) as response:
+            reply = json.load(response)
+    except urllib.error.HTTPError as exc:
+        try:
+            reply = json.load(exc)
+        except (json.JSONDecodeError, ValueError):
+            reply = {}
+        raise CtlError(str(reply.get("error") or f"lights web API returned {exc.code}")) from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CtlError(f"lights web API unavailable: {exc}") from exc
+    if not isinstance(reply, dict):
+        raise CtlError("unexpected response from lights web API")
+    return reply
+
+
+def list_presets() -> tuple[dict, int]:
+    reply = web_call("/api/lights")
+    if not reply.get("presetsEnabled"):
+        raise CtlError("presets are not enabled on the lights service")
+    return {"ok": True, "presets": reply.get("presets") or []}, 0
+
+
+def apply_preset(args: argparse.Namespace) -> tuple[dict, int]:
+    reply = web_call("/api/preset", {"name": args.name})
+    if reply.get("ok"):
+        return {"ok": True, "message": reply.get("text", "Preset sent.")}, 0
+    return {"ok": False, "error": reply.get("text") or "preset failed"}, 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lights-ctl",
@@ -342,6 +390,10 @@ def build_parser() -> argparse.ArgumentParser:
     rename = sub.add_parser("rename", help="rename one saved light and reload the service")
     rename.add_argument("--device", required=True, help="current saved name or address")
     rename.add_argument("--name", required=True)
+
+    sub.add_parser("presets", help="print the presets saved from the web page as JSON")
+    preset = sub.add_parser("preset", help="apply one saved preset to its lights")
+    preset.add_argument("--name", required=True, help="preset name, exactly as saved")
     return parser
 
 
@@ -352,6 +404,10 @@ def main(argv: list[str] | None = None) -> int:
             result, code = list_devices()
         elif args.command == "set":
             result, code = set_light(args)
+        elif args.command == "presets":
+            result, code = list_presets()
+        elif args.command == "preset":
+            result, code = apply_preset(args)
         else:
             result, code = rename_light(args)
     except (CtlError, LightsError, ValueError, OSError) as exc:

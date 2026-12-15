@@ -39,7 +39,7 @@ MAX_SECONDS = 30.0
 # The scanner's own timeout should fire first. This is only a backstop for a
 # backend that accepts the call and then stops answering.
 SCAN_GRACE = 5.0
-PROTOCOLS = ("lotus", "happy")
+PROTOCOLS = ("lotus", "bledob", "happy")
 LOTUS_HINTS = ("elk", "bledom", "lotus")
 HAPPY_HINTS = ("happy", "triones", "ledble")
 # Same shape as lights.service.ADDRESS. The service stays authoritative; this
@@ -69,6 +69,8 @@ class Found:
 def suggest(name: str) -> str:
     """Return a name-based hint, never a detected protocol."""
     text = (name or "").casefold()
+    if "bledob" in text:
+        return "bledob"
     if any(hint in text for hint in LOTUS_HINTS):
         return "lotus"
     if any(hint in text for hint in HAPPY_HINTS):
@@ -265,7 +267,7 @@ def main(
         while protocol is None:
             try:
                 answer = read(
-                    f"Protocol for {row.name} (lotus/happy, suggested {row.suggestion}): "
+                    f"Protocol for {row.name} (lotus/bledob/happy, suggested {row.suggestion}): "
                 )
             except EOFError:
                 emit("Cancelled.")
@@ -277,7 +279,7 @@ def main(
                 emit("Cancelled.")
                 return 0
             else:
-                emit("Type lotus or happy; blank cancels.")
+                emit("Type lotus, bledob (ELK-BLEDOB) or happy; blank cancels.")
         devices.append({"address": row.address, "name": row.name, "protocol": protocol})
 
     for device in devices:

@@ -23,8 +23,10 @@ There is deliberately no scan tool. A model cannot enumerate nearby devices or
 reach an address that is not in the configured list.
 
 The HTTP endpoint is a stateless Streamable HTTP MCP implementation with a
-bearer token of at least 16 bytes. Compose publishes no port; only `core`
-joins the internal `core-lights` network. A missing token leaves the MCP
+bearer token of at least 16 bytes. Compose publishes it on host loopback
+(`127.0.0.1:8790`) for bare Hermes, and the internal `core-lights` network
+still carries it for the Docker `core`. The optional web page on `:8791` is
+also loopback-only; see [deploy/hermes/README.md](../../deploy/hermes/README.md#lights). A missing token leaves the MCP
 endpoint disabled while `/healthz` stays green, so a non-BLE deploy does not
 flap.
 
@@ -33,10 +35,13 @@ flap.
 | Variable | Meaning |
 | --- | --- |
 | `LIGHTS_MCP_TOKEN` | Required service-local bearer (16+ bytes). |
-| `LIGHTS_DEVICES` | JSON array of `{address, name, protocol}`. `protocol` is `lotus` or `happy`; at most 20; canonical `AA:BB:...` addresses. |
+| `LIGHTS_DEVICES` | JSON array of `{address, name, protocol}`. `protocol` is `lotus` (ELK-BLEDOM), `bledob` (ELK-BLEDOB framing) or `happy`; at most 20; canonical `AA:BB:...` addresses. |
 | `LIGHTS_OPENRGB_DEVICES` | Optional JSON array of `{host, port, name, controller}`. The host must be reachable from the `lights-egress` bridge; port defaults to 6742. |
-| `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). |
+| `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). `0` keeps every BLE light connected and retries a lost link every 20 s; Compose defaults to `0`. |
+| `LIGHTS_RETRY_TTL` | Seconds a failed BLE command keeps retrying in the background (default 600; `0` disables). |
+| `LIGHTS_STATE_DIR` | Writable directory for the web page presets (`presets.json`). Empty hides presets. Compose mounts the `lights-state` volume at `/state`. |
 | `LIGHTS_MCP_ADDR` | Listen address, default `:8790`. |
+| `LIGHTS_WEB_ADDR` | Optional browser page and JSON API (`/`, `GET /api/lights`, `POST /api/set`, `/api/presets`, `/api/preset`), off when empty. Compose sets `:8791`. No login: publish it on loopback and reach it through `tailscale serve`. |
 
 Copy the legacy `lights.devices` setting into `CLANKA_LIGHTS_DEVICES` in the
 private Compose `.env`; see `.env.example`. OpenRGB controllers go in
@@ -44,6 +49,30 @@ private Compose `.env`; see `.env.example`. OpenRGB controllers go in
 The container mounts the host BlueZ system bus and runs as the same host UID
 the legacy assistant used. The Compose policy allows that mount only for
 `assistant` and `lights`.
+
+## Reliability
+
+Every BLE command is an absolute state, so a failed write is retried once on
+a fresh link. Writes use an ATT write-with-response when the characteristic
+offers one, so a dead link fails instead of dropping the command silently.
+Writes to one controller are spaced 300 ms apart (ELK firmware drops
+back-to-back packets); different controllers still run in parallel. With
+`LIGHTS_IDLE_SECONDS=0` a lost link is reconnected in the background on the
+same schedule as retries below.
+
+A BLE command that still fails is queued for that light and retried in the
+background: after 3 s, then 5 s longer each time (3, 8, 13 … 58 s), then
+once a minute. Only the latest wanted state is kept (a new colour replaces a
+queued colour; "off" replaces everything), a later successful command
+settles the queue, and the queue expires after `LIGHTS_RETRY_TTL` seconds
+(default 600; `0` disables retries) so a light never changes long after the
+request. The web page tags a light "retrying…" while it has a queued command.
+
+## CLI presets
+
+`scripts/lights-ctl.py presets` lists the presets saved from the web page and
+`scripts/lights-ctl.py preset --name NAME` applies one; the TUI binds this to
+`p`. Both go through the page's loopback API, so all three share one list.
 
 ## Protocol parity
 

@@ -746,8 +746,8 @@ services:
   # The T-04 resident BLE lights service (ADR-0009). One long-lived Bleak
   # process owns the saved controllers, replacing the Go assistant's per-write
   # python helper with the same wire protocol and reconnect behaviour. It is
-  # the only new-stack service with the host BlueZ system bus, and it lives
-  # only on the internal core-lights network with a service-local bearer.
+  # the only new-stack service with the host BlueZ system bus. /mcp needs a
+  # service-local bearer; it and the web page are published on loopback only.
   # A missing token or device list leaves the MCP endpoint disabled and the
   # health check green, so a plain deploy does not flap.
   lights:
@@ -773,8 +773,16 @@ services:
     # the one non-internal bridge this service needs to reach an OpenRGB SDK
     # server on the desktop tailnet address. Keep it separate from core-egress.
     networks: [core-lights, lights-egress]
+    # Loopback only. Bare Hermes on the host reaches /mcp (bearer) on :8790;
+    # :8791 is the no-login web page that `tailscale serve` exposes to the
+    # tailnet (deploy/hermes/README.md). Docker can publish these because
+    # lights-egress is not internal.
+    ports:
+      - "127.0.0.1:${CLANKA_LIGHTS_MCP_PORT:-8790}:8790"
+      - "127.0.0.1:${CLANKA_LIGHTS_WEB_PORT:-8791}:8791"
     environment:
       LIGHTS_MCP_ADDR: ":8790"
+      LIGHTS_WEB_ADDR: ":8791"
       CLANKA_LIGHTS_ENABLED: ${CLANKA_LIGHTS_ENABLED:-}
       # Shared with core. Empty or shorter than 16 bytes disables the endpoint.
       LIGHTS_MCP_TOKEN: ${LIGHTS_MCP_TOKEN:-}
@@ -784,13 +792,19 @@ services:
       # Optional OpenRGB SDK controllers:
       # [{"host":"100.x.y.z","port":6742,"name":"PC case","controller":"ASRock B360M IB-R1"}]
       LIGHTS_OPENRGB_DEVICES: ${CLANKA_LIGHTS_OPENRGB_DEVICES:-}
-      LIGHTS_IDLE_SECONDS: ${CLANKA_LIGHTS_IDLE_SECONDS:-60}
+      # 0 keeps every BLE light connected and reconnects in the background:
+      # some controllers accept only a fraction of connects, so a fresh
+      # connect per command loses most commands.
+      LIGHTS_IDLE_SECONDS: ${CLANKA_LIGHTS_IDLE_SECONDS:-0}
+      # Web page presets (presets.json); the only writable state.
+      LIGHTS_STATE_DIR: /state
       TZ: ${TZ:-UTC}
     volumes:
       # BLE uses the host BlueZ daemon; never run a second bluetoothd. This is
       # the host system bus, so the service keeps the same trust boundary as
       # the legacy assistant. No D-Bus mount belongs on any other T-04 service.
       - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+      - lights-state:/state
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=2)"]
       interval: 10s
@@ -967,7 +981,7 @@ networks:
   core-voice:
     internal: true
   # Core and the resident BLE service share this link. The endpoint requires a
-  # service-local bearer and is never published on the host.
+  # service-local bearer; the host sees it only on loopback.
   core-lights:
     internal: true
   # Only the lights service joins this bridge. It carries the OpenRGB SDK
@@ -978,6 +992,8 @@ networks:
     internal: true
 
 volumes:
+  # Web page presets for the lights service. Nothing else mounts it.
+  lights-state:
   voice-state:
   # Hermes core state (ADR-0009): state.db, sessions, memories, skills, cron and
   # the seeded config/.env. Only core mounts this; never run a second gateway

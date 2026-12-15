@@ -108,9 +108,11 @@ and strobe.
 
 - Lotus Lantern: [ELK-BLEDOM community commands and characteristic FFF3](https://github.com/dave-code-ruiz/elkbledom/blob/master/custom_components/elkbledom/models.json)
   and [effect IDs](https://github.com/dave-code-ruiz/elkbledom/blob/master/custom_components/elkbledom/definitions.json).
-  This implements the zero-prefix `7e 00 … ef` ELK-BLEDOM variant. Other
-  firmware variants (including the `7e 07` version) need a separate driver;
-  a matching advertised name alone is no guarantee of compatibility.
+  `lotus` implements the zero-prefix `7e 00 … ef` ELK-BLEDOM variant.
+  `bledob` implements the `7e 07` ELK-BLEDOB framing from
+  [captured BLEDOB commands](https://github.com/8none1/elk-bledob#bluetooth-le-commands)
+  on the same FFF3 characteristic. A matching advertised name alone is no
+  guarantee of compatibility; confirm a new controller by watching it.
 - HappyLighting: [Triones byte formats, FFD9 and built-in modes](https://github.com/madhead/saberlight/blob/master/protocols/Triones/protocol.md)
   and [Python implementation](https://github.com/DmitriyBukreev/trionesDevice).
   Brightness has no command of its own, so it sends the last colour set on

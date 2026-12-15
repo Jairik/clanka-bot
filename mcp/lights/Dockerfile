@@ -7,10 +7,12 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
 WORKDIR /app
 COPY . /app/lights
+# A fresh lights-state volume copies this owner, so presets are writable.
+RUN mkdir /state && chown 1000:1000 /state
 
 # Compose runs this as the host UID that owns the BlueZ D-Bus access, the same
-# UID the legacy assistant used. The image has no writable application state.
+# UID the legacy assistant used. The only writable state is /state (presets).
 USER 1000:1000
 ENV HOME=/tmp PYTHONUNBUFFERED=1
-EXPOSE 8790
+EXPOSE 8790 8791
 ENTRYPOINT ["python", "-m", "lights.mcp"]

@@ -99,7 +99,7 @@ class AlarmService:
         wake_log = Path(cfg["wake_log"]).expanduser() if cfg["wake_log"] else settings_mod.hermes_home() / "logs" / "agent.log"
         self.wake = LogWatcher(wake_log, cfg["wake_pattern"], self._on_wake)
         self._live_key = (cfg["timezone"], cfg["wake_log"], cfg["wake_pattern"])
-        self.ears = ears if ears is not None else StopListener(self.settings, self._on_heard)
+        self.ears = ears if ears is not None else StopListener(self.settings, self._on_heard, clock=self.book.clock)
         self.stopping = threading.Event()
         self.started = time.time()
 
@@ -171,6 +171,7 @@ class AlarmService:
         if not ringing:
             if self.player.current_key() and not self.player.current_key().startswith("test-"):
                 self.player.ring(None)
+                stop_speech()   # a label announcement still talking about an alarm that's gone
             self.wake.stop()
             self.ears.stop()
             return
@@ -184,27 +185,35 @@ class AlarmService:
         else:
             self.ears.stop()
 
-    def _on_heard(self, action: str, phrase: str) -> None:
-        """The stop listener heard a phrase while ringing (called on its thread, lock not held)."""
+    def _on_heard(self, action: str, phrase: str, heard_at: Optional[float] = None) -> bool:
+        """The stop listener heard a phrase while ringing (its thread, lock not held). True = acted on it."""
         cfg = self.settings()
         if speech_recent():
             # The label announcement plays on the normal speaker, outside the echo canceller, so
             # "Stop the oven." would otherwise stop its own alarm.
             log.info("voice %s (%r) ignored: the Pi was talking", action, phrase)
-            return
+            return False
+        with self.lock:
+            heard_at = self.book.clock() if heard_at is None else heard_at
+            # Only rings that were already ringing when the phrase was heard: a "stop" that waited on
+            # the lock while alarm A was dismissed and B started must not stop B.
+            ring_ids = [a.ring_id for a in self.book.ringing() if a.ring_id and (a.rang_at or 0) <= heard_at]
+        if not ring_ids:
+            return False
         try:
             if action == "snooze":
-                done = self.snooze({"source": "voice"})["snoozed"]
+                done = self.snooze({"source": "voice", "ring_ids": ring_ids})["snoozed"]
                 reply = f"Snoozed for {cfg['snooze_minutes']} minutes." if done else ""
             else:
-                done = self.dismiss({"source": "voice", "debrief": "speak"})["dismissed"]
+                done = self.dismiss({"source": "voice", "debrief": "speak", "ring_ids": ring_ids})["dismissed"]
                 reply = "Alarm off." if done else ""
         except ApiError as exc:
             log.info("voice %s ignored: %s", action, exc)
-            return
+            return False
         log.info("voice %s (%r): %d alarm(s)", action, phrase, len(done))
         if reply:
             threading.Thread(target=self.say, args=(reply, cfg), daemon=True).start()
+        return bool(done)
 
     def _on_wake(self) -> None:
         with self.lock:
@@ -363,7 +372,7 @@ class AlarmService:
         with self.lock:
             try:
                 done = self.book.snooze(body.get("ids") or None, minutes=body.get("minutes"),
-                                        source=str(body.get("source") or ""))
+                                        source=str(body.get("source") or ""), ring_ids=body.get("ring_ids") or None)
             except BookError as exc:
                 raise ApiError(str(exc)) from None
             self._sync_player_locked()

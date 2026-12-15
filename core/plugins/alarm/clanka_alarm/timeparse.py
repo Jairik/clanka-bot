@@ -327,11 +327,14 @@ def parse_wall(text: str) -> str:
     t = re.sub(r"^(?:set )?(?:an? )?(?:alarm )?(?:for |at |@ ?)?", "", t).strip()
     hint = None
     for pattern, value in ((r"\b(?:in the )?morning\b", "am"), (r"\b(?:in the )?(?:afternoon|evening)\b", "pm"),
-                           (r"\bat night\b", "pm")):
+                           (r"\bat night\b", "night")):
         if re.search(pattern, t):
             hint, t = value, re.sub(pattern, " ", t).strip()
     candidates, explicit = _parse_time_of_day(t)
-    if not explicit:
+    if not explicit and hint == "night":
+        # "12 at night" is midnight, as it is for a one-off alarm; other hours mean the evening.
+        candidates = [c for c in candidates if c[0] == 0] or [c for c in candidates if c[0] >= 12] or candidates[:1]
+    elif not explicit:
         candidates = [c for c in candidates if (c[0] >= 12) == (hint == "pm")] or candidates[:1]
     hour, minute = candidates[0]
     return f"{hour:02d}:{minute:02d}"

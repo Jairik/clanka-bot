@@ -58,7 +58,7 @@ def ears_env(sandbox, tmp_path):
 
 
 def make(cfg, heard):
-    return vs.StopListener(lambda: cfg, lambda action, phrase: heard.append((action, phrase)))
+    return vs.StopListener(lambda: cfg, lambda action, phrase, at=None: heard.append((action, phrase)) or True)
 
 
 def pids(sandbox, name):
@@ -110,13 +110,33 @@ def test_capture_uses_the_echo_cancelled_source_when_it_exists(sandbox, ears_env
     ears.stop()
 
 
-def test_capture_falls_back_to_the_default_mic(sandbox, ears_env):
+def test_no_raw_mic_when_the_echo_cancelled_one_is_missing(sandbox, ears_env):
+    """Without echo cancellation the mic hears the alarm itself; a lyric could stop it."""
     cfg, _ = ears_env
     ears = make({**cfg, "listen_source": "not_there"}, [])
+    ears.start()
+    assert wait_for(lambda: ears.last_error and "echo-cancelled mic not_there is missing" in ears.last_error)
+    assert not sandbox.log_lines("parec ")
+    ears.stop()
+
+
+def test_listen_source_blank_uses_the_default_mic_on_purpose(sandbox, ears_env):
+    cfg, _ = ears_env
+    ears = make({**cfg, "listen_source": ""}, [])
     ears.start()
     assert wait_for(lambda: sandbox.log_lines("parec "))
     assert "--device" not in sandbox.log_lines("parec ")[0]
     assert wait_for(lambda: ears.listening) and ears.source == ""
+    ears.stop()
+
+
+def test_an_ignored_phrase_does_not_start_the_debounce(sandbox, ears_env):
+    cfg, write_spotter = ears_env
+    write_spotter('{"heard": "stop"}', '{"heard": "stop"}')
+    calls = []
+    ears = vs.StopListener(lambda: cfg, lambda action, phrase, at=None: calls.append(action) and False)
+    ears.start()
+    assert wait_for(lambda: len(calls) == 2), calls
     ears.stop()
 
 
@@ -126,7 +146,7 @@ def test_stop_from_inside_on_heard_does_not_deadlock(sandbox, ears_env):
     done = threading.Event()
     box = {}
 
-    def on_heard(action, phrase):
+    def on_heard(action, phrase, at=None):
         box["ears"].stop()   # the daemon dismisses, which stops the listener, on this same thread
         done.set()
 
@@ -259,3 +279,19 @@ def test_speech_recent_tracks_the_speak_command(sandbox):
     debrief_mod.speak("Stop the oven.", {**settings_mod.DEFAULTS})
     assert debrief_mod.speech_recent()
     assert not debrief_mod.speech_recent(grace=0.0)
+
+
+def test_a_late_stop_does_not_dismiss_an_alarm_that_started_after_it_was_heard(harness, fake_ears):
+    ring_now(harness)
+    heard_at = harness.clock()
+    harness.call("POST", "/api/dismiss", {"debrief": "none"})   # A is stopped some other way
+    harness.add("1m", label="eggs")
+    harness.tick(61)                                            # B starts ringing
+    assert harness.service._on_heard("stop", "stop", heard_at) is False
+    assert [a.label for a in harness.service.book.ringing()] == ["eggs"]
+
+
+def test_snooze_honours_ring_ids(harness):
+    ring_now(harness)
+    assert harness.call("POST", "/api/snooze", {"ring_ids": ["nope"]})[1]["snoozed"] == []
+    assert harness.service.book.ringing()

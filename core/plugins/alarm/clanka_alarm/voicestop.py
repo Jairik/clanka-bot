@@ -59,9 +59,11 @@ def model_dir(cfg: dict) -> Path:
 
 
 class StopListener:
-    def __init__(self, settings: Callable[[], dict], on_heard: Callable[[str, str], None]):
+    def __init__(self, settings: Callable[[], dict], on_heard: Callable[..., bool],
+                 clock: Callable[[], float] = time.time):
         self.settings = settings
         self.on_heard = on_heard
+        self.clock = clock
         self._lock = threading.Lock()
         self._stop: Optional[threading.Event] = None
         self._thread: Optional[threading.Thread] = None
@@ -82,6 +84,18 @@ class StopListener:
             return "parec is not installed"
         if not phrase_actions(cfg):
             return "no stop or snooze phrases are set"
+        return None
+
+    @staticmethod
+    def source_problem(cfg: dict, env: dict) -> Optional[str]:
+        """Refuse the raw mic when the echo-cancelled one is configured but missing.
+
+        Without echo cancellation the mic hears the alarm itself, so a song lyric could stop it.
+        Set ``listen_source`` to "" to listen on the default mic on purpose.
+        """
+        wanted = cfg.get("listen_source") or ""
+        if wanted and not pick_device("sources", wanted, env):
+            return f"echo-cancelled mic {wanted} is missing (is rbpi's filter-chain.service running?)"
         return None
 
     @property
@@ -119,6 +133,13 @@ class StopListener:
                 self.last_error = problem
                 stop.wait(30)
                 continue
+            source_problem = self.source_problem(cfg, audio_env(cfg))
+            if source_problem:
+                if source_problem != self.last_error:
+                    log.warning("not listening for stop: %s", source_problem)
+                self.last_error = source_problem
+                stop.wait(10)
+                continue
             try:
                 ready = self._listen_once(cfg, stop)
             except Exception as exc:  # noqa: BLE001 - the worker must never die while ringing
@@ -146,6 +167,7 @@ class StopListener:
         errlog = tempfile.TemporaryFile()
         procs: list[subprocess.Popen] = []
         ready = False
+        began = time.monotonic()
         try:
             first = subprocess.Popen(guard + capture, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=errlog, env=env, process_group=0)
@@ -175,10 +197,11 @@ class StopListener:
                     phrase = clean_phrase(event["heard"])
                     now = time.monotonic()
                     if phrase in actions and now >= quiet_until:
-                        quiet_until = now + DEBOUNCE_SECONDS
                         self.last_heard = phrase
                         log.info("heard %r", phrase)
-                        self.on_heard(actions[phrase], phrase)
+                        # Debounce only a phrase that was acted on; an ignored one must not mute the next.
+                        if self.on_heard(actions[phrase], phrase, self.clock()):
+                            quiet_until = now + DEBOUNCE_SECONDS
         except _Stopped:
             pass
         except (OSError, ValueError) as exc:
@@ -198,7 +221,8 @@ class StopListener:
                 self.last_error = f"stop listener exited: {detail or 'no output'}"
                 log.warning(self.last_error)
             errlog.close()
-        return ready
+        # "ready" then an immediate exit (parec died) is a failure, so the retry backs off.
+        return ready and time.monotonic() - began > 5
 
 
 class _Stopped(Exception):

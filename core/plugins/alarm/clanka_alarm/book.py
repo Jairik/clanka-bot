@@ -223,15 +223,16 @@ class AlarmBook:
         return done
 
     def snooze(self, ids: Optional[Iterable[str]] = None, *, minutes: Optional[float] = None,
-               source: str = "") -> list[Alarm]:
+               source: str = "", ring_ids: Optional[Iterable[str]] = None) -> list[Alarm]:
         now = self.clock()
         minutes = float(minutes if minutes is not None else self.settings()["snooze_minutes"])
         if not 0 < minutes <= 240:
             raise BookError("snooze for 1 to 240 minutes")
         targets = self.ringing() if not ids else [self.find(i) for i in ids]
+        wanted = set(ring_ids or ())
         done = []
         for alarm in targets:
-            if alarm.state != "ringing":
+            if alarm.state != "ringing" or (wanted and alarm.ring_id not in wanted):
                 continue
             alarm.state, alarm.due, alarm.rang_at, alarm.ring_id = "snoozed", now + minutes * 60, None, None
             alarm.snoozes += 1

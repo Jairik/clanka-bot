@@ -373,3 +373,19 @@ def test_a_player_that_cannot_start_records_an_error_and_survives(sandbox, audio
     assert player._thread.is_alive()
     player.ring(None)
     assert player.current_key() is None
+
+
+def test_the_fallback_beep_sticks_for_the_rest_of_the_ring(sandbox, tmp_path, make_player):
+    """bad, bad, bad, beep, beep, ... and never back to the broken file within one ring."""
+    sandbox.stub("ffmpeg", 'echo "ffmpeg $$ $*" >> "$LOG"\ncase "$*" in *broken*) exit 1;; esac\nexit 0')
+    sandbox.stub("pacat", 'cat >/dev/null; exit 0')
+    broken, beep = tmp_path / "broken.mp3", tmp_path / "beep.wav"
+    broken.write_bytes(b"x")
+    beep.write_bytes(b"RIFF")
+    player = make_player()
+    player.fallback = lambda: beep
+    player.ring(Session(key="r", path=broken, label="x"))
+    assert wait_for(lambda: len(sandbox.log_lines("ffmpeg ")) >= 8, timeout=8)
+    player.ring(None)
+    order = ["broken" if "broken" in ln else "beep" for ln in sandbox.log_lines("ffmpeg ")]
+    assert order[:3] == ["broken"] * 3 and set(order[3:]) == {"beep"}, order

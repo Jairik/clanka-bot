@@ -68,16 +68,17 @@ def audio_problem(settings: dict) -> Optional[str]:
     return None
 
 
-_DEVICES: dict[str, tuple[float, set[str]]] = {}
+_DEVICES: dict[tuple[str, str], tuple[float, set[str]]] = {}
 _DEVICES_LOCK = threading.Lock()
 
 
 def pulse_devices(kind: str, env: dict[str, str]) -> Optional[set[str]]:
     """Names of the server's ``sinks`` or ``sources``, cached 5 s; ``None`` when pactl can't tell."""
     now = time.monotonic()
+    key = (kind, env.get("PULSE_SERVER", ""))
     with _DEVICES_LOCK:
-        hit = _DEVICES.get(kind)
-        if hit and now - hit[0] < 5:
+        hit = _DEVICES.get(key)
+        if hit and now - hit[0] < 2:
             return hit[1]
     pactl = shutil.which("pactl")
     if not pactl:
@@ -91,8 +92,13 @@ def pulse_devices(kind: str, env: dict[str, str]) -> Optional[set[str]]:
         return None
     names = {cols[1] for cols in (line.split("\t") for line in out.stdout.splitlines()) if len(cols) > 1}
     with _DEVICES_LOCK:
-        _DEVICES[kind] = (now, names)
+        _DEVICES[key] = (now, names)
     return names
+
+
+def forget_devices() -> None:
+    with _DEVICES_LOCK:
+        _DEVICES.clear()
 
 
 def pick_device(kind: str, wanted: str, env: dict[str, str]) -> str:
@@ -196,7 +202,7 @@ class Player:
 
     def _run(self) -> None:
         """The only player thread: an exception in one loop is logged and retried, never fatal."""
-        state = {"failures": 0, "announced": None, "loops": {}}
+        state = {"failures": 0, "announced": None, "loops": {}, "fallback": None}
         while not self._stopping:
             try:
                 self._step(state)
@@ -212,7 +218,7 @@ class Player:
             session, paused = self._session, self._paused_until - time.monotonic()
         if session is None:
             self.playing = False
-            state["failures"], state["announced"] = 0, None
+            state["failures"], state["announced"], state["fallback"] = 0, None, None
             self._wait(3600)
             return
         if paused > 0:
@@ -225,7 +231,12 @@ class Player:
                 if self._session is session:
                     self._session = None
             return
-        path = session.path if state["failures"] < 3 else self.fallback()
+        # Once a sound has failed three times in a row, this ring keeps the built-in beep: one good
+        # beep must not send it back to the broken file (three silent loops per beep).
+        if state["failures"] >= 3:
+            state["fallback"] = session.key
+        on_fallback = state.get("fallback") == session.key
+        path = self.fallback() if on_fallback else session.path
         ok, interrupted = self._play_once(session, path)
         loops[session.key] = loops.get(session.key, 0) + 1
         if len(loops) > 50:
@@ -233,9 +244,12 @@ class Player:
         if interrupted:
             return
         if ok:
-            state["failures"], self.last_error = 0, None
+            state["failures"] = 0
+            if not on_fallback:
+                self.last_error = None
         else:
             state["failures"] += 1
+            forget_devices()   # a vanished echo-cancel sink must not be reused from the cache
             if state["failures"] == 3:
                 log.warning("sound %s failed 3 times; switching to the built-in beep", session.path)
             if state["failures"] > 6:
@@ -280,6 +294,10 @@ class Player:
         started = time.monotonic()
         # stderr goes to a file, not a pipe: a chatty child can never block on a full pipe, and the
         # tail is still readable after the process is gone.
+        with self._lock:
+            # pick_device may have taken a moment; a Stop in that window must not start a new loop.
+            if self._session is not session or self._stopping:
+                return True, True
         errlog = tempfile.TemporaryFile()
         try:
             first = subprocess.Popen(guard + commands[0], stdin=subprocess.DEVNULL,

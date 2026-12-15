@@ -211,3 +211,9 @@ def test_labels_with_spaces_and_unicode_reach_the_daemon(harness):
     client = Client(url=harness.base)
     alarm = client.post("/api/alarms/" + seg("café / wake?"), {"enabled": False})["alarm"]
     assert alarm["label"] == "café / wake?" and alarm["enabled"] is False
+
+
+def test_repeating_12_at_night_is_midnight():
+    from alarm_plugin.clanka_alarm import timeparse as tp
+    assert tp.parse_wall("12 at night") == "00:00"
+    assert tp.parse_wall("10 at night") == "22:00"

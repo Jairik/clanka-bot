@@ -15,10 +15,13 @@ import time
 import logging
 import unicodedata
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import TYPE_CHECKING, Iterable, Optional
 
 from . import openrgb, protocol
 from .ble import BleSessions, mask_addresses
+
+if TYPE_CHECKING:
+    from .effects import EffectEngine
 
 log = logging.getLogger("lights")
 ADDRESS = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
@@ -238,6 +241,10 @@ class LightService:
         # colour change.
         self._locks: dict[str, asyncio.Lock] = {}
         self._last = "No command sent yet."
+        self.effects: Optional["EffectEngine"] = None
+
+    def attach_effects(self, engine: "EffectEngine") -> None:
+        self.effects = engine
 
     def _lock(self, address: str) -> asyncio.Lock:
         lock = self._locks.get(address)
@@ -493,10 +500,14 @@ class LightService:
             raise LightsError("no lights selected")
         return chosen
 
-    async def apply(self, device: str, operation: str, value: str) -> str:
-        return await self.apply_to(select(device, self.devices), operation, value)
+    async def apply(
+        self, device: str, operation: str, value: str, *, user: bool = True
+    ) -> str:
+        return await self.apply_to(select(device, self.devices), operation, value, user=user)
 
-    async def apply_to(self, chosen: list[Device], operation: str, value: str) -> str:
+    async def apply_to(
+        self, chosen: list[Device], operation: str, value: str, *, user: bool = True
+    ) -> str:
         ble = [item for item in chosen if item.protocol != openrgb.PROTOCOL_NAME]
         desktop = [item for item in chosen if item.protocol == openrgb.PROTOCOL_NAME]
         if desktop and operation == "mode":
@@ -507,6 +518,10 @@ class LightService:
                 protocol.encode(ble[0].protocol, operation, value, "")
             except ValueError as exc:
                 raise LightsError(str(exc)) from exc
+        if user and self.effects is not None:
+            # User commands win over alarms: cancel effects without restoring
+            # and record what the user just asked for as the new baseline.
+            self.effects.on_user_command(chosen, operation, value)
 
         deadline = time.monotonic() + WRITE_BUDGET
         tasks = []
@@ -547,6 +562,32 @@ class LightService:
             tail = f" Retrying {', '.join(retrying)} in the background." if retrying else ""
             return f"Done for {done} of {len(chosen)} lights.{tail}"
         return "Light command sent."
+
+    async def write_direct(
+        self, chosen: list[Device], ops: list[tuple[str, str]]
+    ) -> list[tuple[Device, Optional[str]]]:
+        """Send raw operations without queueing retries or touching the baseline.
+
+        Used by sunrise ramp start and steps: a failed step is reported to the
+        caller and never enters the background retry queue, because the next
+        wall-clock step supersedes it.
+        """
+        deadline = time.monotonic() + WRITE_BUDGET
+        order = sorted(
+            chosen,
+            key=lambda d: (not self.sessions.is_connected(d.address), self.sessions.failures(d.address)),
+        )
+
+        async def one(item: Device) -> tuple[Device, Optional[str]]:
+            try:
+                await self._write_one(item, ops, deadline)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - reported to the caller per light
+                return item, reason(exc)
+            return item, None
+
+        return await asyncio.gather(*(one(item) for item in order))
 
 
 def reason(exc: BaseException) -> str:

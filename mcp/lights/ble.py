@@ -203,6 +203,11 @@ class BleSessions:
         self._backoff_base = backoff_base
         self._backoff_cap = backoff_cap
         self._stable_after = stable_after
+        # Alarm prepare holds links warm: connect on demand in the background
+        # and skip idle expiry for each address until its deadline.
+        self._hold_until: dict[str, float] = {}
+        self._hold_tasks: set[asyncio.Task] = set()
+        self._hold_connecting: set[str] = set()
 
     @property
     def sessions(self) -> dict[str, Session]:
@@ -347,6 +352,16 @@ class BleSessions:
             # includes a first connect that has no session yet. Waiting on the
             # lock lets the write register or fail, then the drop closes it.
             addresses = list(self._locks)
+            hold_tasks = list(self._hold_tasks)
+        self._hold_until.clear()
+        for task in hold_tasks:
+            if not task.done():
+                task.cancel()
+        for task in hold_tasks:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
         for address in addresses:
             async with await self._lock_for(address):
                 await self._drop(address)
@@ -518,18 +533,100 @@ class BleSessions:
             task.cancel()
             await asyncio.wait([task])
 
+    async def hold(self, addresses: list[str], seconds: float) -> None:
+        """Connect addresses on demand in the background and hold off idle expiry.
+
+        Returns at once. The connect path preempts a background keepalive like a
+        command does and is allowed while Bluetooth audio is playing.
+        """
+        if seconds <= 0 or self._closing:
+            return
+        deadline = self._clock() + seconds
+        for address in addresses:
+            self._hold_until[address] = deadline
+            if self._closing or self.is_connected(address) or address in self._hold_connecting:
+                continue
+            self._hold_connecting.add(address)
+            task = asyncio.create_task(self._connect_for_hold(address))
+            self._hold_tasks.add(task)
+            task.add_done_callback(self._hold_done)
+
+    def _hold_done(self, task: asyncio.Task) -> None:
+        self._hold_tasks.discard(task)
+        if not task.cancelled():
+            try:
+                task.exception()
+            except Exception:  # noqa: BLE001 - already logged in _connect_for_hold
+                pass
+
+    async def _connect_for_hold(self, address: str, timeout: float = 10.0) -> None:
+        try:
+            if self._closing or self.is_connected(address):
+                return
+            await self._preempt_background()
+            lock = await self._lock_for(address)
+            async with lock:
+                if self._closing or self.is_connected(address):
+                    return
+                await self._drop(address)
+                await self._preempt_background()
+                started = time.monotonic()
+                try:
+                    async with asyncio.timeout(timeout):
+                        await self._adapter.acquire()
+                    try:
+                        client = self._factory(address, timeout=timeout)
+                        async with asyncio.timeout(timeout):
+                            await client.connect()
+                    finally:
+                        self._adapter.release()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - prepare is best effort
+                    self._failures[address] = self._failures.get(address, 0) + 1
+                    log.info(
+                        "lights: prepare connect %s failed after %.1fs: %s",
+                        address[-5:],
+                        time.monotonic() - started,
+                        _reason(exc),
+                    )
+                    return
+                if self._closing:
+                    try:
+                        await client.disconnect()
+                    except Exception:  # noqa: BLE001 - shutdown cleanup
+                        pass
+                    return
+                now = self._clock()
+                self._sessions[address] = Session(client, used=now, since=now)
+                self._next_try.pop(address, None)
+                log.info(
+                    "lights: prepare connected %s in %.1fs",
+                    address[-5:],
+                    time.monotonic() - started,
+                )
+        finally:
+            self._hold_connecting.discard(address)
+
     async def expire(self) -> None:
         """Drop sessions idle past the limit. A missing clock tick is harmless."""
         if self._idle_s <= 0:
             return
-        cutoff = self._clock() - self._idle_s
+        now = self._clock()
+        for address, until in list(self._hold_until.items()):
+            if until <= now:
+                self._hold_until.pop(address, None)
+        cutoff = now - self._idle_s
+        held = set(self._hold_until)
         async with self._registry:
             rows = list(self._sessions.items())
         for address, session in rows:
-            if session.used > cutoff:
+            if address in held or session.used > cutoff:
                 continue
             async with await self._lock_for(address):
                 current = self._sessions.get(address)
+                if self._hold_until.get(address, float("-inf")) > self._clock():
+                    continue
                 if current is not None and current.used <= cutoff:
                     await self._drop(address)
 

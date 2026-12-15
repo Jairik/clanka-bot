@@ -18,14 +18,17 @@ import contextlib
 import hmac
 import json
 import logging
+import math
 import os
 import signal
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import parse_qs
 
 from . import protocol
 from .audio import AudioProbe, DEFAULT_SINK
 from .ble import BleSessions
+from .effects import EffectEngine, EffectsError
 from .presets import PresetStore
 from .service import LightService, LightsError, parse_devices, parse_openrgb
 from .web import handle_web
@@ -217,6 +220,84 @@ async def send(writer: asyncio.StreamWriter, status: int, body: bytes = b"", con
         pass
 
 
+def parse_json_object(body: bytes) -> dict:
+    try:
+        value = json.loads(body or b"null")
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise EffectsError("invalid JSON") from exc
+    if not isinstance(value, dict):
+        raise EffectsError("invalid request")
+    return value
+
+
+async def handle_effects(
+    writer: asyncio.StreamWriter,
+    method: str,
+    path: str,
+    query: str,
+    headers: dict[str, str],
+    body: bytes,
+    mcp: Optional[LightsMcp],
+    token: str,
+) -> None:
+    if mcp is None:
+        await send(writer, 503, b'{"error":"lights integration disabled"}')
+        return
+    engine = getattr(mcp.service, "effects", None)
+    if engine is None:
+        await send(writer, 503, b'{"error":"lights integration disabled"}')
+        return
+    if not bearer_ok(headers.get("authorization", ""), token):
+        await send(writer, 401, b'{"error":"unauthorized"}')
+        return
+    try:
+        if path == "/v1/effects":
+            if method != "GET":
+                await send(writer, 405, b'{"error":"method not allowed"}')
+                return
+            await send(writer, 200, json.dumps(engine.snapshot()).encode())
+            return
+        if path == "/v1/prepare":
+            if method != "POST":
+                await send(writer, 405, b'{"error":"method not allowed"}')
+                return
+            args = parse_json_object(body)
+            seconds = args.get("seconds")
+            if (
+                isinstance(seconds, bool)
+                or not isinstance(seconds, (int, float))
+                or not math.isfinite(seconds)
+                or not 1 <= seconds <= 600
+            ):
+                raise EffectsError("seconds must be 1-600")
+            addresses = [
+                item.address for item in mcp.service.devices if item.protocol in protocol.PROTOCOLS
+            ]
+            await mcp.service.sessions.hold(addresses, float(seconds))
+            await send(writer, 200, b'{"ok":true}')
+            return
+        owner = path[len("/v1/effects/") :]
+        if method == "PUT":
+            args = parse_json_object(body)
+            result = await engine.put(owner, args)
+            await send(writer, 200, json.dumps(result).encode())
+            return
+        if method == "DELETE":
+            restore = None
+            params = parse_qs(query, keep_blank_values=True)
+            if "restore" in params:
+                values = params["restore"]
+                if len(values) != 1:
+                    raise EffectsError("invalid restore")
+                restore = values[0]
+            result = await engine.delete(owner, restore)
+            await send(writer, 200, json.dumps(result).encode())
+            return
+        await send(writer, 405, b'{"error":"method not allowed"}')
+    except EffectsError as exc:
+        await send(writer, 400, json.dumps({"error": str(exc)}).encode())
+
+
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, mcp: Optional[LightsMcp], token: str) -> None:
     try:
         try:
@@ -230,12 +311,16 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, mcp
         if request is None:
             return
         method, target, headers, body = request
-        if target.split("?", 1)[0] == "/healthz" and method == "GET":
+        path, _, query = target.partition("?")
+        if path == "/healthz" and method == "GET":
             enabled = mcp is not None
             payload = json.dumps({"status": "ok", "enabled": enabled}).encode()
             await send(writer, 200, payload)
             return
-        if target.split("?", 1)[0] != "/mcp":
+        if path == "/v1/prepare" or path == "/v1/effects" or path.startswith("/v1/effects/"):
+            await handle_effects(writer, method, path, query, headers, body, mcp, token)
+            return
+        if path != "/mcp":
             await send(writer, 404, b'{"error":"not found"}')
             return
         if mcp is None:
@@ -304,19 +389,22 @@ async def serve(
     host, port = split_addr(addr)
     service: Optional[LightService] = None
     mcp: Optional[LightsMcp] = None
+    effects: Optional[EffectEngine] = None
     probe = AudioProbe(audio_sink)
+    store = PresetStore(Path(state_dir) / "presets.json" if state_dir else None)
     if enabled:
         devices = parse_devices(devices_raw) + parse_openrgb(openrgb_raw)
         if len(devices) > 20:
             raise LightsError("at most 20 lights")
         sessions = BleSessions(idle_s=idle_s, is_audio_playing=probe.playing)
         service = LightService(devices, sessions, retry_ttl=retry_ttl)
+        baseline_path = Path(state_dir) / "baseline.json" if state_dir else None
+        effects = EffectEngine(service, store, baseline_path)
         mcp = LightsMcp(service, token)
     server = await asyncio.start_server(
         lambda r, w: handle(r, w, mcp, token), host=host, port=port, limit=MAX_BODY + 65536
     )
     web = None
-    store = PresetStore(Path(state_dir) / "presets.json" if state_dir else None)
     if web_addr:
         web_host, web_port = split_addr(web_addr)
         web = await asyncio.start_server(
@@ -355,6 +443,8 @@ async def serve(
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+    if effects:
+        await effects.close()
     if service:
         await service.sessions.close_all()
     log.info("lights: stopped")

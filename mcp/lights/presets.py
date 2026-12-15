@@ -102,12 +102,12 @@ def steps(setting: dict) -> list[tuple[str, str]]:
     return [("color", setting["color"]), ("brightness", str(setting["brightness"]))]
 
 
-async def apply(service: LightService, preset: dict) -> tuple[bool, str]:
+async def apply(service: LightService, preset: dict, *, user: bool = True) -> tuple[bool, str]:
     async def one(light: str, setting: dict) -> Optional[tuple[str, str]]:
         try:
             chosen = select(light, service.devices)
             for operation, value in steps(setting):
-                await service.apply_to(chosen, operation, value)
+                await service.apply_to(chosen, operation, value, user=user)
         except LightsError as exc:
             return light, str(exc)
         return None

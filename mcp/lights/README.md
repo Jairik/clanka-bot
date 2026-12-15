@@ -30,6 +30,34 @@ also loopback-only; see [deploy/hermes/README.md](../../deploy/hermes/README.md#
 endpoint disabled while `/healthz` stays green, so a non-BLE deploy does not
 flap.
 
+## Effects API (for alarmd)
+
+The same bearer-protected listener also serves a non-MCP JSON API for the
+alarm daemon (not exposed to Hermes). A disabled service answers 503, unknown
+routes 404, and bad input 400 `{"error": "..."}`.
+
+- `GET /v1/effects` lists stored effects (`owner`, `kind` and spec), the active
+  owner, saved preset names, modes and whether a baseline is known.
+- `PUT /v1/effects/<owner>` stores a `sunrise` ramp (`start`, `end` epoch
+  seconds, duration 60-7200 s, driven from the wall clock) or a one-shot
+  `scene` (`pulse`/`rainbow`/`strobe`, `#rrggbb`, `preset:<name>`, or
+  `sunrise-end`), with `after` = `baseline` (default), `keep` or
+  `preset:<name>`. Repeating the same spec is idempotent and does no writes; a
+  changed owner becomes the active top of the stack.
+- `DELETE /v1/effects/<owner>?restore=...` removes an owner, re-applies the new
+  top if another remains, or restores its `after` (or the query override).
+  Baseline restore replays the last user-set state per light and switches
+  lights with no known baseline off.
+- `POST /v1/prepare {"seconds": 1..600}` connects every BLE light on demand in
+  the background and holds links against idle expiry for that long.
+
+Sunrise ramps write power on, the first wall-clock colour and brightness 100
+once, then colour-only steps every 5 s (at most every 30 s while the Echo sink
+is RUNNING). Failed ramp steps are never queued for background retry. User
+commands through MCP, the web page or a preset cancel all effects without
+restoring and become the new baseline persisted in
+`LIGHTS_STATE_DIR/baseline.json`.
+
 ## Configuration
 
 | Variable | Meaning |
@@ -40,7 +68,7 @@ flap.
 | `LIGHTS_IDLE_SECONDS` | Drop an idle BLE client after this many seconds (default 60). `0` keeps every BLE light connected while audio is idle and reconnects with backoff; Compose defaults to `0`. |
 | `LIGHTS_AUDIO_SINK` | Echo Dot's PipeWire sink name (Compose defaults to `bluez_output.5C_41_5A_94_78_A3.1`). Background reconnects pause while that sink is `RUNNING`; empty disables the check. |
 | `LIGHTS_RETRY_TTL` | Seconds a failed BLE command keeps retrying in the background (default 600; `0` disables). |
-| `LIGHTS_STATE_DIR` | Writable directory for the web page presets (`presets.json`). Empty hides presets. Compose mounts the `lights-state` volume at `/state`. |
+| `LIGHTS_STATE_DIR` | Writable directory for the web page presets (`presets.json`) and alarm baseline (`baseline.json`). Empty hides presets and keeps the baseline in memory only. Compose mounts the `lights-state` volume at `/state`. |
 | `LIGHTS_MCP_ADDR` | Listen address, default `:8790`. |
 | `LIGHTS_WEB_ADDR` | Optional browser page and JSON API (`/`, `GET /api/lights`, `POST /api/set`, `/api/presets`, `/api/preset`), off when empty. Compose sets `:8791`. No login: publish it on loopback and reach it through `tailscale serve`. |
 

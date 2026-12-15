@@ -1,17 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <rect width="128" height="128" fill="#0f172a"/>
-  <g transform="translate(0 6)">
   <path fill="#64748b" d="M50 92h28v4a14 14 0 0 1-28 0Z"/>
   <path fill="#475569" d="M50 96h28v3H50z"/>
   <path fill="#fbbf24" d="M50 87C50 77 31 74 31 51a33 33 0 0 1 66 0C97 74 78 77 78 87Z"/>
   <path fill="#000" d="M24 44h80v8h-8v8h-4v4H72v-4h-4v-8h-8v8h-4v4H36v-4h-4v-8h-8Z"/>
   <path fill="#fff" d="M36 48h4v4h-4zm4 4h4v4h-4zm4 4h4v4h-4zm0-8h4v4h-4zm4 4h4v4h-4zM72 48h4v4h-4zm4 4h4v4h-4zm4 4h4v4h-4zm0-8h4v4h-4zm4 4h4v4h-4z"/>
   <path fill="#0f172a" d="M57 71q10 2 18-4-4 12-18 4Z"/>
-  <g transform="rotate(12 64 26)">
-    <path fill="#e2e8f0" d="M50 10q14-2 28 0l12 22q-26 5-52 0Z"/>
-    <path fill="#94a3b8" d="M38 32q26 5 52 0l-1.5 3.5q-24.5 5-49 0Z"/>
-  </g>
-  <path fill="#94a3b8" d="M94 32h2.4v5h-2.4z"/>
-  <circle cx="95.2" cy="39.5" r="2.6" fill="#cbd5e1"/>
-  </g>
 </svg>

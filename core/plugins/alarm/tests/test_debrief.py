@@ -97,8 +97,28 @@ def test_skill_seed_matches_the_default_name():
     assert f"name: {st.DEFAULTS['debrief_skill']}" in head and "description:" in head
 
 
+def test_template_without_skill_still_names_it():
+    prompt = db.build_prompt("Brief me. {time}", now=MORNING, label="", others=[], skill="morning-debrief")
+    assert prompt.startswith("Brief me. 7:00 AM") and "`morning-debrief` skill" in prompt
+
+
+def test_clean_for_speech_never_exceeds_the_limit_without_spaces():
+    out = db.clean_for_speech("x" * 500, limit=100)
+    assert len(out) <= 100 and out.endswith(".")
+
+
+def test_debriefs_use_the_configured_max_chars():
+    import time as _t
+    cfg = {"debrief_max_chars": 120, "debrief_timeout_seconds": 5, "debrief_max_age_minutes": 45}
+    d = db.Debriefs(lambda: cfg, now=lambda: MORNING, ask=lambda p, c: "Word sentence here. " * 40,
+                    say=lambda t, c: None)
+    job = d.prepare("k", lambda: "p")
+    assert job.ready.wait(5) and len(job.text) <= 120
+
+
 def test_unknown_template_fields_survive():
-    assert db.build_prompt("hello {nobody} {time}", now=MORNING, label="", others=[]) == "hello {nobody} 7:00 AM"
+    assert db.build_prompt("hello {nobody} {time}", now=MORNING, label="", others=[],
+                           skill="") == "hello {nobody} 7:00 AM"
 
 
 # --- ask_hermes ---------------------------------------------------------------------------------

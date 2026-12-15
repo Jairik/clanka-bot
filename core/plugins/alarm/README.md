@@ -153,7 +153,7 @@ A clock alarm set between 04:00 and 12:00 gets `debrief: true` by default;
 change this with `--no-debrief` or `debrief_alarms`. Three minutes before such
 an alarm, the daemon asks Hermes for one agent turn
 (`POST /v1/chat/completions` on `127.0.0.1:8642` with `API_SERVER_KEY` from
-`~/.hermes/.env`, else `hermes -z ... --skills morning-debrief`). The daemon
+`~/.hermes/.env`; if that fails, `hermes -z ... --skills <debrief_skill>`). The daemon
 sends only facts: the date, time, zone and the other alarms and timers today.
 It tells Hermes to load the **`morning-debrief` skill**, which decides what to
 check, the wording and the length. The answer is cached.
@@ -258,7 +258,7 @@ Settings live in `plugin-data/alarm/settings.json`. Change them with
 | `debrief_alarms` / `debrief_timers` | true / false | defaults for new alarms (alarms: mornings only) |
 | `debrief_lead_seconds` | 180 | when to prepare the debrief |
 | `debrief_skill` | `morning-debrief` | the Hermes skill that writes the debrief (file-only) |
-| `debrief_max_chars` | 600 | longer replies are cut at a sentence end |
+| `debrief_max_chars` | 600 | longer replies are cut at a sentence end (file-only) |
 | `debrief_prompt` | see `settings.py` | the facts-only request: `{weekday} {date} {time} {timezone} {others} {skill}`; labels are never sent (any tailnet peer can write one) |
 | `lights_enabled` | true | let alarms drive the lights service |
 | `lights_url` | `http://127.0.0.1:8790` | lights effects API base URL (file-only) |

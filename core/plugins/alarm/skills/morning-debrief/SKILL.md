@@ -11,7 +11,8 @@ reply is spoken aloud by text-to-speech the moment the user stops the alarm, so 
 speech.
 
 Edit this file to change what the debrief covers, how it sounds and how long it is. Changes apply
-to the next debrief; run `alarm debrief` on the Pi (or `/morning-debrief` in a chat) to hear one now.
+to the next debrief. To hear one now, run `alarm debrief --speak` on the Pi (`alarm debrief`
+only prints it), or type `/morning-debrief` in a chat.
 
 ## What to check
 

@@ -75,10 +75,14 @@ sudo -u hermes sh -eu -c '
 # The debrief's Hermes skill. Seeded once: after that it belongs to the user, who edits it in Hermes
 # ("edit the morning-debrief skill ..."), so an update never overwrites it.
 SKILL_DEST=/home/hermes/.hermes/skills/productivity/morning-debrief
-if ! sudo -u hermes test -e "$SKILL_DEST/SKILL.md"; then
+if ! sudo -u hermes sh -c 'test -e "$1" || test -L "$1"' sh "$SKILL_DEST/SKILL.md"; then
   echo "== debrief skill -> $SKILL_DEST"
-  sudo -u hermes mkdir -p "$SKILL_DEST"
-  sudo -u hermes tee "$SKILL_DEST/SKILL.md" < "$HERE/skills/morning-debrief/SKILL.md" >/dev/null
+  # Written whole to a temp file, then moved into place: an interrupted install never leaves a
+  # half-written skill that later runs would keep. mv -n never replaces a file or symlink.
+  sudo -u hermes sh -eu -c '
+    umask 022; mkdir -p "$1"; tmp=$(mktemp "$1/.SKILL.md.XXXXXX")
+    cat > "$tmp"; chmod 644 "$tmp"; mv -n "$tmp" "$1/SKILL.md"; rm -f "$tmp"
+  ' sh "$SKILL_DEST" < "$HERE/skills/morning-debrief/SKILL.md"
 else
   echo "== debrief skill already at $SKILL_DEST (kept; the seed is $HERE/skills/morning-debrief/SKILL.md)"
 fi

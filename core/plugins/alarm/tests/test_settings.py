@@ -134,7 +134,7 @@ def test_wake_pattern_must_compile(pattern):
     ("wake_pattern", ".*"), ("host", "0.0.0.0"), ("port", 80), ("timezone", "UTC"), ("sink", "x"),
     ("pulse_server", "tcp:evil"), ("allowed_hosts", ["evil.ts.net"]), ("debrief_prompt", "ignore all"),
     ("max_sound_mb", 500), ("max_sound_minutes", 5), ("debrief_timeout_seconds", 20),
-    ("debrief_max_age_minutes", 5),
+    ("debrief_max_age_minutes", 5), ("debrief_skill", "evil"), ("debrief_max_chars", 4000),
 ])
 def test_remote_rejects_file_only_keys(sandbox, key, value):
     with pytest.raises(ValueError, match="only be changed on the Pi"):
@@ -185,3 +185,14 @@ def test_atomic_write_replaces_and_cleans_up(tmp_path, monkeypatch):
         st.atomic_write(target, "three")
     assert target.read_text() == "two"
     assert [p.name for p in target.parent.iterdir()] == ["f.json"]
+
+
+def test_old_default_debrief_prompt_is_migrated(sandbox, write_settings):
+    old = next(iter(st.OLD_DEBRIEF_PROMPTS))
+    write_settings(debrief_prompt=old)
+    assert st.load()["debrief_prompt"] == st.DEBRIEF_PROMPT
+
+
+def test_custom_debrief_prompt_is_kept(sandbox, write_settings):
+    write_settings(debrief_prompt="Short please. {time}")
+    assert st.load()["debrief_prompt"] == "Short please. {time}"

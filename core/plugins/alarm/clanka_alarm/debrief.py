@@ -64,7 +64,7 @@ def clean_for_speech(text: str, limit: int = 420) -> str:
     if len(text) > limit:
         cut = text[:limit]
         end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
-        text = cut[: end + 1] if end > 40 else cut.rsplit(" ", 1)[0] + "."
+        text = cut[: end + 1] if end > 40 else cut[: limit - 1].rsplit(" ", 1)[0] + "."
     return text
 
 
@@ -84,6 +84,9 @@ def build_prompt(template: str, *, now: datetime, label: str, others: list[tuple
     """
     other_text = ", ".join(f"{name if name in ('alarm', 'timer') else 'alarm'} at {timeparse.fmt_clock(when)}"
                            for name, when in others[:8]) or "none"
+    if skill and "{skill}" not in template:
+        # A custom template from before the skill existed still hands the content to the skill.
+        template = template.rstrip() + "\nLoad the `{skill}` skill with skill_view and follow it."
     return template.format_map(_SafeDict(
         weekday=now.strftime("%A"), date=f"{now.strftime('%B')} {now.day}, {now.year}",
         time=timeparse.fmt_clock(now), timezone=timeparse.zone_name(now.tzinfo),

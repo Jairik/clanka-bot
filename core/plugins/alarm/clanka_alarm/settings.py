@@ -27,6 +27,17 @@ DEBRIEF_PROMPT = (
     "and the length. Reply with only the words to speak aloud."
 )
 
+# The fixed prompt used before the skill. A settings.json that saved it verbatim gets the new default.
+OLD_DEBRIEF_PROMPTS = frozenset({
+    "It is {weekday}, {date}, {time} ({timezone}). The user's alarm{label_clause} just went off "
+    "and they are getting up. Write their spoken start-of-day debrief. Check what you can with "
+    "your memory and tools: the weather today where they live, anything on their calendar or "
+    "reminders for today, and anything they told you they planned for today. "
+    "Other alarms and timers still set for today: {others}.\n"
+    "Reply with only one or two short, warm sentences for text-to-speech. No markdown, lists, "
+    "emoji, links or questions. Leave out anything you could not find instead of saying so.",
+})
+
 DEFAULTS: dict[str, Any] = {
     "host": "127.0.0.1",
     "port": DEFAULT_PORT,
@@ -202,6 +213,8 @@ def load() -> dict[str, Any]:
         return merged
     if isinstance(raw, dict):
         for key, value in raw.items():
+            if key == "debrief_prompt" and value in OLD_DEBRIEF_PROMPTS:
+                continue
             if key in DEFAULTS:
                 try:
                     merged[key] = _coerce(key, value)

@@ -1,0 +1,219 @@
+# alarm: timers and alarms on the Pi speaker
+
+A Hermes plugin plus a small daemon that rings alarms on the Pi speaker until you
+stop them. You can set them by duration or clock time, give them labels, repeat
+them, snooze them, and pick your own MP3 for the ring. They stop by voice, chat,
+`/alarm`, the `alarm` CLI or a web page. When a morning alarm stops, Hermes
+speaks a one- or two-sentence debrief of the day.
+
+Everything runs on the Pi. It plays through the existing PipeWire route
+(`pacat`/`paplay` on the shared `/run/clanka-audio/native` socket), with no
+cloud service or API key. The only remote part is the debrief, which is one
+normal Hermes agent turn on the configured model.
+
+```mermaid
+flowchart LR
+  voice["Voice: wake word + 'stop'"] --> hook
+  chat["Chat / Webapp"] --> hook["pre_llm_call hook"]
+  chat --> tools["timer_* tools, /alarm"]
+  cli["alarm CLI, hermes alarm"] --> api
+  web["Web page :8445 (tailnet)"] --> api
+  hook --> api["alarmd HTTP API 127.0.0.1:8792"]
+  tools --> api
+  api --> book[("alarms.json")]
+  api --> player["player: ffmpeg | pacat"]
+  api --> debrief["debrief: Hermes API :8642"]
+  debrief --> say["clanka-say"]
+  log["agent.log 'wake word: phrase detected'"] -. pause ringing .-> player
+```
+
+`alarmd` (`clanka_alarm/daemon.py`, unit `hermes-alarm.service`) owns the
+alarms, the clock and the speaker. The plugin, the CLI and the browser are all
+HTTP clients, so a chat session ending or Hermes restarting never touches a
+pending or ringing alarm. The daemon is standard-library Python 3.11, so it
+needs no virtualenv.
+
+## Install on the Pi
+
+As `rbpi`, from `~/clanka-bot`:
+
+```sh
+sh core/plugins/alarm/install.sh --first      # later updates: without --first
+sudo systemctl restart hermes-voice           # the voice CLI loads plugins at start
+curl -s 127.0.0.1:8792/api/health             # {"ok": true, ...}
+```
+
+`--first` does the following:
+
+- installs `deploy/hermes/hermes-alarm.service` with the same
+  `10-clanka-sandbox.conf` drop-in as the gateway (NoNewPrivileges, read-only
+  OS, only `/home/hermes` and `/run/clanka-audio` writable);
+- runs `hermes plugins enable alarm`;
+- publishes the web page with `tailscale serve --bg --https=8445 8792`;
+- installs the echo-cancel filter into rbpi's `filter-chain.service`
+  (`--aec` redoes only this step).
+
+Every run also builds the stop listener's venv (`plugin-data/alarm/listen-venv`,
+pinned `sherpa-onnx`, `sentencepiece`, `numpy`) and downloads the keyword model
+(checksum-pinned) when they're missing.
+
+The code lands in `~/.hermes/plugins/alarm/`, and `alarm` is linked into
+`~hermes/.local/bin`. `/usr/local/bin/alarm` lets `rbpi` run it as `hermes`.
+New tools reach Hermes chats from the next session, and the hook and `/alarm`
+work at once.
+
+## Use it
+
+| How | Examples |
+| --- | --- |
+| Voice / chat | "set a timer for 10 minutes for the pasta", "wake me at 6:45 on weekdays", "how long is left?", "stop", "snooze 5 minutes" |
+| `alarm` CLI | `alarm set 7:30am -l "wake up" -r weekdays`, `alarm timer 10m pasta`, `alarm`, `alarm stop`, `alarm snooze -m 5`, `alarm skip ID`, `alarm disable ID` |
+| Slash | `/alarm`, `/alarm stop`, `/alarm snooze 5`, `/alarm set 6:30am wake up`, `/alarm timer 10 tea` |
+| Web | `https://pi.<tailnet>.ts.net:8445`: full-screen Stop/Snooze while ringing, on/off switches, alarm editor, one-tap timers, sounds and uploads, volume, fade-in and fade-out |
+
+Times are local (`America/New_York` on the Pi). A duration needs a unit (`10m`,
+`1h30m`, "half an hour"); `alarm timer 10` means minutes. A bare `7:30` means
+whichever of 07:30 and 19:30 comes next. Write `7:30am`, `19:30` or
+`tomorrow 6:45` to be exact. Repeat rules are `daily`, `weekdays`, `weekends`
+or day names (`mon,wed,fri`, `mon-fri`).
+
+Several timers can run and ring at once. One sound plays at a time, from the
+alarm that rang first. A bare "stop" stops everything that is ringing. A ring
+nobody answers stops after `ring_timeout_minutes` (20) and is logged as
+`missed`. If the Pi was down when an alarm was due, the alarm still rings when
+the daemon comes back within that window, and is logged as missed after it.
+The daemon waits for NTP at boot first.
+
+### Stopping by voice
+
+While an alarm rings, just say **"stop"** ("stop alarm", "alarm off") or
+**"snooze"**. No wake word.
+
+```mermaid
+flowchart LR
+  alarm["alarm sound"] --> speaker["Echo Dot (default sink)"]
+  speaker -. monitor = reference .-> aec["WebRTC echo cancel"]
+  mic["USB mic"] --> aec --> src["clanka_aec_source"]
+  src --> parec --> spot["hearstop.py (sherpa-onnx KWS)"] --> daemon["alarmd: dismiss / snooze"]
+```
+
+- **Echo cancellation.** A PipeWire echo-cancel filter
+  (`deploy/hermes/60-clanka-aec.conf`, hosted by rbpi's `filter-chain.service`)
+  in monitor mode: the alarm plays straight to the default speaker, and the
+  filter subtracts that speaker's monitor from the mic at 16 kHz mono, so
+  `clanka_aec_source` hears you, not the song. The filter is never in the
+  playback path (an earlier echo-cancel sink added latency and xruns that
+  distorted songs and were misheard as "stop"). The source never becomes the
+  default mic. If it is missing, voice stop turns itself off.
+- **The listener.** Only while something rings, `alarmd` runs `parec` on
+  `clanka_aec_source` into `hearstop.py`. That is sherpa-onnx's
+  open-vocabulary keyword spotter (the engine Hermes offers for wake words),
+  run from its own venv so the daemon stays stdlib-only. A heard phrase
+  dismisses (with the debrief) or snoozes, and the Pi says "Alarm off." Nothing
+  records when nothing rings.
+- **Tuning.** `alarm config stop_phrases "stop, stop alarm, alarm off"`,
+  `snooze_phrases`, `voice_stop_threshold` (0.15; higher = fewer false stops),
+  `voice_stop_boost` (2.0; higher = easier to fire), `voice_stop false` to turn
+  it off. On synthesized clips, 0.15 / 2.0 caught every "stop" and "snooze" and
+  falsely fired only on "stoplight".
+
+The Hermes route still works too: say the wake word, then "stop". The daemon
+follows `wake word: phrase detected` in `agent.log` and freezes the sound for
+`voice_pause_seconds` (12), then resumes from the same spot. The plugin's
+`pre_llm_call` hook then handles the short "stop" or "snooze" with no model call.
+
+### Your own sounds
+
+Drop audio files (mp3, wav, ogg, opus, flac, m4a, aac) into
+`/home/hermes/.hermes/plugin-data/alarm/sounds/`. The file name is the sound
+name. You can also add one with any of:
+
+```sh
+alarm sounds add ~/Music/rooster.mp3            # upload from wherever the CLI runs
+alarm sounds add https://example.com/bell.mp3 --name bell
+alarm sounds default rooster                    # every alarm without its own sound
+alarm set 6:30am -s bell                        # one alarm with its own sound
+alarm sounds test bell                          # play once
+```
+
+Hermes can do the same with `timer_sounds` ("download this mp3 as my alarm
+sound"). Imports are checked first:
+
+- the file must be a known audio type and decode with ffprobe;
+- it can be at most 60 MB and 15 minutes long;
+- downloads must be http(s) and can't target loopback or link-local addresses.
+
+The built-ins `beep`, `chime` and `pulse` are generated on first use. A custom
+sound that fails to play three times in a row falls back to `beep`.
+
+### The debrief
+
+A clock alarm set between 04:00 and 12:00 gets `debrief: true` by default;
+change this with `--no-debrief` or `debrief_alarms`. Three minutes before such
+an alarm, the daemon asks Hermes for one agent turn
+(`POST /v1/chat/completions` on `127.0.0.1:8642` with `API_SERVER_KEY` from
+`~/.hermes/.env`, else `hermes -z`). The turn uses `debrief_prompt`: today's
+weather, calendar, reminders, plans and other alarms, answered in one or two
+plain sentences. The answer is cached.
+
+When you stop the alarm, the debrief is spoken exactly once:
+
+- If the agent stopped it with the `timer_dismiss` tool, the tool returns the
+  text and Hermes says it as its reply.
+- Every other way (voice hook, web, CLI) speaks it about 2.5 s later with
+  `clanka-say`.
+
+If Hermes doesn't answer, you hear a local fallback instead, such as "Good
+morning. It's 7:30 AM on Tuesday, December 15." To preview it, run
+`alarm debrief` (add `--speak` to hear it).
+
+## Settings
+
+Settings live in `plugin-data/alarm/settings.json`. Change them with
+`alarm config KEY VALUE`; the daemon re-reads the file on change.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `volume` / `start_volume` | 100 / 25 | percent; a ring fades in from start to volume (per alarm: `--volume`, `--from`) |
+| `alarm_ramp_seconds` / `timer_ramp_seconds` | 3 / 3 | fade-in length (per alarm: `--ramp`) |
+| `fade_out_seconds` / `fade_out_volume` | 1 / 0 | a voice stop or snooze fades out this long, to this percent of the current level, then stops; buttons and the CLI stop at once; `0` s = cut |
+| `snooze_minutes` | 9 | |
+| `ring_timeout_minutes` | 20 | then stop and log `missed` |
+| `voice_pause_seconds` | 12 | pause after the wake word while ringing |
+| `announce_label` | true | say "Pasta timer is done." after the first loop |
+| `default_sound` | `beep` | |
+| `debrief_alarms` / `debrief_timers` | true / false | defaults for new alarms (alarms: mornings only) |
+| `debrief_lead_seconds` | 180 | when to prepare the debrief |
+| `debrief_prompt` | see `settings.py` | `{weekday} {date} {time} {timezone} {others}`; labels are never sent (any tailnet peer can write one) |
+| `speak_command` | `["clanka-say"]` | text on stdin |
+| `sink` / `pulse_server` | default sink / clanka-audio socket | a missing sink falls back to the default |
+| `voice_stop`, `stop_phrases`, `snooze_phrases` | on, stop / stop alarm / alarm off, snooze | say it while ringing |
+| `voice_stop_threshold` / `voice_stop_boost` | 0.15 / 2.0 | keyword spotter strictness |
+| `listen_source` | `clanka_aec_source` | voice stop turns off if it is missing (`""` = the raw default mic, on purpose) |
+| `port` | 8792 | loopback HTTP port |
+
+## Operate
+
+```sh
+sudo journalctl -u hermes-alarm -f
+alarm status                       # what's ringing, next alarm, audio problems
+sudo systemctl restart hermes-alarm
+```
+
+| Path (under `/home/hermes/.hermes`) | Holds |
+| --- | --- |
+| `plugins/alarm/` | code (replaced by `install.sh`) |
+| `plugin-data/alarm/alarms.json` | alarms and the last 30 events |
+| `plugin-data/alarm/sounds/` | your sounds |
+| `plugin-data/alarm/settings.json` | settings |
+
+Stopping the unit kills every player process in its cgroup. The player also
+starts each `ffmpeg`/`pacat` under `setpriv --pdeathsig KILL`, so the player
+processes die with the daemon even outside systemd.
+
+## Develop
+
+```sh
+cd core/plugins/alarm && python3 -m pytest -q    # stubs stand in for audio tools; nothing plays
+hermes plugins doctor . --ci && hermes plugins validate .
+```

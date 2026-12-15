@@ -1,0 +1,25 @@
+name: alarm
+label: Alarm
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+author: clanka-bot
+license: MIT
+description: >
+  Timers and alarms that ring on the Pi speaker until you stop them: by duration
+  or clock time, labelled, repeating, snoozable, with your own MP3s. Stop them
+  by chat or voice ("stop" / "snooze"), the /alarm command, the `alarm` CLI or a
+  small web page. After a wake-up alarm, Hermes speaks a short debrief of the day.
+  The alarm daemon (hermes-alarm.service) owns playback, so alarms survive the
+  chat session and Hermes restarts. Local only: paplay/pacat through PipeWire.
+requires_hermes: ">=1.0.0"
+python_runtime: external
+tags: [alarm, timer, voice, local]
+provides_tools:
+  - timer_start
+  - timer_list
+  - timer_dismiss
+  - timer_update
+  - timer_sounds
+provides_hooks:
+  - pre_llm_call

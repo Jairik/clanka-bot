@@ -1,0 +1,788 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Alarms</title>
+<meta name="theme-color" content="#131416" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#eeeff1" media="(prefers-color-scheme: light)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Alarms">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="preload" href="/saira.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:"Saira";src:url("/saira.woff2") format("woff2");font-weight:100 900;font-stretch:50% 125%;font-display:swap}
+
+/* Night is the default: the page is mostly opened in a dark room. Armed times are "lit" like
+   clock digits; switched-off ones are unlit. Nothing else glows. */
+:root{
+  color-scheme:dark;
+  --bg:#131416;--raised:#1c1e21;--field:#131416;--rule:#2a2d32;
+  --ink:#ecebe6;--dim:#8f939a;--unlit:#5c6169;--knob:#f4f2ec;
+  --lit:#ffb547;--on-lit:#1d1405;--lit-text:#ffb547;--digit:#ffb547;--glow:rgba(255,181,71,.28);
+  --alert:#ff6f5e;--good:#7fd8a6;
+  --wide:100%;--cond:80%;
+}
+@media (prefers-color-scheme:light){:root{
+  color-scheme:light;
+  --bg:#eeeff1;--raised:#fff;--field:#f6f7f8;--rule:#d5d8dc;
+  --ink:#16181b;--dim:#5a6068;--unlit:#8b9199;--knob:#fff;
+  --lit:#f5a83a;--on-lit:#1d1405;--lit-text:#975500;--digit:#16181b;--glow:transparent;
+  --alert:#c4372a;--good:#1d7a48;
+}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.45 "Saira",system-ui,sans-serif;font-stretch:var(--wide)}
+button,input,select{font:inherit;color:inherit;font-stretch:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--lit-text);outline-offset:2px}
+[hidden]{display:none!important}
+.sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.wrap{max-width:36rem;margin:0 auto;padding:0 max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left))}
+.num{font-variant-numeric:tabular-nums}
+
+/* ---- clock face ---- */
+.face{padding:max(28px,env(safe-area-inset-top)) 0 20px}
+.clock{display:flex;align-items:baseline;gap:10px;font-size:clamp(68px,19vw,112px);line-height:.9;font-weight:200;font-stretch:var(--cond);letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+.clock small{font-size:18px;font-weight:500;font-stretch:var(--wide);letter-spacing:.04em;color:var(--dim)}
+#next{margin:14px 0 0;font-size:17px;color:var(--dim)}
+#next b{color:var(--ink);font-weight:500}
+#offline{margin:8px 0 0;color:var(--alert)}
+.warn{margin:0 0 16px;padding:12px 14px;border-left:3px solid var(--alert);background:var(--raised);color:var(--ink)}
+
+/* ---- actions ---- */
+.bar{display:flex;flex-wrap:wrap;gap:10px 8px;align-items:center;padding:4px 0 22px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 16px;border:1px solid var(--rule);border-radius:10px;background:transparent;font-weight:500;text-decoration:none;white-space:nowrap}
+.btn:hover{border-color:var(--dim)}
+.btn.primary{background:var(--lit);border-color:var(--lit);color:var(--on-lit);font-weight:600}
+.btn.quiet{border-color:transparent;color:var(--dim);padding:0 10px}
+.btn.quiet:hover{color:var(--ink)}
+.btn.danger{color:var(--alert)}
+.btn:disabled{opacity:.45;cursor:default}
+.chips{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.chips .lead{color:var(--dim);margin-right:4px}
+.chip{min-height:40px;min-width:48px;padding:0 12px;border:1px solid var(--rule);border-radius:999px;background:transparent;font-variant-numeric:tabular-nums}
+.chip:hover{border-color:var(--dim)}
+.bar .chips{margin-left:auto}
+@media (max-width:480px){.bar .chips{margin-left:0}.bar>.primary{flex:1 0 100%}}
+
+/* ---- lists ---- */
+h2.group{margin:6px 0 0;padding:0 0 8px;font-size:15px;font-weight:600;color:var(--dim)}
+.list{border-top:1px solid var(--rule)}
+.list+h2.group{margin-top:30px}
+.item{display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--rule)}
+.item>.main{flex:1;min-width:0;display:block;padding:14px 0;border:0;background:none;text-align:left}
+.t{display:flex;align-items:baseline;gap:6px;font-size:44px;line-height:1;font-weight:300;font-stretch:var(--cond);font-variant-numeric:tabular-nums;color:var(--digit);text-shadow:0 0 20px var(--glow)}
+.t small{font-size:15px;font-weight:500;font-stretch:var(--wide);letter-spacing:.04em;color:var(--dim);text-shadow:none}
+.off .t{color:var(--unlit);text-shadow:none}
+.sub{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;margin-top:7px;color:var(--dim);font-size:15px}
+.sub .lbl{color:var(--ink);font-weight:500;overflow-wrap:anywhere}
+.off .sub .lbl{color:var(--dim)}
+.days{display:inline-flex;gap:7px;font-size:13px;font-weight:600;letter-spacing:.02em;color:var(--unlit)}
+.days .on{color:var(--lit-text)}
+.off .days .on{color:var(--dim)}
+.empty{padding:18px 0;color:var(--dim);border-bottom:1px solid var(--rule)}
+
+/* switch */
+.sw{appearance:none;-webkit-appearance:none;flex:none;position:relative;width:52px;height:32px;margin:0;border-radius:16px;background:var(--unlit);cursor:pointer;transition:background .15s}
+.sw::after{content:"";position:absolute;top:4px;left:4px;width:24px;height:24px;border-radius:50%;background:var(--knob);box-shadow:0 0 0 1px rgba(0,0,0,.35),0 1px 2px rgba(0,0,0,.3);transition:transform .15s}
+.sw:checked{background:var(--lit)}
+.sw:checked::after{transform:translateX(20px)}
+.sw::before{content:"";position:absolute;inset:-6px -4px}
+
+/* ---- editor ---- */
+.editor{margin:0 0 14px;padding:16px;background:var(--raised);border-radius:14px;display:grid;gap:16px}
+.list>.editor{margin-top:14px}
+.editor .when{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.editor .hint{color:var(--dim);font-size:14px}
+.time-in{border:1px solid var(--rule);border-radius:12px;background:var(--field);padding:4px 12px;font-size:40px;font-weight:300;font-stretch:var(--cond);font-variant-numeric:tabular-nums;min-height:60px;max-width:100%}
+.field{display:grid;gap:6px}
+.field>span{font-size:14px;color:var(--dim)}
+.in{width:100%;min-height:44px;border:1px solid var(--rule);border-radius:10px;background:var(--field);padding:0 12px}
+select.in{appearance:none;-webkit-appearance:none;padding-right:36px;background-image:linear-gradient(45deg,transparent 50%,var(--dim) 50%),linear-gradient(135deg,var(--dim) 50%,transparent 50%);background-position:calc(100% - 19px) 50%,calc(100% - 14px) 50%;background-size:5px 5px;background-repeat:no-repeat}
+.daypick{display:grid;grid-template-columns:repeat(7,minmax(0,44px));gap:6px}
+.daypick button{width:100%;aspect-ratio:1;min-height:36px;padding:0;border-radius:50%;border:1px solid var(--rule);background:transparent;font-weight:600}
+.daypick button[aria-pressed=true]{background:var(--lit);border-color:var(--lit);color:var(--on-lit)}
+.toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px}
+.acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.acts .push{margin-left:auto}
+.err{margin:0;color:var(--alert)}
+
+/* ---- folded sections ---- */
+details.sec{border-top:1px solid var(--rule)}
+#lists+details.sec{margin-top:44px}
+details.sec:last-of-type{border-bottom:1px solid var(--rule)}
+details.sec>summary{display:flex;align-items:center;gap:10px;min-height:56px;cursor:pointer;list-style:none;font-size:17px;font-weight:600}
+details.sec>summary::-webkit-details-marker{display:none}
+details.sec>summary .count{font-weight:400;color:var(--dim)}
+details.sec>summary::after{content:"";margin-left:auto;width:8px;height:8px;border-right:2px solid var(--dim);border-bottom:2px solid var(--dim);transform:translateY(-2px) rotate(45deg);transition:transform .15s}
+details.sec[open]>summary::after{transform:translateY(2px) rotate(-135deg)}
+.sec .body{padding:0 0 20px;display:grid;gap:14px}
+.sec p{margin:0}
+.note{color:var(--dim);font-size:15px}
+
+.sound{display:flex;align-items:center;gap:6px;min-height:52px;border-bottom:1px solid var(--rule)}
+.sound:first-child{border-top:1px solid var(--rule)}
+.sound .nm{flex:1;min-width:0;padding:6px 0 6px 4px;overflow-wrap:anywhere;line-height:1.25}
+.sound .len{display:block;color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums}
+.sound .tag{color:var(--lit-text);font-size:14px;font-weight:600;padding:0 10px}
+.play{flex:none;width:40px;height:40px;border-radius:50%;border:1px solid var(--rule);background:transparent;display:inline-flex;align-items:center;justify-content:center}
+.play::before{content:"";margin-left:3px;border-left:11px solid currentColor;border-top:7px solid transparent;border-bottom:7px solid transparent}
+.x{flex:none;width:40px;height:40px;border:0;border-radius:50%;background:transparent;color:var(--dim);font-size:22px;line-height:1}
+.x:hover{color:var(--alert)}
+.upload{display:flex;gap:8px;flex-wrap:wrap}
+.upload .in{flex:1 1 14rem;width:auto}
+label.btn:focus-within{outline:2px solid var(--lit-text);outline-offset:2px}
+
+.setting{display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px 12px}
+.setting label{font-weight:500}
+.setting output{color:var(--dim);font-variant-numeric:tabular-nums}
+.setting input[type=range]{grid-column:1/-1;width:100%;accent-color:var(--lit);min-height:32px}
+.setting select.in{width:auto}
+
+.hist{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--rule);font-size:15px}
+.hist:first-child{border-top:1px solid var(--rule)}
+.hist span{min-width:0;overflow-wrap:anywhere}
+.hist time{flex:none;color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
+blockquote{margin:0;padding:12px 14px;border-left:3px solid var(--lit);background:var(--raised);font-size:17px;line-height:1.55}
+
+footer{display:flex;flex-wrap:wrap;gap:4px 18px;padding:22px 0 max(28px,env(safe-area-inset-bottom));color:var(--dim);font-size:13px}
+
+#toast{position:fixed;left:50%;bottom:max(20px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:30;max-width:calc(100% - 32px);padding:10px 16px;border-radius:10px;background:var(--ink);color:var(--bg);font-weight:500;box-shadow:0 6px 24px rgba(0,0,0,.25)}
+#toast.bad{background:var(--alert);color:#fff}
+
+/* ---- ringing: the whole screen becomes the controls ---- */
+#ring{position:fixed;inset:0;z-index:20;background:var(--bg);overflow:auto}
+#ring .wrap{min-height:100%;display:flex;flex-direction:column;padding-top:max(28px,env(safe-area-inset-top));padding-bottom:max(20px,env(safe-area-inset-bottom))}
+#ring .now{font-size:clamp(96px,30vw,184px);line-height:.85;font-weight:200;font-stretch:72%;letter-spacing:-.02em;font-variant-numeric:tabular-nums;color:var(--lit-text);animation:breathe 2.4s ease-in-out infinite}
+#ring .now small{font-size:22px;font-weight:500;font-stretch:var(--wide);letter-spacing:.04em;margin-left:8px;color:var(--dim);text-shadow:none}
+#ring h2{margin:18px 0 2px;font-size:30px;line-height:1.15;font-weight:600;overflow-wrap:anywhere}
+#ring .for{margin:0;color:var(--dim);font-size:17px}
+#ring .listen{color:var(--lit-text)}
+#ring .stack{margin-top:auto;padding-top:28px;display:grid;gap:12px}
+#ring .stop{min-height:min(34vh,240px);border:0;border-radius:24px;background:var(--lit);color:var(--on-lit);font-size:44px;font-weight:700;font-stretch:90%}
+#ring .snooze{min-height:76px;border:1px solid var(--rule);border-radius:20px;background:transparent;font-size:22px;font-weight:500}
+#ring .after{margin:0;text-align:center;color:var(--dim);font-size:14px}
+@keyframes breathe{50%{opacity:.6}}
+@media (prefers-reduced-motion:reduce){#ring .now{animation:none}.sw,.sw::after,details.sec>summary::after{transition:none}}
+body.ringing{overflow:hidden}
+</style>
+</head>
+<body>
+<h1 class="sr">Alarms</h1>
+<div class="wrap" id="page">
+  <header class="face">
+    <div class="clock" id="clock" aria-live="off"><span id="clockhm">--:--</span><small id="clockap"></small></div>
+    <p id="next">Connecting to the alarm service…</p>
+    <p id="offline" role="status" hidden>Can't reach the alarm service on the Pi. Retrying every few seconds.</p>
+  </header>
+
+  <p class="warn" id="warn" role="alert" hidden></p>
+
+  <div class="bar">
+    <button class="btn primary" id="newbtn" type="button" aria-expanded="false">New alarm</button>
+    <div class="chips" role="group" aria-label="Start a timer">
+      <span class="lead">Timer</span>
+      <button class="chip" type="button" data-min="5" aria-label="5 minute timer">5</button>
+      <button class="chip" type="button" data-min="10" aria-label="10 minute timer">10</button>
+      <button class="chip" type="button" data-min="15" aria-label="15 minute timer">15</button>
+      <button class="chip" type="button" data-min="30" aria-label="30 minute timer">30</button>
+      <button class="chip" type="button" id="othertimer" aria-expanded="false">Other</button>
+    </div>
+  </div>
+
+  <form class="editor" id="timerform" autocomplete="off" hidden>
+    <label class="field"><span>How long</span><input class="in" id="tdur" type="text" placeholder="45m, 1h30m, 90 seconds" autocapitalize="off" spellcheck="false" required></label>
+    <label class="field"><span>Label</span><input class="in" id="tlabel" type="text" maxlength="80" placeholder="Optional"></label>
+    <p class="err" id="terr" hidden></p>
+    <div class="acts"><button class="btn primary" type="submit">Start timer</button><button class="btn quiet" type="button" id="tcancel">Cancel</button></div>
+  </form>
+
+  <div id="newbox"></div>
+  <div id="lists"></div>
+
+  <details class="sec" id="soundsec">
+    <summary>Sounds <span class="count" id="soundcount"></span></summary>
+    <div class="body">
+      <div id="sounds"></div>
+      <div class="acts"><button class="btn" type="button" id="stopprev" hidden>Stop preview</button></div>
+      <p class="note">Add a song or any audio file (mp3, m4a, ogg, flac, wav), up to 15 minutes. It plays from the start and repeats until you stop it.</p>
+      <div class="upload">
+        <label class="btn">Upload a file<input type="file" id="upfile" class="sr" accept="audio/*,.mp3,.m4a,.ogg,.opus,.flac,.wav,.aac"></label>
+      </div>
+      <form class="upload" id="urlform" autocomplete="off">
+        <input class="in" type="url" id="urlval" placeholder="Or paste a link to an audio file" aria-label="Link to an audio file" autocapitalize="off" spellcheck="false">
+        <button class="btn" type="submit" id="urlgo">Add from link</button>
+      </form>
+    </div>
+  </details>
+
+  <details class="sec" id="setsec">
+    <summary>Settings</summary>
+    <div class="body" id="settings"><p class="note">Loading…</p></div>
+  </details>
+
+  <details class="sec" id="debsec">
+    <summary>Morning debrief</summary>
+    <div class="body">
+      <p class="note">When you stop a morning alarm, Hermes reads you a sentence or two about the day: weather, calendar, plans you mentioned. Turn it on or off per alarm.</p>
+      <div class="acts"><button class="btn" type="button" id="debriefnow">Preview today's debrief</button></div>
+      <blockquote id="debrieftext" hidden></blockquote>
+    </div>
+  </details>
+
+  <details class="sec" id="histsec">
+    <summary>History</summary>
+    <div class="body"><div id="history"></div></div>
+  </details>
+
+  <footer id="foot"></footer>
+</div>
+
+<div id="ring" role="alertdialog" aria-modal="true" aria-labelledby="ringlabel" hidden></div>
+<div id="toast" role="status" hidden></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+const LETTER = ["M", "T", "W", "T", "F", "S", "S"];
+const S = { st: null, at: 0, settings: null, open: null, sig: "", ringSig: "", soundSig: "" };
+let pollTimer = null, polling = false, toastTimer = null;
+
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === "class") n.className = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (v === true) n.setAttribute(k, "");
+    else if (v !== false && v != null) n.setAttribute(k, v);
+  }
+  for (const c of kids) if (c != null && c !== false) n.append(c);
+  return n;
+}
+const clear = (n) => { n.replaceChildren(); return n; };
+const pad = (n) => String(n).padStart(2, "0");
+
+async function api(method, path, body, raw) {
+  const headers = { "X-Alarm-Client": "1" };
+  let payload;
+  if (raw !== undefined) { payload = raw; headers["Content-Type"] = "application/octet-stream"; }
+  else if (body !== undefined) { payload = JSON.stringify(body); headers["Content-Type"] = "application/json"; }
+  const res = await fetch(path, { method, headers, body: payload, cache: "no-store" });
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* not JSON */ }
+  if (!res.ok) throw new Error(data.error || "Request failed (" + res.status + ")");
+  return data;
+}
+const post = (path, body) => api("POST", path, body || {});
+const alarmUrl = (a) => "/api/alarms/" + encodeURIComponent(a.id);
+
+function toast(text, bad) {
+  const t = $("toast");
+  t.textContent = text; t.className = bad ? "bad" : ""; t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, bad ? 6000 : 2500);
+}
+
+/* ---------- time, always in the Pi's zone and by the Pi's clock ---------- */
+const nowMs = () => (S.st ? S.st.now * 1000 + (Date.now() - S.at) : Date.now());
+const fmtCache = new Map();
+function fmt(opts) {
+  const zone = S.st && S.st.timezone;
+  const key = zone + JSON.stringify(opts);
+  if (!fmtCache.has(key)) {
+    let f;
+    const base = { ...opts, numberingSystem: "latn" };
+    try { f = new Intl.DateTimeFormat([], zone ? { ...base, timeZone: zone } : base); }
+    catch (e) { f = new Intl.DateTimeFormat([], base); }
+    fmtCache.set(key, f);
+  }
+  return fmtCache.get(key);
+}
+function clockParts(ms) {
+  // Hour through minute, whatever order the locale puts the day period in ("下午2:30", "2:30 PM").
+  const parts = fmt({ hour: "numeric", minute: "2-digit" }).formatToParts(new Date(ms));
+  const from = parts.findIndex((p) => p.type === "hour"), to = parts.findIndex((p) => p.type === "minute");
+  const hm = parts.slice(from, to + 1).map((p) => p.value).join("");
+  const ap = (parts.find((p) => p.type === "dayPeriod") || {}).value || "";
+  return { hm: hm.trim(), ap };
+}
+const clockText = (ms) => { const p = clockParts(ms); return p.hm + (p.ap ? " " + p.ap : ""); };
+function dayNum(ms) {
+  const parts = fmt({ year: "numeric", month: "numeric", day: "numeric" }).formatToParts(new Date(ms));
+  const g = (t) => Number(parts.find((x) => x.type === t).value);
+  return Math.round(Date.UTC(g("year"), g("month") - 1, g("day")) / 86400000);
+}
+function dayWord(ms) {
+  const diff = dayNum(ms) - dayNum(nowMs());
+  if (diff === 0) return "Today";
+  if (diff === 1) return "Tomorrow";
+  if (diff > 1 && diff < 7) return fmt({ weekday: "long" }).format(new Date(ms));
+  return fmt({ weekday: "short", month: "short", day: "numeric" }).format(new Date(ms));
+}
+function countdown(s) {
+  s = Math.max(0, Math.ceil(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), r = s % 60;
+  return h ? h + ":" + pad(m) + ":" + pad(r) : m + ":" + pad(r);
+}
+function inWords(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return s + " s";
+  if (s < 3600) return Math.floor(s / 60) + " min";
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  if (d) return d + (d === 1 ? " day" : " days") + (h ? " " + h + " h" : "");
+  return h + " h" + (m ? " " + m + " min" : "");
+}
+function hhmmToWhen(v) {
+  // The time input gives 24-hour "HH:MM"; say am/pm so "10:15" can't be read as 10:15 pm.
+  const [h, m] = v.split(":").map(Number);
+  return (h % 12 || 12) + ":" + pad(m) + (h < 12 ? "am" : "pm");
+}
+function repeatValue(set) {
+  if (!set.size) return "once";
+  if (set.size === 7) return "daily";
+  return KEYS.filter((k, i) => set.has(i)).join(",");
+}
+function repeatWords(set) {
+  if (!set.size) return "Rings once";
+  if (set.size === 7) return "Every day";
+  const list = [...set].sort();
+  if (list.join() === "0,1,2,3,4") return "Weekdays";
+  if (list.join() === "5,6") return "Weekends";
+  return "Every " + list.map((i) => DAYS[i].slice(0, 3)).join(", ");
+}
+
+/* ---------- polling ---------- */
+async function poll() {
+  if (polling || document.hidden) return;
+  polling = true;
+  try {
+    const st = await api("GET", "/api/state");
+    S.st = st; S.at = Date.now();
+    $("offline").hidden = true;
+    if (!S.settings) loadSettings();
+    render();
+  } catch (e) {
+    $("offline").hidden = false;
+  } finally { polling = false; schedule(); }
+}
+function schedule() {
+  clearTimeout(pollTimer);
+  if (!document.hidden) pollTimer = setTimeout(poll, S.st && S.st.ringing.length ? 1000 : 2500);
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) clearTimeout(pollTimer); else poll(); });
+const refresh = () => { clearTimeout(pollTimer); return poll(); };
+
+async function act(fn, done) {
+  try { const r = await fn(); if (done) toast(done); return r; }
+  catch (e) { toast(e.message, true); S.ringSig = ""; }   // rebuild the ring screen: its buttons were disabled
+  finally { S.sig = ""; await refresh(); }
+}
+
+/* ---------- render ---------- */
+function render() {
+  const st = S.st, p = st.player || {};
+  const problem = p.audio_problem || p.error;
+  $("warn").hidden = !problem;
+  $("warn").textContent = problem ? "Sound problem: " + problem : "";
+  renderRing();
+  const strip = (a) => { const { remaining_s, remaining_text, ringing_for_s, due_text, ...rest } = a; return rest; };
+  const sig = JSON.stringify([st.alarms.map(strip), S.open, st.sounds.map((s) => s.name), st.default_sound, st.timezone, dayNum(nowMs())]);
+  const typing = $("lists").contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)
+    && document.activeElement.type !== "checkbox";
+  if (sig !== S.sig && !typing) { S.sig = sig; renderLists(); }
+  const soundSig = JSON.stringify([st.sounds, st.default_sound]);
+  if (soundSig !== S.soundSig) { S.soundSig = soundSig; renderSounds(); }
+  $("stopprev").hidden = !(p.playing && !st.ringing.length);
+  renderHistory();
+  clear($("foot")).append(...[
+    "Times shown in " + st.timezone,
+    "alarmd " + st.version,
+    p.backend && "Audio via " + p.backend,
+  ].filter(Boolean).map((t) => el("span", {}, t)));
+  tick();
+}
+
+function renderLists() {
+  // Rebuilding replaces every node; put keyboard focus back on the same control afterwards.
+  const active = document.activeElement;
+  const key = active && $("lists").contains(active) ? active.dataset.key : null;
+  buildLists();
+  if (key) { const n = $("lists").querySelector('[data-key="' + CSS.escape(key) + '"]'); if (n) n.focus(); }
+}
+
+function buildLists() {
+  const st = S.st, box = clear($("lists"));
+  const rest = st.alarms.filter((a) => a.state !== "ringing");
+  const timers = rest.filter((a) => a.kind === "timer");
+  const alarms = rest.filter((a) => a.kind !== "timer");
+  if (timers.length) {
+    box.append(el("h2", { class: "group" }, "Timers"));
+    box.append(el("div", { class: "list" }, ...timers.map(timerRow)));
+  }
+  box.append(el("h2", { class: "group" }, "Alarms"));
+  const list = el("div", { class: "list" });
+  if (!alarms.length) list.append(el("p", { class: "empty" }, "No alarms yet. Add one with New alarm, or ask Hermes."));
+  for (const a of alarms) {
+    list.append(alarmRow(a));
+    if (S.open === a.id) list.append(editor(a));
+  }
+  box.append(list);
+}
+
+function alarmRow(a) {
+  const due = a.due * 1000, p = clockParts(due), set = new Set(a.days || []);
+  const sub = el("span", { class: "sub" });
+  if (a.label) sub.append(el("span", { class: "lbl" }, a.label));
+  if (a.state === "snoozed") sub.append(el("span", {}, "Snoozed"));
+  else if (set.size) {
+    const days = el("span", { class: "days", "aria-hidden": "true" });
+    LETTER.forEach((l, i) => days.append(el("span", { class: set.has(i) ? "on" : "" }, l)));
+    sub.append(days, el("span", { class: "sr" }, repeatWords(set)));
+  } else sub.append(el("span", {}, dayWord(due)));
+  if (!a.enabled) sub.append(el("span", {}, "Off"));
+  const name = a.label || "alarm at " + p.hm + " " + p.ap;
+  const main = el("button", { class: "main", type: "button", "aria-expanded": String(S.open === a.id), "data-key": "row-" + a.id,
+      "aria-label": "Edit " + name, onclick: () => { S.open = S.open === a.id ? null : a.id; S.sig = ""; renderLists(); } },
+    el("span", { class: "t" }, p.hm, p.ap ? el("small", {}, p.ap) : null), sub);
+  const sw = el("input", { type: "checkbox", class: "sw", role: "switch", "aria-label": "Enable " + name, "data-key": "sw-" + a.id });
+  sw.checked = a.enabled;
+  sw.addEventListener("change", () => act(() => post(alarmUrl(a), { enabled: sw.checked, source: "web" })));
+  return el("div", { class: "item" + (a.enabled ? "" : " off") }, main, sw);
+}
+
+function timerRow(a) {
+  const sub = el("span", { class: "sub" }, el("span", { class: "lbl" }, a.label || "Timer"),
+    el("span", {}, a.state === "snoozed" ? "Snoozed" : "Ends " + clockText(a.due * 1000)));
+  const main = el("div", { class: "main" }, el("span", { class: "t", "data-left": a.due }, countdown(a.due - nowMs() / 1000)), sub);
+  const cancel = el("button", { class: "x", type: "button", "aria-label": "Cancel " + (a.label || "timer"),
+    onclick: () => act(() => post(alarmUrl(a), { delete: true, source: "web" }), "Timer cancelled") }, "×");
+  return el("div", { class: "item" + (a.enabled ? "" : " off") }, main, cancel);
+}
+
+function soundSelect(value) {
+  const st = S.st;
+  const sel = el("select", { class: "in" }, el("option", { value: "" }, "Default (" + st.default_sound + ")"));
+  for (const s of st.sounds) sel.append(el("option", { value: s.name }, s.name));
+  sel.value = st.sounds.some((s) => s.name === value) ? value : "";
+  return sel;
+}
+
+/* One editor for both a new alarm (saved with the button) and an existing one (saved as you go). */
+function editor(a) {
+  const isNew = !a;
+  const k = (a ? a.id : "new") + "-";
+  const save = (body, done) => act(() => post(alarmUrl(a), { ...body, source: "web" }), done || "Saved");
+  const form = el("form", { class: "editor", autocomplete: "off" });
+
+  const time = el("input", { type: "time", class: "time-in", required: true, "aria-label": "Time", "data-key": k + "time" });
+  time.value = a ? (a.wall || "") : "07:00";
+  const hint = el("span", { class: "hint" });
+  if (a) {
+    const day = dayWord(a.due * 1000);
+    hint.append("Rings " + (day === "Today" || day === "Tomorrow" ? day.toLowerCase() : day) + ", in ",
+      el("span", { "data-in": a.due }, inWords(a.due - nowMs() / 1000)));
+    let before = time.value;
+    const commit = () => { if (time.value && time.value !== before) { before = time.value; save({ when: hhmmToWhen(time.value) }, "Time changed"); } };
+    time.addEventListener("blur", commit);
+    time.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } });
+  }
+
+  const picked = new Set(a ? a.days || [] : []);
+  const words = el("span", { class: "hint" }, repeatWords(picked));
+  const daypick = el("div", { class: "daypick", role: "group", "aria-label": "Repeat on" });
+  LETTER.forEach((l, i) => {
+    const b = el("button", { type: "button", "aria-pressed": String(picked.has(i)), "aria-label": DAYS[i], "data-key": k + "day" + i }, l);
+    b.addEventListener("click", () => {
+      picked.has(i) ? picked.delete(i) : picked.add(i);
+      b.setAttribute("aria-pressed", String(picked.has(i)));
+      words.textContent = repeatWords(picked);
+      if (!isNew) save({ repeat: repeatValue(picked) });
+    });
+    daypick.append(b);
+  });
+
+  const label = el("input", { type: "text", class: "in", maxlength: "80", placeholder: "Optional", "data-key": k + "label" });
+  label.value = a ? a.label || "" : "";
+  if (a) label.addEventListener("change", () => save({ label: label.value.trim() }));
+
+  const sound = soundSelect(a ? a.sound : "");
+  sound.dataset.key = k + "sound";
+  if (a) sound.addEventListener("change", () => save({ sound: sound.value }));
+
+  const deb = el("input", { type: "checkbox", class: "sw", role: "switch", "data-key": k + "deb" });
+  const morning = () => { const h = Number((time.value || "0").split(":")[0]); return h >= 4 && h < 12; };
+  let debTouched = false;
+  deb.checked = a ? !!a.debrief : !!(S.settings ? S.settings.debrief_alarms : true) && morning();
+  deb.addEventListener("change", () => { debTouched = true; if (a) save({ debrief: deb.checked }); });
+  if (isNew) time.addEventListener("input", () => { if (!debTouched) deb.checked = !!(S.settings ? S.settings.debrief_alarms : true) && morning(); });
+
+  const err = el("p", { class: "err", hidden: true });
+  const acts = el("div", { class: "acts" });
+  if (isNew) {
+    acts.append(el("button", { class: "btn primary", type: "submit" }, "Save alarm"),
+      el("button", { class: "btn quiet", type: "button", onclick: closeNew }, "Cancel"));
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      err.hidden = true;
+      if (!time.value) { err.textContent = "Pick a time."; err.hidden = false; return; }
+      const body = { when: hhmmToWhen(time.value), source: "web" };
+      if (picked.size) body.repeat = repeatValue(picked);
+      if (label.value.trim()) body.label = label.value.trim();
+      if (sound.value) body.sound = sound.value;
+      if (debTouched) body.debrief = deb.checked;
+      try {
+        const r = await post("/api/alarms", body);
+        closeNew();
+        toast("Alarm set for " + clockText(r.alarm.due * 1000) + ", in " + inWords(r.alarm.due - nowMs() / 1000));
+        S.sig = ""; refresh();
+      } catch (ex) { err.textContent = ex.message; err.hidden = false; }
+    });
+  } else {
+    if (a.days && a.days.length) acts.append(el("button", { class: "btn", type: "button", "data-key": k + "skip",
+      onclick: () => save({ skip_next: true }, "Skipped the next one") }, "Skip next"));
+    acts.append(el("button", { class: "btn danger push", type: "button", onclick: () => {
+      if (confirm("Delete this alarm?")) { S.open = null; save({ delete: true }, "Alarm deleted"); }
+    } }, "Delete"));
+    form.addEventListener("submit", (e) => e.preventDefault());
+  }
+
+  form.append(
+    el("div", { class: "when" }, time, hint),
+    el("div", { class: "field" }, el("span", {}, "Repeat"), daypick, words),
+    el("label", { class: "field" }, el("span", {}, "Label"), label),
+    el("label", { class: "field" }, el("span", {}, "Sound"), sound),
+    el("label", { class: "toggle" }, el("span", {}, "Debrief after I stop it"), deb),
+    err, acts);
+  return form;
+}
+
+function openNew() {
+  const box = clear($("newbox"));
+  closeTimerForm();
+  box.append(editor(null));
+  $("newbtn").setAttribute("aria-expanded", "true");
+  box.querySelector(".time-in").focus();
+}
+function closeNew() { clear($("newbox")); $("newbtn").setAttribute("aria-expanded", "false"); }
+$("newbtn").addEventListener("click", () => ($("newbox").firstChild ? closeNew() : openNew()));
+
+/* ---------- timers ---------- */
+for (const b of document.querySelectorAll("[data-min]")) {
+  b.addEventListener("click", () => act(() => post("/api/alarms", { when: b.dataset.min + "m", source: "web" }), b.dataset.min + " minute timer started"));
+}
+function closeTimerForm() { $("timerform").hidden = true; $("othertimer").setAttribute("aria-expanded", "false"); $("terr").hidden = true; }
+$("othertimer").addEventListener("click", () => {
+  if (!$("timerform").hidden) return closeTimerForm();
+  closeNew();
+  $("timerform").hidden = false; $("othertimer").setAttribute("aria-expanded", "true"); $("tdur").focus();
+});
+$("tcancel").addEventListener("click", closeTimerForm);
+$("timerform").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = { when: $("tdur").value.trim(), source: "web" };
+  if ($("tlabel").value.trim()) body.label = $("tlabel").value.trim();
+  try {
+    const r = await post("/api/alarms", body);
+    if (r.alarm.kind !== "timer") toast("Set as an alarm for " + clockText(r.alarm.due * 1000));
+    else toast("Timer started: " + inWords(r.alarm.due - nowMs() / 1000));
+    $("tdur").value = ""; $("tlabel").value = ""; closeTimerForm();
+    S.sig = ""; refresh();
+  } catch (ex) { $("terr").textContent = ex.message; $("terr").hidden = false; }
+});
+
+/* ---------- ringing ---------- */
+function renderRing() {
+  const st = S.st, box = $("ring"), ringing = st.ringing;
+  document.body.classList.toggle("ringing", ringing.length > 0);
+  document.title = ringing.length ? "Ringing: " + (ringing[0].label || "Alarm") : "Alarms";
+  const sig = JSON.stringify([ringing.map((a) => [a.id, a.label, a.debrief]), !!(st.voice_stop || {}).listening]);
+  if (!ringing.length) {
+    if (!box.hidden) {
+      box.hidden = true; $("page").inert = false;
+      if (S.lastFocus && document.contains(S.lastFocus)) S.lastFocus.focus();
+    }
+    S.ringSig = ""; return;
+  }
+  if (box.hidden) { S.lastFocus = document.activeElement; $("page").inert = true; }
+  box.hidden = false;
+  if (sig === S.ringSig) return;
+  S.ringSig = sig;
+  const names = ringing.map((a) => a.label || (a.kind === "timer" ? "Timer done" : "Alarm"));
+  const stop = el("button", { class: "stop", type: "button", onclick: (e) => {
+    e.currentTarget.disabled = true;
+    act(() => post("/api/dismiss", { source: "web", debrief: "speak" }), "Alarm off");
+  } }, "Stop");
+  const snooze = el("button", { class: "snooze", type: "button", onclick: (e) => {
+    e.currentTarget.disabled = true;
+    act(() => post("/api/snooze", { source: "web" }), "Snoozed for " + st.snooze_minutes + " min");
+  } }, "Snooze " + st.snooze_minutes + " min");
+  const debrief = ringing.some((a) => a.debrief);
+  const ears = st.voice_stop || {};
+  const voice = ears.listening ? "Or just say “stop”." : "Or say the wake word, then “stop”.";
+  clear(box).append(el("div", { class: "wrap" },
+    el("div", { class: "now", id: "ringnow" }),
+    el("h2", { id: "ringlabel" }, names.join(", ")),
+    el("p", { class: "for", id: "ringfor" }),
+    el("div", { class: "stack" }, stop, snooze,
+      el("p", { class: "after", id: "ringafter" }, voice + (debrief ? " Stopping it plays your morning debrief." : "")))));
+  stop.focus();
+}
+
+/* ---------- sounds ---------- */
+function renderSounds() {
+  const st = S.st, box = clear($("sounds"));
+  const custom = st.sounds.filter((s) => !s.builtin).length;
+  $("soundcount").textContent = custom ? String(st.sounds.length) : "";
+  for (const s of st.sounds) {
+    const row = el("div", { class: "sound" },
+      el("button", { class: "play", type: "button", "aria-label": "Preview " + s.name, onclick: () => preview(s.name) }),
+      el("span", { class: "nm" }, s.name, el("span", { class: "len" }, s.builtin ? "Built in" : s.duration_s ? countdown(s.duration_s) : "")));
+    row.append(s.default ? el("span", { class: "tag" }, "Default")
+      : el("button", { class: "btn quiet", type: "button", onclick: () => act(() => post("/api/sounds/" + encodeURIComponent(s.name), { default: true }), s.name + " is the default") }, "Make default"));
+    if (!s.builtin) row.append(el("button", { class: "x", type: "button", "aria-label": "Delete " + s.name, onclick: () => {
+      if (confirm("Delete the sound " + s.name + "?")) act(() => post("/api/sounds/" + encodeURIComponent(s.name), { delete: true }), "Deleted " + s.name);
+    } }, "×"));
+    box.append(row);
+  }
+}
+async function preview(name) {
+  try { await post("/api/test", { sound: name }); S.sig = ""; refresh(); }
+  catch (e) { toast(e.message, true); }
+}
+$("stopprev").addEventListener("click", () => act(() => post("/api/test", { stop: true })));
+$("upfile").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  toast("Uploading " + f.name + "…");
+  try {
+    const r = await api("PUT", "/api/sounds/upload?" + new URLSearchParams({ filename: f.name }), undefined, f);
+    toast("Added " + ((r.sound && r.sound.name) || f.name));
+  } catch (err) { toast(err.message, true); }
+  e.target.value = "";
+  refresh();
+});
+$("urlform").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const url = $("urlval").value.trim(); if (!url) return;
+  const b = $("urlgo"); b.disabled = true; b.textContent = "Downloading…";
+  try {
+    const r = await post("/api/sounds", { url });
+    $("urlval").value = "";
+    toast("Added " + ((r.sound && r.sound.name) || "the sound"));
+  } catch (err) { toast(err.message, true); }
+  b.disabled = false; b.textContent = "Add from link";
+  refresh();
+});
+
+/* ---------- settings ---------- */
+async function loadSettings() {
+  try { S.settings = (await api("GET", "/api/settings")).settings; renderSettings(); }
+  catch (e) { /* retried on the next poll */ }
+}
+function saveSetting(key, value) {
+  return post("/api/settings", { [key]: value }).then((r) => { S.settings = r.settings; toast("Saved"); }).catch((e) => { toast(e.message, true); loadSettings(); });   // put the controls back to what's saved
+}
+function rangeSetting(key, label, min, max, step, show) {
+  const id = "set-" + key;
+  const out = el("output", { for: id }, show(S.settings[key]));
+  const input = el("input", { type: "range", id, min, max, step });
+  input.value = S.settings[key];
+  input.addEventListener("input", () => { out.textContent = show(Number(input.value)); });
+  input.addEventListener("change", () => saveSetting(key, Number(input.value)));
+  return el("div", { class: "setting" }, el("label", { for: id }, label), out, input);
+}
+function selectSetting(key, label, options, show) {
+  const id = "set-" + key;
+  const sel = el("select", { class: "in", id });
+  const opts = [...new Set([...options, S.settings[key]])].sort((x, y) => x - y);
+  for (const o of opts) sel.append(el("option", { value: o }, show(o)));
+  sel.value = S.settings[key];
+  sel.addEventListener("change", () => saveSetting(key, Number(sel.value)));
+  return el("div", { class: "setting" }, el("label", { for: id }, label), sel);
+}
+function renderSettings() {
+  const c = S.settings, box = clear($("settings"));
+  const deb = el("input", { type: "checkbox", class: "sw", role: "switch", id: "set-debrief_alarms" });
+  deb.checked = !!c.debrief_alarms;
+  deb.addEventListener("change", () => saveSetting("debrief_alarms", deb.checked));
+  const voice = el("input", { type: "checkbox", class: "sw", role: "switch", id: "set-voice_stop" });
+  voice.checked = !!c.voice_stop;
+  voice.addEventListener("change", () => saveSetting("voice_stop", voice.checked));
+  const ears = (S.st && S.st.voice_stop) || {};
+  box.append(
+    rangeSetting("volume", "Volume", 10, 150, 5, (v) => v + "%"),
+    rangeSetting("start_volume", "Fade in from", 0, 100, 5, (v) => v + "%"),
+    rangeSetting("alarm_ramp_seconds", "Alarm fade in", 0, 60, 1, (v) => (v ? v + " s" : "Off")),
+    rangeSetting("timer_ramp_seconds", "Timer fade in", 0, 60, 1, (v) => (v ? v + " s" : "Off")),
+    rangeSetting("fade_out_seconds", "Fade out on voice stop", 0, 5, 0.25, (v) => (v ? v + " s to " + c.fade_out_volume + "%" : "Off")),
+    selectSetting("snooze_minutes", "Snooze length", [5, 9, 10, 15, 20, 30], (v) => v + " min"),
+    selectSetting("ring_timeout_minutes", "Give up ringing after", [5, 10, 15, 20, 30, 60], (v) => v + " min"),
+    el("label", { class: "toggle", for: "set-debrief_alarms" }, el("span", {}, "Debrief new morning alarms"), deb),
+    el("label", { class: "toggle", for: "set-voice_stop" }, el("span", {}, "Stop by saying “stop” (no wake word)"), voice),
+    el("p", { class: "note" }, "While an alarm rings, the Pi listens for " + (c.stop_phrases || []).map((x) => "“" + x + "”").join(", ")
+      + " and " + (c.snooze_phrases || []).map((x) => "“" + x + "”").join(", ") + ", with the alarm's own sound removed from the mic."
+      + (ears.problem ? " Not available right now: " + ears.problem + "." : "")),
+    el("p", { class: "note" }, "Alarms rise from the fade-in volume to full volume. Saying “stop” or “snooze” fades the sound out; the buttons stop it at once."));
+}
+
+/* ---------- history and debrief ---------- */
+const EVENTS = { dismissed: "Stopped", snoozed: "Snoozed", missed: "Missed", rang: "Rang", cancelled: "Deleted", skipped: "Skipped", error: "Error" };
+function renderHistory() {
+  const box = clear($("history"));
+  if (!S.st.history.length) { box.append(el("p", { class: "note" }, "Nothing has rung yet.")); return; }
+  for (const h of S.st.history) {
+    const what = EVENTS[h.event] || (h.event ? h.event[0].toUpperCase() + h.event.slice(1) : "");
+    box.append(el("div", { class: "hist" }, el("span", {}, what + (h.label ? ": " + h.label : "") + (h.detail ? " (" + h.detail + ")" : "")),
+      el("time", {}, h.at ? dayWord(h.at * 1000) + ", " + clockText(h.at * 1000) : "")));
+  }
+}
+$("debriefnow").addEventListener("click", async (e) => {
+  const b = e.currentTarget, out = $("debrieftext");
+  b.disabled = true; b.textContent = "Asking Hermes… (up to 2 min)";
+  out.hidden = true;
+  try {
+    const r = await post("/api/debrief", { speak: false });
+    out.textContent = r.text || "Hermes returned nothing.";
+  } catch (err) { out.textContent = err.message; }
+  out.hidden = false;
+  b.disabled = false; b.textContent = "Preview today's debrief";
+});
+
+/* ---------- every second ---------- */
+function tick() {
+  if (!S.st) return;   // until the Pi answers, there's no Pi clock or zone to show
+  const now = nowMs();
+  const p = clockParts(now);
+  $("clockhm").textContent = p.hm; $("clockap").textContent = p.ap;
+  const nx = $("next");
+  const up = S.st.alarms.filter((a) => a.enabled && a.state !== "ringing").sort((x, y) => x.due - y.due)[0];
+  if (!up) nx.textContent = "No alarms on.";
+  else {
+    const left = inWords(up.due - now / 1000);
+    const who = up.label || (up.kind === "timer" ? "Timer" : "Next alarm");
+    clear(nx).append(el("b", {}, who), (up.kind === "timer" ? " ends in " : " rings in ") + left);
+  }
+  for (const n of document.querySelectorAll("[data-left]")) n.textContent = countdown(Number(n.dataset.left) - now / 1000);
+  for (const n of document.querySelectorAll("[data-in]")) n.textContent = inWords(Number(n.dataset.in) - now / 1000);
+  if (S.st.ringing.length && $("ringnow")) {
+    $("ringnow").replaceChildren(p.hm, p.ap ? el("small", {}, p.ap) : "");
+    const paused = (S.st.player || {}).paused_for || 0;
+    const left = paused - (Date.now() - S.at) / 1000;
+    const a = S.st.ringing[0];
+    const f = $("ringfor");
+    if (left > 0) { f.className = "for listen"; f.textContent = "Sound paused so you can talk (" + Math.ceil(left) + " s)"; }
+    else { f.className = "for"; f.textContent = "Ringing for " + countdown((a.ringing_for_s || 0) + (Date.now() - S.at) / 1000); }
+  }
+}
+setInterval(tick, 1000);
+tick();
+poll();
+</script>
+</body>
+</html>

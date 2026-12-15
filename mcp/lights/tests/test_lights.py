@@ -320,7 +320,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sessions.sessions, {})
         self.assertEqual(factory.clients[0].disconnects, 1)
 
-    async def test_a_slow_connect_does_not_block_another_controller(self):
+    async def test_a_slow_connect_does_not_block_a_linked_controller(self):
         slow = "AA:BB:CC:DD:EE:FF"
         fast = "BB:CC:DD:EE:FF:AA"
 
@@ -330,13 +330,57 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 client.connect_delay = 0.3
             return client
 
-        sessions = BleSessions(client_factory=factory)
+        sessions = BleSessions(client_factory=factory, pace=0)
+        await sessions.write(fast, "char", b"link")
         first = asyncio.create_task(sessions.write(slow, "char", b"slow"))
         await asyncio.sleep(0.02)
         started = time.monotonic()
         await sessions.write(fast, "char", b"fast")
         self.assertLess(time.monotonic() - started, 0.2)
         await first
+
+    async def test_connects_never_overlap_on_the_adapter(self):
+        active = 0
+        peak = 0
+
+        class Tracking(FakeClient):
+            async def connect(self):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                await asyncio.sleep(0.05)
+                active -= 1
+                self.connected = True
+
+        sessions = BleSessions(client_factory=lambda a, timeout=10: Tracking(a, timeout))
+        await asyncio.gather(
+            sessions.write("AA:BB:CC:DD:EE:FF", "char", b"a"),
+            sessions.write("BB:CC:DD:EE:FF:AA", "char", b"b"),
+        )
+        self.assertEqual(peak, 1)
+
+    async def test_command_preempts_a_background_connect(self):
+        stuck = "AA:BB:CC:DD:EE:FF"
+        healthy = "BB:CC:DD:EE:FF:AA"
+
+        def factory(address, timeout=10):
+            client = FakeClient(address, timeout)
+            if address == stuck:
+                client.connect_delay = 5
+            return client
+
+        sessions = BleSessions(client_factory=factory, idle_s=0)
+        keepalive = asyncio.create_task(sessions.maintain([stuck], interval=0.01))
+        for _ in range(100):
+            if sessions._background is not None:
+                break
+            await asyncio.sleep(0.01)
+        started = time.monotonic()
+        await sessions.write(healthy, "char", b"now")
+        self.assertLess(time.monotonic() - started, 1.0)
+        keepalive.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await keepalive
 
     def test_reason_masks_colon_hyphen_compact_and_dotted_addresses(self):
         text = _reason(

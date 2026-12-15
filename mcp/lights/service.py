@@ -269,7 +269,14 @@ class LightService:
                 return f"{item.name}: {reason(exc)}"
             return None if sent else f"{item.name}: not sent"
 
-        results = await asyncio.gather(*(one(item) for item in chosen))
+        # Connects share one adapter and its lock is first come, first served:
+        # start linked and reliable controllers first so a controller with a
+        # failure streak does not hold the adapter while the others wait.
+        order = sorted(
+            chosen,
+            key=lambda d: (not self.sessions.is_connected(d.address), self.sessions.failures(d.address)),
+        )
+        results = await asyncio.gather(*(one(item) for item in order))
         failures = [r for r in results if r]
         return len(chosen) - len(failures), failures
 

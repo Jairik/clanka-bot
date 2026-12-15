@@ -110,6 +110,12 @@ class BleSessions:
         self._suspect: set[str] = set()
         self._failures: dict[str, int] = {}
         self._next_try: dict[str, float] = {}
+        # BlueZ makes one LE connection at a time per adapter; a second
+        # concurrent connect fails with "Operation already in progress".
+        # Every connect takes this lock, and a command preempts a background
+        # keepalive connect instead of queueing behind a flaky controller.
+        self._adapter = asyncio.Lock()
+        self._background: Optional[asyncio.Task] = None
 
     @property
     def sessions(self) -> dict[str, Session]:
@@ -156,9 +162,12 @@ class BleSessions:
                         # One connect at a time. Cancelling and awaiting lets
                         # Bleak finish its own cleanup before a retry, so no
                         # abandoned task can disconnect a later session.
+                        await self._preempt_background()
                         async with asyncio.timeout(timeout):
-                            await client.connect()
+                            async with self._adapter:
+                                await client.connect()
                     except TimeoutError as exc:
+                        self._failures[address] = self._failures.get(address, 0) + 1
                         log.warning("lights: connect attempt %d exceeded %.1fs", attempt + 1, time.monotonic() - started)
                         # A backend timeout can happen before our budget is
                         # spent; retry only once its cleanup has returned.
@@ -174,6 +183,7 @@ class BleSessions:
                         log.warning("lights: connect attempt %d cancelled after %.1fs", attempt + 1, time.monotonic() - started)
                         raise
                     except Exception as exc:  # noqa: BLE001 - the reason is reported
+                        self._failures[address] = self._failures.get(address, 0) + 1
                         log.warning("lights: connect attempt %d failed after %.1fs: %s", attempt + 1, time.monotonic() - started, _reason(exc))
                         last_error = exc
                         if last:
@@ -260,14 +270,27 @@ class BleSessions:
                     session = self._sessions.get(address)
                     if session is not None and connected(session.client):
                         continue
+                    if self._adapter.locked():
+                        continue
                     await self._drop(address)
                     client = self._factory(address, timeout=timeout)
                     started = time.monotonic()
                     try:
-                        async with asyncio.timeout(timeout):
-                            await client.connect()
+                        async with self._adapter:
+                            self._background = asyncio.create_task(self._connect_with_timeout(client, timeout))
+                            try:
+                                await self._background
+                            finally:
+                                self._background = None
                     except asyncio.CancelledError:
-                        raise
+                        task = asyncio.current_task()
+                        if task is not None and task.cancelling():
+                            raise
+                        # A command preempted this attempt; try again later
+                        # without counting it as a controller failure.
+                        log.info("lights: keepalive connect %s yielded to a command", address[-5:])
+                        self._next_try[address] = time.monotonic() + 2.0
+                        continue
                     except Exception as exc:  # noqa: BLE001 - retried after backoff
                         fails = self._failures.get(address, 0) + 1
                         self._failures[address] = fails
@@ -286,6 +309,25 @@ class BleSessions:
                     log.info("lights: keepalive connected %s in %.1fs", address[-5:], time.monotonic() - started)
                     self._sessions[address] = Session(client, used=self._clock())
             await asyncio.sleep(interval)
+
+    def failures(self, address: str) -> int:
+        """Consecutive failed connects or writes for one controller."""
+        return self._failures.get(address, 0)
+
+    def is_connected(self, address: str) -> bool:
+        session = self._sessions.get(address)
+        return session is not None and connected(session.client)
+
+    @staticmethod
+    async def _connect_with_timeout(client, timeout: float) -> None:
+        async with asyncio.timeout(timeout):
+            await client.connect()
+
+    async def _preempt_background(self) -> None:
+        task = self._background
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait([task])
 
     async def expire(self) -> None:
         """Drop sessions idle past the limit. A missing clock tick is harmless."""

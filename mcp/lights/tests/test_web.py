@@ -169,7 +169,10 @@ class SlowFirstLight(ClientFactory):
 class GroupTests(unittest.IsolatedAsyncioTestCase):
     async def test_slow_light_does_not_starve_the_next(self):
         factory = SlowFirstLight()
-        service = LightService(parse_devices(DEVICES), BleSessions(client_factory=factory))
+        sessions = BleSessions(client_factory=factory)
+        # The slow light has a failure streak, as the keepalive would record.
+        sessions._failures["AA:BB:CC:DD:EE:FF"] = 3
+        service = LightService(parse_devices(DEVICES), sessions)
         with unittest.mock.patch.object(service_module, "WRITE_BUDGET", 0.3):
             text = await service.apply("all", "power", "on")
         self.assertEqual(text, "Done for 1 of 2 lights.")

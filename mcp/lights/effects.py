@@ -26,6 +26,7 @@ from . import protocol
 from .ble import mask_addresses
 from .presets import PresetStore
 from .service import LightService, LightsError, reason
+from .service import select as select_lights
 
 log = logging.getLogger("lights")
 
@@ -33,6 +34,7 @@ OWNER = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
 COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 MODES = list(protocol.MODE_VALUES)
 STEP_SECONDS = 5.0
+PUT_WAIT_SECONDS = 3.0
 AUDIO_STEP_SECONDS = 30.0
 SUNRISE_END = "#ffd6a0"
 SUNRISE_STOPS: tuple[tuple[float, tuple[int, int, int]], ...] = (
@@ -233,6 +235,9 @@ class EffectEngine:
         self._stack: list[str] = []
         self._task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
+        # Lights an effect changed since the stack was last empty. A restore only
+        # touches these, so an alarm never switches off a light it never lit.
+        self._touched: set[str] = set()
         service.attach_effects(self)
 
     # -- stack inspection -------------------------------------------------
@@ -351,7 +356,12 @@ class EffectEngine:
             self._specs[owner] = spec
             await self._cancel_driver()
             ready = self._start_driver(owner, spec)
-        text = await ready
+        try:
+            # A slow controller must not hold the caller (alarmd) for the whole
+            # write budget; the driver keeps going after this returns.
+            text = await asyncio.wait_for(asyncio.shield(ready), PUT_WAIT_SECONDS)
+        except TimeoutError:
+            text = "Effect started."
         return {"ok": True, "changed": True, "text": text}
 
     async def delete(self, owner: str, restore: Optional[str] = None) -> dict:
@@ -373,6 +383,8 @@ class EffectEngine:
                 text = await ready
                 return {"ok": True, "changed": True, "text": text}
             target = explicit if explicit is not None else spec.get("after", "baseline")
+            if target != "baseline":
+                self._touched.clear()
             if target == "keep":
                 return {"ok": True, "changed": True, "text": "Lights kept."}
             if target == "baseline":
@@ -390,6 +402,7 @@ class EffectEngine:
         self.baseline.record(devices, operation, value)
         self._specs.clear()
         self._stack.clear()
+        self._touched.clear()
         task, self._task = self._task, None
         if task is not None and not task.done():
             task.cancel()
@@ -419,23 +432,31 @@ class EffectEngine:
             if not ready.done():
                 ready.set_result(f"Effect failed: {message}")
 
+    def _ble(self) -> list:
+        return [item for item in self.service.devices if item.protocol in protocol.PROTOCOLS]
+
     async def _apply_scene(self, scene: str) -> str:
+        """Scenes drive the BLE lights only (a preset names its own lights)."""
         service = self.service
-        if scene in MODES:
-            ble = [item for item in service.devices if item.protocol in protocol.PROTOCOLS]
-            if not ble:
-                return "No BLE lights configured."
-            return await service.apply_to(ble, "mode", scene, user=False)
-        if scene == "sunrise-end":
-            await service.apply("", "color", SUNRISE_END, user=False)
-            return await service.apply("", "brightness", "100", user=False)
         if scene.startswith("preset:"):
             preset = self._find_preset(scene[len("preset:") :])
             if preset is None:
                 raise LightsError("unknown preset")
+            for light in preset["lights"]:
+                with contextlib.suppress(LightsError):
+                    self._touched.update(item.address for item in select_lights(light, service.devices))
             _ok, text = await preset_lib.apply(service, preset, user=False)
             return text
-        return await service.apply("", "color", scene, user=False)
+        ble = self._ble()
+        if not ble:
+            return "No BLE lights configured."
+        self._touched.update(item.address for item in ble)
+        if scene in MODES:
+            return await service.apply_to(ble, "mode", scene, user=False)
+        if scene == "sunrise-end":
+            await service.apply_to(ble, "color", SUNRISE_END, user=False)
+            return await service.apply_to(ble, "brightness", "100", user=False)
+        return await service.apply_to(ble, "color", scene, user=False)
 
     async def _run_sunrise(self, spec: dict, ready: asyncio.Future) -> None:
         service = self.service
@@ -448,6 +469,7 @@ class EffectEngine:
             value = (self._clock() - start) / span
             return max(0.0, min(1.0, value))
 
+        self._touched.update(item.address for item in devices)
         first = sunrise_color(progress())
         text = await self._ramp_start(devices, first, last_colors)
         if not ready.done():
@@ -489,7 +511,14 @@ class EffectEngine:
         return "Sunrise ramp started."
 
     async def _ramp_step(self, devices: list, color: str, last_colors: dict[str, str]) -> None:
-        targets = [item for item in devices if last_colors.get(item.address) != color]
+        # Steps go only to warm links: a light whose link dropped is left to the
+        # keepalive instead of forcing a connect every few seconds (the radio
+        # also carries the speaker). It catches up on the next step once linked.
+        targets = [
+            item
+            for item in devices
+            if last_colors.get(item.address) != color and self.service.sessions.is_connected(item.address)
+        ]
         if not targets:
             return
         results = await self.service.write_direct(targets, [("color", color)])
@@ -506,9 +535,10 @@ class EffectEngine:
     # -- restore ----------------------------------------------------------
 
     async def restore_baseline(self) -> str:
-        devices = list(self.service.devices)
+        touched, self._touched = self._touched, set()
+        devices = [item for item in self.service.devices if item.address in touched]
         if not devices:
-            return "No lights configured."
+            return "Nothing to restore."
 
         async def one(item) -> Optional[str]:
             state = self.baseline.get(item.address)

@@ -1,0 +1,22 @@
+[Unit]
+Description=Hermes alarm daemon (timers and alarms on the Pi speaker, loopback :8792)
+# The scheduler also waits for NTP itself before judging anything "missed".
+After=network.target sound.target time-sync.target
+
+[Service]
+Type=simple
+User=hermes
+Group=hermes
+WorkingDirectory=/home/hermes
+Environment=HOME=/home/hermes HERMES_HOME=/home/hermes/.hermes PYTHONUNBUFFERED=1
+Environment=PATH=/home/hermes/.local/bin:/usr/local/bin:/usr/bin:/bin
+# -I: ignore PYTHON* variables and user site-packages; the daemon is stdlib-only.
+ExecStart=/usr/bin/python3 -I /home/hermes/.hermes/plugins/alarm/bin/alarm daemon
+Restart=always
+RestartSec=3
+# Stopping the unit takes every player process in its cgroup with it.
+KillMode=control-group
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

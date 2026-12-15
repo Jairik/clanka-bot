@@ -1,4 +1,10 @@
-# Vendored Hermes plugins
+# Hermes plugins
+
+`alarm/` is clanka's own: timers and alarms on the Pi speaker, with a daemon
+(`hermes-alarm.service`), custom sounds, voice stop and a spoken debrief. See
+[alarm/README.md](alarm/README.md). Edit it in place.
+
+## Vendored
 
 `spotify/` is the official NousResearch Spotify plugin, copied verbatim from
 the catalog entry at the T-04 pin:

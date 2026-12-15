@@ -248,6 +248,10 @@ _Avoid_: Alert sound
 A Ring that reached its `max_ring` without stop or snooze. It stays in the alert history and is what a Notification reports.
 _Avoid_: Ignored alarm, expired timer
 
+**Debrief**:
+One or two spoken sentences about the day that Hermes prepares shortly before a morning Alarm and says once after that Alarm is stopped.
+_Avoid_: Briefing, morning report, summary
+
 **Cue**:
 A non-speech sound the Assistant plays for a fixed role, such as on wake detection or as a Ring. Which sound fills each role is the user's choice.
 _Avoid_: Chime, earcon, beep, notification sound

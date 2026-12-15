@@ -1,0 +1,321 @@
+"""One long-lived player thread that loops the current alarm's sound until told to stop.
+
+Backends, best first:
+
+* ``ffmpeg | pacat``: decodes any format and shapes volume with one filter
+  expression: a ramp from ``start_volume`` and short periodic mutes (listen gaps)
+  that give the wake word a chance over a loud alarm.
+* ``paplay --volume``: libsndfile formats only; the ramp steps once per loop.
+
+Each loop's processes get their own process group and, when ``setpriv`` exists,
+a parent-death signal, so they never outlive the daemon. Under systemd the unit's
+control group is the backstop. A loop that fails three times in a row switches to
+the built-in beep, and a loop that runs far past its expected length is killed.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+log = logging.getLogger("alarm.player")
+
+PULSE_SOCKET = "/run/clanka-audio/native"
+
+
+@dataclass
+class Session:
+    key: str                     # ring id; the same key keeps playing without a restart
+    path: Path
+    label: str = ""
+    volume: int = 100            # percent
+    start_volume: int = 100
+    ramp: float = 0.0            # seconds from start_volume to volume
+    duration: Optional[float] = None
+    announce: Optional[str] = None   # spoken once after the first loop
+    loops: Optional[int] = None      # None = until stopped (previews use 1)
+    started: float = field(default_factory=time.monotonic)
+
+
+def audio_env(settings: dict) -> dict[str, str]:
+    env = dict(os.environ)
+    server = settings.get("pulse_server") or env.get("PULSE_SERVER", "")
+    if not server and os.path.exists(PULSE_SOCKET):
+        server = f"unix:{PULSE_SOCKET}"
+    if server:
+        env["PULSE_SERVER"] = server
+    return env
+
+
+def audio_problem(settings: dict) -> Optional[str]:
+    """A reason playback can't work, checked before ringing (``None`` = looks fine)."""
+    server = audio_env(settings).get("PULSE_SERVER", "")
+    if server.startswith("unix:") and not os.path.exists(server[5:]):
+        return f"Pulse socket {server[5:]} is missing"
+    if not (shutil.which("paplay") or (shutil.which("ffmpeg") and shutil.which("pacat"))):
+        return "neither paplay nor ffmpeg+pacat is installed"
+    return None
+
+
+def _guard() -> list[str]:
+    setpriv = shutil.which("setpriv")
+    return [setpriv, "--pdeathsig", "KILL", "--"] if setpriv else []
+
+
+def _volume_expr(session: Session, offset: float, every: float, gap: float) -> str:
+    v1 = session.volume / 100.0
+    if session.ramp > 0 and session.start_volume < session.volume:
+        v0 = session.start_volume / 100.0
+        env = f"min({v1:.3f},{v0:.3f}+{v1 - v0:.3f}*(t+{offset:.2f})/{session.ramp:.2f})"
+    else:
+        env = f"{v1:.3f}"
+    if gap > 0 and every > gap:
+        env += f"*lt(mod(t+{offset:.2f},{every:.2f}),{every - gap:.2f})"
+    return env
+
+
+def ramp_volume(session: Session, elapsed: float) -> int:
+    if session.ramp <= 0 or session.start_volume >= session.volume:
+        return session.volume
+    frac = min(1.0, max(0.0, elapsed / session.ramp))
+    return int(round(session.start_volume + (session.volume - session.start_volume) * frac))
+
+
+class Player:
+    def __init__(self, settings: Callable[[], dict], fallback: Callable[[], Path],
+                 speak: Callable[[str], None]):
+        self.settings = settings
+        self.fallback = fallback
+        self.speak = speak
+        self._lock = threading.Lock()
+        self._changed = threading.Event()
+        self._session: Optional[Session] = None
+        self._paused_until = 0.0
+        self._procs: list[subprocess.Popen] = []
+        self._stopping = False
+        self.last_error: Optional[str] = None
+        self.playing = False
+        self.backend = ""
+        self._thread = threading.Thread(target=self._run, name="alarm-player", daemon=True)
+        self._thread.start()
+
+    # -- control --------------------------------------------------------------------------------
+
+    def ring(self, session: Optional[Session]) -> None:
+        """Play ``session`` (replacing any other), or stop with ``None``. Same key = no restart."""
+        with self._lock:
+            current = self._session
+            if session is not None and current is not None and current.key == session.key:
+                return
+            self._session = session
+            if session is None or (current is not None and current.key != session.key):
+                self._paused_until = 0.0
+        self._changed.set()
+
+    def pause(self, seconds: float) -> float:
+        with self._lock:
+            if self._session is None:
+                return 0.0
+            self._paused_until = max(self._paused_until, time.monotonic() + max(0.0, seconds))
+            remaining = self._paused_until - time.monotonic()
+        self._changed.set()
+        return remaining
+
+    def paused_for(self) -> float:
+        with self._lock:
+            return max(0.0, self._paused_until - time.monotonic()) if self._session else 0.0
+
+    def current_key(self) -> Optional[str]:
+        with self._lock:
+            return self._session.key if self._session else None
+
+    def shutdown(self) -> None:
+        self._stopping = True
+        self.ring(None)
+        self._thread.join(timeout=3)
+        self._kill()
+
+    # -- loop -----------------------------------------------------------------------------------
+
+    def _wait(self, seconds: float) -> bool:
+        """Sleep up to ``seconds``; ``True`` if something changed meanwhile."""
+        changed = self._changed.wait(timeout=max(0.0, seconds))
+        self._changed.clear()
+        return changed
+
+    def _run(self) -> None:
+        """The only player thread: an exception in one loop is logged and retried, never fatal."""
+        state = {"failures": 0, "announced": None, "loops": {}}
+        while not self._stopping:
+            try:
+                self._step(state)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("player loop failed")
+                self.last_error = f"player error: {exc}"
+                self._kill()
+                self._wait(2)
+
+    def _step(self, state: dict) -> None:
+        """One pass: idle, wait out a pause, or play the current sound once."""
+        with self._lock:
+            session, paused = self._session, self._paused_until - time.monotonic()
+        if session is None:
+            self.playing = False
+            state["failures"], state["announced"] = 0, None
+            self._wait(3600)
+            return
+        if paused > 0:
+            self.playing = False
+            self._wait(paused)
+            return
+        loops = state["loops"]
+        if session.loops is not None and loops.get(session.key, 0) >= session.loops:
+            with self._lock:
+                if self._session is session:
+                    self._session = None
+            return
+        path = session.path if state["failures"] < 3 else self.fallback()
+        ok, interrupted = self._play_once(session, path)
+        loops[session.key] = loops.get(session.key, 0) + 1
+        if len(loops) > 50:
+            state["loops"] = {session.key: loops[session.key]}
+        if interrupted:
+            return
+        if ok:
+            state["failures"], self.last_error = 0, None
+        else:
+            state["failures"] += 1
+            if state["failures"] == 3:
+                log.warning("sound %s failed 3 times; switching to the built-in beep", session.path)
+            if state["failures"] > 6:
+                self._wait(min(10, state["failures"]))  # audio is down; retry with backoff, never spin
+                return
+        if session.announce and state["announced"] != session.key and self._still_current(session):
+            state["announced"] = session.key
+            try:
+                self.speak(session.announce)
+            except Exception as exc:  # noqa: BLE001 - announcing is best effort
+                log.info("announce failed: %s", exc)
+        self._wait(float(self.settings().get("gap_seconds", 0.8)))
+
+    def _still_current(self, session: Session) -> bool:
+        with self._lock:
+            return self._session is session and self._paused_until <= time.monotonic() and not self._stopping
+
+    def _commands(self, session: Session, path: Path, cfg: dict) -> tuple[list[list[str]], str]:
+        offset = time.monotonic() - session.started
+        sink = cfg.get("sink") or ""
+        name = (session.label or "alarm")[:60]
+        if shutil.which("ffmpeg") and shutil.which("pacat"):
+            expr = _volume_expr(session, offset, float(cfg.get("listen_every_seconds", 10)),
+                                float(cfg.get("listen_gap_seconds", 0)) if session.loops is None else 0.0)
+            decode = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
+                      "-af", f"volume='{expr}':eval=frame", "-ac", "2", "-ar", "48000", "-f", "s16le", "-"]
+            play = ["pacat", "--playback", "--raw", "--format=s16le", "--rate=48000", "--channels=2",
+                    "--latency-msec=120", "--client-name=clanka-alarm", f"--stream-name={name}",
+                    "--property=media.role=alarm"] + ([f"--device={sink}"] if sink else [])
+            return [decode, play], "ffmpeg+pacat"
+        volume = ramp_volume(session, offset)
+        play = ["paplay", f"--volume={int(65536 * volume / 100)}", "--client-name=clanka-alarm",
+                f"--stream-name={name}", "--property=media.role=alarm"] + ([f"--device={sink}"] if sink else [])
+        return [play + [str(path)]], "paplay"
+
+    def _play_once(self, session: Session, path: Path) -> tuple[bool, bool]:
+        """Play ``path`` once. Returns (succeeded, interrupted_by_a_change)."""
+        cfg = self.settings()
+        commands, self.backend = self._commands(session, path, cfg)
+        env = audio_env(cfg)
+        guard = _guard()
+        limit = (session.duration or 0) + 15 if session.duration else float(cfg.get("max_sound_minutes", 15)) * 60 + 15
+        started = time.monotonic()
+        # stderr goes to a file, not a pipe: a chatty child can never block on a full pipe, and the
+        # tail is still readable after the process is gone.
+        errlog = tempfile.TemporaryFile()
+        try:
+            first = subprocess.Popen(guard + commands[0], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE if len(commands) > 1 else subprocess.DEVNULL,
+                                     stderr=errlog, env=env, process_group=0)
+            procs = [first]
+            if len(commands) > 1:
+                try:
+                    second = subprocess.Popen(guard + commands[1], stdin=first.stdout, stdout=subprocess.DEVNULL,
+                                              stderr=errlog, env=env, process_group=first.pid)
+                finally:
+                    first.stdout.close()
+                procs.append(second)
+        except (OSError, ValueError) as exc:
+            if "first" in locals():
+                with self._lock:
+                    self._procs = [first]
+                self._kill()
+            errlog.close()
+            self.last_error = f"could not start the player: {exc}"
+            log.error(self.last_error)
+            return False, False
+        with self._lock:
+            self._procs = procs
+        self.playing = True
+        interrupted = False
+        try:
+            while any(p.poll() is None for p in procs):
+                if self._changed.wait(timeout=0.1):
+                    interrupted = True
+                    break
+                if time.monotonic() - started > limit:
+                    self.last_error = f"player hung on {path.name}; killed"
+                    log.warning(self.last_error)
+                    break
+        finally:
+            self._kill()
+            self.playing = False
+        try:
+            if interrupted:
+                # Consume the change; the loop re-reads the session, and a later change sets it again.
+                self._changed.clear()
+                return True, True
+            codes = [p.returncode for p in procs]
+            if all(code == 0 for code in codes):
+                return True, False
+            errlog.seek(0, os.SEEK_END)
+            errlog.seek(max(0, errlog.tell() - 400))
+            detail = errlog.read().decode(errors="replace").strip()
+            self.last_error = f"{self.backend} exited {codes}: {detail or 'no output'}"
+            log.warning(self.last_error)
+            return False, False
+        finally:
+            errlog.close()
+
+    def _kill(self) -> None:
+        with self._lock:
+            procs, self._procs = self._procs, []
+        if not procs:
+            return
+        group = procs[0].pid
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if all(p.poll() is not None for p in procs):
+                break
+            try:
+                os.killpg(group, sig)
+            except (ProcessLookupError, PermissionError):
+                for p in procs:
+                    if p.poll() is None:
+                        p.send_signal(sig)
+            deadline = time.monotonic() + 0.6
+            while time.monotonic() < deadline and any(p.poll() is None for p in procs):
+                time.sleep(0.02)
+        for p in procs:
+            try:
+                p.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            if p.stdout:
+                p.stdout.close()

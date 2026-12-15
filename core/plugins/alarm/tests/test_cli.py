@@ -33,6 +33,9 @@ def test_line_formats():
     assert cli._line({**base, "kind": "timer"}) == "[ab12]  7:30 AM tomorrow  timer 24h left"
     assert cli._line({**base, "state": "ringing", "ringing_for_s": 12}) == "[ab12]  RINGING 12s"
     assert cli._line({**base, "state": "snoozed"}) == "[ab12]  snoozed until 7:30 AM tomorrow  in 24h"
+    assert cli._line({**base, "lights_effective": "pulse", "sunrise_effective": 20}) == \
+        "[ab12]  7:30 AM tomorrow  in 24h  sunrise 20m, lights pulse"
+    assert cli._line({**base, "lights": "none"}) == "[ab12]  7:30 AM tomorrow  in 24h  lights none"
 
 
 def test_empty_list_is_the_default_command(run):
@@ -57,6 +60,42 @@ def test_timer_and_set_and_list(run, harness):
 def test_set_multiword_when(run, harness):
     assert run("set", "tomorrow", "6:45")[0] == 0
     assert next(iter(harness.service.book.alarms.values())).wall == "06:45"
+
+
+def test_set_and_edit_lights_and_sunrise_flags(run, harness):
+    code, out, _ = run("set", "7:30am", "-l", "wake", "--lights", "pulse", "--sunrise", "20")
+    assert code == 0 and out.startswith("Set [")
+    alarm = next(iter(harness.service.book.alarms.values()))
+    assert (alarm.lights, alarm.sunrise_minutes) == ("pulse", 20)
+    listing = run()[1]
+    assert "sunrise 20m, lights pulse" in listing
+    code, out, _ = run("edit", alarm.id, "--lights", "rainbow", "--sunrise", "10")
+    assert code == 0 and "sunrise 10m, lights rainbow" in out
+    assert (alarm.lights, alarm.sunrise_minutes) == ("rainbow", 10)
+    assert run("edit", alarm.id, "--lights", "none")[0] == 0
+    assert alarm.lights == "none"
+    code, _, err = run("set", "10m", "--sunrise", "20")
+    assert code == 1 and "sunrise" in err
+
+
+def test_config_handles_lights_settings(run, sandbox):
+    for key, value, expected in [
+        ("lights_enabled", "false", False),
+        ("alarm_lights", "rainbow", "rainbow"),
+        ("timer_lights", "strobe", "strobe"),
+        ("sunrise_minutes", "20", 20),
+        ("lights_after", "preset:bedtime", "preset:bedtime"),
+        ("lights_preconnect_seconds", "45", 45),
+        ("lights_url", "http://127.0.0.1:9999", "http://127.0.0.1:9999"),
+        ("lights_token_env", "MY_LIGHTS_TOKEN", "MY_LIGHTS_TOKEN"),
+    ]:
+        code, out, _ = run("config", key, value)
+        assert code == 0 and out == f"{key} = {json.dumps(expected)}\n"
+        assert run("config", key)[1] == json.dumps(expected) + "\n"
+    code, _, err = run("config", "lights_after", "sometimes")
+    assert code == 1 and "lights_after" in err
+    code, _, err = run("config", "sunrise_minutes", "300")
+    assert code == 1 and "between 0 and 120" in err
 
 
 def test_bad_time_is_an_error_exit(run):

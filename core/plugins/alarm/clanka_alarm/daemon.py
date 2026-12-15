@@ -9,13 +9,15 @@ instance.
 HTTP API (JSON; every non-GET needs ``X-Alarm-Client: 1``):
 
     GET  /api/health  /api/state  /api/sounds  /api/settings
-    POST /api/alarms            {when, label?, repeat?, sound?, debrief?, volume?, ramp?, start_volume?}
+    POST /api/alarms            {when, label?, repeat?, sound?, debrief?, volume?, ramp?, start_volume?,
+                                 lights?, sunrise_minutes?}
     POST /api/alarms/<id>       {enabled?, label?, sound?, debrief?, volume?, ramp?, start_volume?, when?, repeat?,
-                                 skip_next?, delete?}
+                                 lights?, sunrise_minutes?, skip_next?, delete?}
     POST /api/dismiss           {ids?, ring_ids?, source?, debrief?: speak|return|none, wait?}
     POST /api/snooze            {ids?, minutes?, source?}
     POST /api/pause             {seconds}
     POST /api/test              {sound?}            play a sound once (not while ringing)
+    POST /api/lights/test       {scene}             show a scene for 10 s, then restore baseline
     POST /api/debrief           {speak?}            make a debrief now and return it
     POST /api/sounds            {url, name?, replace?}
     PUT  /api/sounds/upload?name=&filename=&replace=   raw file body
@@ -43,8 +45,11 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import __version__, settings as settings_mod, timeparse
+from . import lights as lights_mod
 from .book import Alarm, AlarmBook, BookError
 from .debrief import Debriefs, ask_hermes, build_prompt, speak, speech_recent, stop_speech
+from .lights import (LightsWorker, desired_for, owner_for, preconnect_seconds_for, restore_for,
+                     ring_scene, sunrise_for, sunrise_start_for)
 from .player import Fade, Player, Session, audio_problem
 from .sounds import SoundError, SoundLibrary
 from .voicestop import StopListener
@@ -102,6 +107,10 @@ class AlarmService:
         self.ears = ears if ears is not None else StopListener(self.settings, self._on_heard, clock=self.book.clock)
         self.stopping = threading.Event()
         self.started = time.time()
+        self._lights_dismissals: dict[str, dict[str, Any]] = {}
+        self._lights_preconnected: set[tuple] = set()
+        self.lights = LightsWorker(self.settings, clock=self.book.clock)
+        self._sync_lights_locked()
 
     # -- scheduling -----------------------------------------------------------------------------
 
@@ -136,15 +145,87 @@ class AlarmService:
         self.wake = LogWatcher(path, cfg["wake_pattern"], self._on_wake)
         log.info("settings reloaded: zone %s, wake log %s", timeparse.zone_name(self.tz), path)
 
+    # -- lights ----------------------------------------------------------------------------------
+
+    def _record_lights_dismissal_locked(self, alarm: Alarm, event: str) -> None:
+        cfg = self.settings()
+        self._lights_dismissals[owner_for(alarm)] = {
+            "event": event,
+            "had_sunrise": sunrise_for(alarm, cfg) > 0,
+        }
+
+    def _clear_lights_dismissal_locked(self, alarm_id: str) -> None:
+        self._lights_dismissals.pop(f"alarm-{alarm_id}", None)
+
+    def _sync_lights_locked(self) -> None:
+        """Compute the desired effect per alarm and hand it to the lights worker (no HTTP here)."""
+        cfg = self.settings()
+        now = self.book.clock()
+        if not cfg["lights_enabled"]:
+            self._lights_preconnected = set()
+            self.lights.update({}, {})
+            return
+        desired: dict[str, dict[str, Any]] = {}
+        for alarm in self.book.alarms.values():
+            spec = desired_for(alarm, cfg, now)
+            if spec is not None:
+                owner = owner_for(alarm)
+                desired[owner] = spec
+                self._lights_dismissals.pop(owner, None)
+        restores = {owner: restore_for(cfg, bool(rec.get("had_sunrise")))
+                    for owner, rec in self._lights_dismissals.items()}
+        self.lights.update(desired, restores)
+        current_keys = {(a.id, a.occurrence, a.due) for a in self.book.alarms.values()}
+        self._lights_preconnected &= current_keys
+        pre = int(cfg["lights_preconnect_seconds"] or 0)
+        if pre > 0:
+            for alarm in self.book.alarms.values():
+                seconds = preconnect_seconds_for(alarm, cfg, now)
+                if seconds is None:
+                    continue
+                key = (alarm.id, alarm.occurrence, alarm.due)
+                if key not in self._lights_preconnected:
+                    self._lights_preconnected.add(key)
+                    self.lights.prepare(seconds)
+
+    def _lights_wake_times_locked(self, now: float) -> list[float]:
+        cfg = self.settings()
+        if not cfg["lights_enabled"]:
+            return []
+        times: list[float] = []
+        pre = int(cfg["lights_preconnect_seconds"] or 0)
+        for alarm in self.book.alarms.values():
+            if not alarm.enabled:
+                continue
+            if alarm.state == "pending":
+                start = sunrise_start_for(alarm, cfg)
+                if start is not None and start > now:
+                    times.append(start)
+            if alarm.state in ("pending", "snoozed") and pre > 0:
+                if ring_scene(alarm, cfg) is None and sunrise_for(alarm, cfg) <= 0:
+                    continue
+                key = (alarm.id, alarm.occurrence, alarm.due)
+                if key in self._lights_preconnected:
+                    continue
+                instant = alarm.due - pre
+                if instant > now:
+                    times.append(instant)
+        return times
+
     def _tick_locked(self) -> None:
         self._refresh_locked()
         result = self.book.tick()
         for alarm in result.fired:
             log.info("ringing %s %r", alarm.id, alarm.label)
+            self._lights_dismissals.pop(owner_for(alarm), None)
             if alarm.debrief:
                 self._prepare_debrief(alarm)
         for alarm in result.missed:
             log.warning("missed %s %r", alarm.id, alarm.label)
+            if alarm.state == "ringing":
+                self._record_lights_dismissal_locked(alarm, "missed")
+            else:
+                self._lights_dismissals.pop(owner_for(alarm), None)
         lead = float(self.settings()["debrief_lead_seconds"])
         now = self.book.clock()
         for alarm in self.book.alarms.values():
@@ -154,6 +235,7 @@ class AlarmService:
                 if job is None:
                     self._prepare_debrief(alarm)
         self._sync_player_locked()
+        self._sync_lights_locked()
 
     def _session_for(self, alarm: Alarm) -> Session:
         cfg = self.settings()
@@ -253,13 +335,15 @@ class AlarmService:
                     log.exception("scheduler tick failed")
                 nxt = self.book.next_wakeup()
                 lead = float(self.settings()["debrief_lead_seconds"])
+                now = self.book.clock()
                 pending_debriefs = [a.due - lead for a in self.book.alarms.values()
                                     if a.debrief and a.enabled and a.state == "pending"
                                     and self.debrief_key(a) not in self.debriefs.jobs]
-                candidates = [t for t in [nxt, *pending_debriefs] if t is not None]
+                light_times = self._lights_wake_times_locked(now)
+                candidates = [t for t in [nxt, *pending_debriefs, *light_times] if t is not None]
                 timeout = 15.0
                 if candidates:
-                    timeout = min(timeout, max(0.05, min(candidates) - self.book.clock()))
+                    timeout = min(timeout, max(0.05, min(candidates) - now))
                 self.cond.wait(timeout)
 
     def notify(self) -> None:
@@ -286,9 +370,12 @@ class AlarmService:
                                            bare_unit=60 if body.get("bare_minutes") else None)
                 alarm = self.book.add(schedule, label=str(body.get("label") or ""), sound=self._check_sound(body.get("sound")),
                                       debrief=body.get("debrief"), volume=body.get("volume"), ramp=body.get("ramp"),
-                                      start_volume=body.get("start_volume"))
+                                      start_volume=body.get("start_volume"), lights=body.get("lights"),
+                                      sunrise_minutes=body.get("sunrise_minutes"))
             except (timeparse.ParseError, BookError) as exc:
                 raise ApiError(str(exc)) from None
+            self._clear_lights_dismissal_locked(alarm.id)
+            self._sync_lights_locked()
             self.notify()
             return {"alarm": self.book.describe(alarm)}
 
@@ -297,11 +384,15 @@ class AlarmService:
             try:
                 if body.get("delete"):
                     alarm = self.book.cancel(ident, source=str(body.get("source") or ""))
+                    self._clear_lights_dismissal_locked(alarm.id)
                     self._sync_player_locked()
+                    self._sync_lights_locked()
                     self.notify()
                     return {"deleted": self.book.describe(alarm)}
                 if body.get("skip_next"):
                     alarm = self.book.skip_next(ident, source=str(body.get("source") or ""))
+                    self._clear_lights_dismissal_locked(alarm.id)
+                    self._sync_lights_locked()
                     self.notify()
                     return {"alarm": self.book.describe(alarm)}
                 schedule = None
@@ -322,14 +413,24 @@ class AlarmService:
                     now_dt = self.book.now_dt()
                     due = timeparse.next_occurrence(current.wall, days or tuple(range(7)), now_dt)
                     schedule = timeparse.Schedule(due=due, kind="alarm", wall=current.wall, days=days)
+                light_updates: dict[str, Any] = {}
+                if "lights" in body:
+                    raw = body.get("lights")
+                    light_updates["lights"] = None if raw is None or raw == "" else raw
+                if "sunrise_minutes" in body:
+                    raw = body.get("sunrise_minutes")
+                    light_updates["sunrise_minutes"] = None if raw is None or raw == "" else raw
                 alarm = self.book.update(
                     ident, enabled=body.get("enabled"), label=body.get("label"),
                     sound=self._check_sound(body.get("sound")) if body.get("sound") else (None if body.get("sound") is None else ""),
                     debrief=body.get("debrief"), volume=body.get("volume"), ramp=body.get("ramp"),
-                    start_volume=body.get("start_volume"), schedule=schedule)
+                    start_volume=body.get("start_volume"), schedule=schedule, **light_updates)
             except (timeparse.ParseError, BookError) as exc:
                 raise ApiError(str(exc)) from None
+            if any(key in body for key in ("enabled", "when", "repeat")):
+                self._clear_lights_dismissal_locked(alarm.id)
             self._sync_player_locked()
+            self._sync_lights_locked()
             self.notify()
             return {"alarm": self.book.describe(alarm)}
 
@@ -345,6 +446,9 @@ class AlarmService:
             except BookError as exc:
                 raise ApiError(str(exc)) from None
             self._sync_player_locked(fade=body.get("source") == "voice")
+            for alarm in done:
+                self._record_lights_dismissal_locked(alarm, "dismissed")
+            self._sync_lights_locked()
             if done:
                 stop_speech()  # cut a label announcement that is still talking
             keys = []
@@ -383,6 +487,9 @@ class AlarmService:
             except BookError as exc:
                 raise ApiError(str(exc)) from None
             self._sync_player_locked(fade=body.get("source") == "voice")
+            for alarm in done:
+                self._clear_lights_dismissal_locked(alarm.id)
+            self._sync_lights_locked()
             if done:
                 stop_speech()
             self.notify()
@@ -413,6 +520,28 @@ class AlarmService:
             if key and key.startswith("test-"):
                 self.player.ring(None)
 
+    def test_lights(self, body: dict[str, Any]) -> dict[str, Any]:
+        raw = body.get("scene")
+        if raw is None or not str(raw).strip():
+            raise ApiError("scene is required")
+        if str(raw).strip().lower() == "sunrise-end":
+            scene = "sunrise-end"
+        else:
+            try:
+                scene = lights_mod.validate_scene(str(raw))
+            except ValueError as exc:
+                raise ApiError(str(exc)) from None
+            if scene == "none":
+                raise ApiError("scene is required")
+        with self.lock:
+            self.lights.test_scene(scene)
+        return {"ok": True, "scene": scene, "seconds": int(lights_mod.TEST_SECONDS)}
+
+    def settings_changed(self) -> None:
+        with self.lock:
+            self._sync_lights_locked()
+            self.notify()
+
     def debrief_now(self, body: dict[str, Any]) -> dict[str, Any]:
         cfg = self.settings()
         with self.lock:
@@ -432,6 +561,7 @@ class AlarmService:
             cfg = self.settings()
             ringing = self.book.ringing()
             now_dt = self.book.now_dt()
+            light_status = self.lights.status
             return {
                 "now": self.book.clock(), "now_text": timeparse.fmt_clock(now_dt), "timezone": timeparse.zone_name(self.tz),
                 "ringing": [self.book.describe(a) for a in ringing],
@@ -448,12 +578,15 @@ class AlarmService:
                                "phrases": list(cfg["stop_phrases"]),
                                "problem": (self.ears.problem(cfg) or self.ears.last_error) if cfg["voice_stop"] else None},
                 "default_sound": cfg["default_sound"], "snooze_minutes": cfg["snooze_minutes"],
+                "lights": {"enabled": bool(cfg["lights_enabled"]), "ok": bool(light_status.get("ok")),
+                           "error": light_status.get("error"), "scenes": self.lights.scenes()},
                 "last_debrief": self.debriefs.last, "version": __version__,
             }
 
     def shutdown(self) -> None:
         self.stopping.set()
         self.notify()
+        self.lights.shutdown()
         self.wake.stop()
         self.ears.stop()
         self.player.shutdown()
@@ -633,6 +766,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, svc.test_sound(body))
         elif path == "/api/debrief":
             self._json(HTTPStatus.OK, svc.debrief_now(body))
+        elif path == "/api/lights/test":
+            self._json(HTTPStatus.OK, svc.test_lights(body))
         elif path == "/api/sounds":
             url = str(body.get("url") or "").strip()
             if not url:
@@ -663,7 +798,7 @@ class Handler(BaseHTTPRequestHandler):
                 saved = settings_mod.save(body, remote=True)
             except ValueError as exc:
                 raise ApiError(str(exc)) from None
-            svc.notify()
+            svc.settings_changed()
             self._json(HTTPStatus.OK, {"settings": saved})
         else:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})

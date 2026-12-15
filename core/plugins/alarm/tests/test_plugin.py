@@ -51,6 +51,28 @@ def test_blank_optional_arguments_are_dropped(plugin, harness):
     assert "error" not in out
 
 
+def test_timer_start_maps_sunrise_and_lights(plugin, harness):
+    out = call(plugin.timer_start, {"when": "7:00am", "label": "wake", "sunrise_minutes": 20,
+                                    "lights": "pulse", "debrief": False})
+    assert "error" not in out
+    assert out["set"]["lights"] == "pulse" and out["set"]["sunrise_minutes"] == 20
+    alarm = harness.service.book.alarms[out["set"]["id"]]
+    assert (alarm.lights, alarm.sunrise_minutes) == ("pulse", 20)
+
+
+def test_tool_schemas_describe_sunrise_and_lights(plugin):
+    start = plugin.TIMER_START["parameters"]["properties"]
+    update = plugin.TIMER_UPDATE["parameters"]["properties"]
+    for props in (start, update):
+        assert props["lights"]["type"] == "string" and "pulse" in props["lights"]["description"]
+        assert props["sunrise_minutes"]["type"] == "integer"
+        assert props["sunrise_minutes"]["minimum"] == 0 and props["sunrise_minutes"]["maximum"] == 120
+        assert "20" in props["sunrise_minutes"]["description"]
+        assert "sunrise" in props["sunrise_minutes"]["description"].lower()
+    assert "20-minute sunrise and pulsing lights" in plugin.TIMER_START["description"]
+    assert start["lights"] == update["lights"] and start["sunrise_minutes"] == update["sunrise_minutes"]
+
+
 # --- timer_list ---------------------------------------------------------------------------------
 
 
@@ -134,6 +156,8 @@ def test_timer_update(plugin, harness):
     alarm = harness.add("7:30am", repeat="daily")
     assert call(plugin.timer_update, {"id": alarm["id"], "enabled": False})["updated"]["enabled"] is False
     assert call(plugin.timer_update, {"id": alarm["id"], "label": "gym", "sound": "chime"})["updated"]["label"] == "gym"
+    moved = call(plugin.timer_update, {"id": alarm["id"], "lights": "rainbow", "sunrise_minutes": 15})["updated"]
+    assert (moved["lights"], moved["sunrise_minutes"]) == ("rainbow", 15)
     moved = call(plugin.timer_update, {"id": alarm["id"], "when": "8am"})["updated"]
     assert moved["due_text"].startswith("8:00 AM")
     assert call(plugin.timer_update, {"id": "gym", "delete": True})["deleted"]["id"] == alarm["id"]

@@ -21,11 +21,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from . import timeparse
+from .lights import clean_alarm_lights, ring_scene, sunrise_for
 from .settings import atomic_write
 
 HISTORY_LIMIT = 30
 MAX_ALARMS = 200
 _ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+_UNSET = object()
 
 
 def clean_label(label: Optional[str]) -> str:
@@ -55,6 +57,8 @@ class Alarm:
     ramp: Optional[int] = None          # seconds; None = setting for the kind
     start_volume: Optional[int] = None  # fade-in start, percent; None = setting
     duration: Optional[float] = None    # a timer's length
+    lights: Optional[str] = None        # ring scene; None = setting for the kind, "none" = no lights
+    sunrise_minutes: Optional[int] = None  # clock alarms only; None = setting, 0 = no sunrise
 
     @property
     def repeating(self) -> bool:
@@ -95,6 +99,25 @@ def _bounded(value: Any, low: int, high: int) -> Optional[int]:
     if not low <= number <= high:
         raise BookError(f"expected a number from {low} to {high}")
     return number
+
+
+def _bounded_sunrise(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        raise BookError("sunrise minutes must be a number from 0 to 120") from None
+    if not 0 <= number <= 120:
+        raise BookError("sunrise minutes must be between 0 and 120")
+    return number
+
+
+def _clean_lights(value: Any) -> Optional[str]:
+    try:
+        return clean_alarm_lights(value)
+    except ValueError as exc:
+        raise BookError(str(exc)) from None
 
 
 class AlarmBook:
@@ -193,12 +216,19 @@ class AlarmBook:
 
     def add(self, schedule: timeparse.Schedule, *, label: str = "", sound: Optional[str] = None,
             debrief: Optional[bool] = None, volume: Optional[int] = None, ramp: Optional[int] = None,
-            start_volume: Optional[int] = None) -> Alarm:
+            start_volume: Optional[int] = None, lights: Optional[str] = None,
+            sunrise_minutes: Optional[int] = None) -> Alarm:
         label = clean_label(label)
         if len(self.alarms) >= MAX_ALARMS:
             raise BookError(f"there are already {MAX_ALARMS} alarms and timers; delete some first")
         if volume is not None and not 1 <= int(volume) <= 150:
             raise BookError("volume must be 1-150")
+        lights = _clean_lights(lights)
+        sunrise = _bounded_sunrise(sunrise_minutes)
+        if schedule.kind != "alarm":
+            if sunrise:
+                raise BookError("sunrise is only for clock alarms, not timers")
+            sunrise = None
         cfg = self.settings()
         if debrief is None:
             # A debrief "of the day" fits a wake-up alarm, not a 3 pm reminder.
@@ -210,7 +240,7 @@ class AlarmBook:
             wall=schedule.wall, days=list(schedule.days) if schedule.days else None, sound=sound or None,
             created=now, occurrence=schedule.due.timestamp(), debrief=bool(debrief),
             volume=_bounded(volume, 1, 150), ramp=_bounded(ramp, 0, 600), start_volume=_bounded(start_volume, 0, 150),
-            duration=schedule.duration,
+            duration=schedule.duration, lights=lights, sunrise_minutes=sunrise,
         )
         self.alarms[alarm.id] = alarm
         self.save()
@@ -281,12 +311,14 @@ class AlarmBook:
     def update(self, ident: str, *, enabled: Optional[bool] = None, label: Optional[str] = None,
                sound: Optional[str] = None, debrief: Optional[bool] = None, volume: Optional[int] = None,
                ramp: Optional[int] = None, start_volume: Optional[int] = None,
-               schedule: Optional[timeparse.Schedule] = None) -> Alarm:
+               schedule: Optional[timeparse.Schedule] = None, lights: Any = _UNSET,
+               sunrise_minutes: Any = _UNSET) -> Alarm:
         alarm = self.find(ident)
         before, history_len = asdict(alarm), len(self.history)
         try:
             self._apply_update(alarm, enabled=enabled, label=label, sound=sound, debrief=debrief, volume=volume,
-                               ramp=ramp, start_volume=start_volume, schedule=schedule)
+                               ramp=ramp, start_volume=start_volume, schedule=schedule, lights=lights,
+                               sunrise_minutes=sunrise_minutes)
         except Exception:
             # All or nothing: a rejected field must not leave the others (or `enabled`) applied.
             self.alarms[alarm.id] = Alarm.from_dict(before)
@@ -296,7 +328,7 @@ class AlarmBook:
         return self.alarms.get(alarm.id, alarm)
 
     def _apply_update(self, alarm: Alarm, *, enabled, label, sound, debrief, volume, ramp, start_volume,
-                      schedule) -> None:
+                      schedule, lights=_UNSET, sunrise_minutes=_UNSET) -> None:
         now = self.clock()
         if label is not None:
             alarm.label = clean_label(label)
@@ -312,6 +344,8 @@ class AlarmBook:
             alarm.ramp = _bounded(ramp, 0, 600)
         if start_volume is not None:
             alarm.start_volume = _bounded(start_volume, 0, 150)
+        if lights is not _UNSET:
+            alarm.lights = _clean_lights(lights)
         if schedule is not None:
             if alarm.state == "ringing":
                 raise BookError("that alarm is ringing; dismiss it before changing its time")
@@ -320,6 +354,13 @@ class AlarmBook:
             alarm.duration = schedule.duration
             alarm.due = alarm.occurrence = schedule.due.timestamp()
             alarm.state, alarm.snoozes = "pending", 0
+        if sunrise_minutes is not _UNSET:
+            sunrise = _bounded_sunrise(sunrise_minutes)
+            if sunrise and alarm.kind != "alarm":
+                raise BookError("sunrise is only for clock alarms, not timers")
+            alarm.sunrise_minutes = sunrise if alarm.kind == "alarm" else None
+        elif schedule is not None and alarm.kind != "alarm":
+            alarm.sunrise_minutes = None
         if enabled is not None and enabled != alarm.enabled:
             alarm.enabled = bool(enabled)
             if not alarm.enabled and alarm.state == "ringing":
@@ -392,6 +433,8 @@ class AlarmBook:
             "remaining_text": timeparse.fmt_duration(alarm.due - now) if alarm.state != "ringing" else "ringing",
             "repeat_text": timeparse.fmt_days(alarm.days),
             "ringing_for_s": round(now - alarm.rang_at) if alarm.rang_at and alarm.state == "ringing" else None,
+            "lights_effective": ring_scene(alarm, self.settings()),
+            "sunrise_effective": sunrise_for(alarm, self.settings()),
         })
         return data
 

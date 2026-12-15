@@ -91,18 +91,20 @@ While an alarm rings, just say **"stop"** ("stop alarm", "alarm off") or
 
 ```mermaid
 flowchart LR
-  alarm["alarm sound"] --> sink["clanka_aec_sink"] --> speaker["Echo Dot"]
-  sink -. reference .-> aec["WebRTC echo cancel"]
+  alarm["alarm sound"] --> speaker["Echo Dot (default sink)"]
+  speaker -. monitor = reference .-> aec["WebRTC echo cancel"]
   mic["USB mic"] --> aec --> src["clanka_aec_source"]
   src --> parec --> spot["hearstop.py (sherpa-onnx KWS)"] --> daemon["alarmd: dismiss / snooze"]
 ```
 
-- **Echo cancellation.** The alarm plays into `clanka_aec_sink`, a PipeWire
-  echo-cancel filter (`deploy/hermes/60-clanka-aec.conf`, hosted by rbpi's
-  `filter-chain.service`). The filter forwards the sound to the default speaker
-  and subtracts it from the mic, so `clanka_aec_source` hears you, not the
-  song. Neither device becomes a default, so nothing else changes. If the
-  filter is down, the alarm and the listener use the default devices.
+- **Echo cancellation.** A PipeWire echo-cancel filter
+  (`deploy/hermes/60-clanka-aec.conf`, hosted by rbpi's `filter-chain.service`)
+  in monitor mode: the alarm plays straight to the default speaker, and the
+  filter subtracts that speaker's monitor from the mic at 16 kHz mono, so
+  `clanka_aec_source` hears you, not the song. The filter is never in the
+  playback path (an earlier echo-cancel sink added latency and xruns that
+  distorted songs and were misheard as "stop"). The source never becomes the
+  default mic. If it is missing, voice stop turns itself off.
 - **The listener.** Only while something rings, `alarmd` runs `parec` on
   `clanka_aec_source` into `hearstop.py`. That is sherpa-onnx's
   open-vocabulary keyword spotter (the engine Hermes offers for wake words),
@@ -183,10 +185,10 @@ Settings live in `plugin-data/alarm/settings.json`. Change them with
 | `debrief_lead_seconds` | 180 | when to prepare the debrief |
 | `debrief_prompt` | see `settings.py` | `{weekday} {date} {time} {timezone} {others}`; labels are never sent (any tailnet peer can write one) |
 | `speak_command` | `["clanka-say"]` | text on stdin |
-| `sink` / `pulse_server` | `clanka_aec_sink` / clanka-audio socket | a missing sink falls back to the default |
+| `sink` / `pulse_server` | default sink / clanka-audio socket | a missing sink falls back to the default |
 | `voice_stop`, `stop_phrases`, `snooze_phrases` | on, stop / stop alarm / alarm off, snooze | say it while ringing |
 | `voice_stop_threshold` / `voice_stop_boost` | 0.15 / 2.0 | keyword spotter strictness |
-| `listen_source` | `clanka_aec_source` | a missing source falls back to the default mic |
+| `listen_source` | `clanka_aec_source` | voice stop turns off if it is missing (`""` = the raw default mic, on purpose) |
 | `port` | 8792 | loopback HTTP port |
 
 ## Operate

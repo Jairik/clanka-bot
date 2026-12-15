@@ -22,15 +22,14 @@ KWS_SHA256=f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a
 
 install_aec() {
   # rbpi's filter-chain.service hosts the echo canceller; restarting it leaves the main PipeWire alone.
-  echo "== echo-cancel filter (clanka_aec_sink / clanka_aec_source)"
+  echo "== echo-cancel filter (clanka_aec_source)"
   export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
   install -D -m 644 "$REPO/deploy/hermes/60-clanka-aec.conf" "$HOME/.config/pipewire/filter-chain.conf.d/60-clanka-aec.conf" || return 1
   systemctl --user enable filter-chain.service || return 1
   systemctl --user restart filter-chain.service || return 1
   sleep 2
-  pactl list short sinks | grep -q clanka_aec_sink || { echo "   clanka_aec_sink missing"; return 1; }
   pactl list short sources | grep -q clanka_aec_source || { echo "   clanka_aec_source missing"; return 1; }
-  echo "   clanka_aec_sink and clanka_aec_source are up"
+  echo "   clanka_aec_source is up (reference: the default speaker's monitor)"
 }
 
 if [ "$FIRST" = "--aec" ]; then

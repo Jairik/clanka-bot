@@ -45,7 +45,7 @@ DEFAULTS: dict[str, Any] = {
     "announce_label": True,       # speak "<label>" once after the first loop
     "speak_command": ["clanka-say"],
     "pulse_server": "",           # empty = unix:/run/clanka-audio/native when that socket exists
-    "sink": "clanka_aec_sink",    # echo-cancel reference sink; the default sink when it's missing
+    "sink": "",                   # "" = the default sink (the echo canceller watches its monitor)
     "voice_stop": True,           # while ringing, listen for the phrases below (no wake word needed)
     "stop_phrases": ["stop", "stop alarm", "alarm off"],
     "snooze_phrases": ["snooze"],

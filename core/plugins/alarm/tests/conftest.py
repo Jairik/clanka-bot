@@ -91,6 +91,13 @@ def sandbox(tmp_path, monkeypatch) -> Sandbox:
         d.mkdir()
     for name in STUB_NAMES:  # harmless by default: log and exit
         box.stub(name, f'echo "{name} $*" >> "$LOG"\nexit 0')
+    # A fake audio server: these devices "exist", so a configured sink or source is used as-is.
+    box.stub("pactl", 'case "$*" in\n'
+             '  *sinks*) printf "1\\tspeakers\\tPipeWire\\n2\\thdmi\\tPipeWire\\n3\\tclanka_aec_sink\\tPipeWire\\n" ;;\n'
+             '  *sources*) printf "1\\tmic\\tPipeWire\\n2\\tclanka_aec_source\\tPipeWire\\n" ;;\n'
+             'esac')
+    from alarm_plugin.clanka_alarm import player as player_mod
+    player_mod._DEVICES.clear()
     monkeypatch.setenv("HERMES_HOME", str(box.home))
     monkeypatch.setenv("CLANKA_ALARM_DATA", str(box.data))
     monkeypatch.setenv("PATH", f"{box.bin}{os.pathsep}{os.environ.get('PATH', '')}")
@@ -173,6 +180,7 @@ class FakePlayer:
         self.pauses: list[float] = []
         self.playing = False
         self.backend = "fake"
+        self.sink = ""
         self.last_error = None
         self._current = None
         self.shut = False
@@ -198,6 +206,40 @@ class FakePlayer:
 @pytest.fixture
 def fake_player() -> FakePlayer:
     return FakePlayer()
+
+
+class FakeEars:
+    """Stands in for ``StopListener``: records start/stop; tests call ``hear()`` to simulate a phrase."""
+
+    def __init__(self):
+        self.on_heard = None
+        self.starts = 0
+        self.stops = 0
+        self.listening = False
+        self.source = "clanka_aec_source"
+        self.last_heard = None
+        self.last_error = None
+
+    @staticmethod
+    def problem(cfg):
+        return None
+
+    def start(self):
+        self.starts += 1
+        self.listening = True
+
+    def stop(self):
+        self.stops += 1
+        self.listening = False
+
+    def hear(self, action, phrase=None):
+        self.last_heard = phrase or action
+        self.on_heard(action, phrase or action)
+
+
+@pytest.fixture
+def fake_ears() -> FakeEars:
+    return FakeEars()
 
 
 class Harness:
@@ -253,7 +295,7 @@ class Harness:
 
 
 @pytest.fixture
-def harness(sandbox, write_settings, clock, fake_player, monkeypatch):
+def harness(sandbox, write_settings, clock, fake_player, fake_ears, monkeypatch):
     write_settings()
     h_box: dict = {}
 
@@ -269,7 +311,8 @@ def harness(sandbox, write_settings, clock, fake_player, monkeypatch):
         h.say_calls.append(text)
         h.say_event.set()
 
-    service = daemon_mod.AlarmService(clock=clock, player=fake_player, ask=ask, say=say, watch_wake=False)
+    service = daemon_mod.AlarmService(clock=clock, player=fake_player, ask=ask, say=say, watch_wake=False, ears=fake_ears)
+    fake_ears.on_heard = service._on_heard
     server = daemon_mod.make_server(service, "127.0.0.1", 0)
     h = Harness(service, server, clock, fake_player)
     h_box["h"] = h

@@ -49,7 +49,13 @@ curl -s 127.0.0.1:8792/api/health             # {"ok": true, ...}
   `10-clanka-sandbox.conf` drop-in as the gateway (NoNewPrivileges, read-only
   OS, only `/home/hermes` and `/run/clanka-audio` writable);
 - runs `hermes plugins enable alarm`;
-- publishes the web page with `tailscale serve --bg --https=8445 8792`.
+- publishes the web page with `tailscale serve --bg --https=8445 8792`;
+- installs the echo-cancel filter into rbpi's `filter-chain.service`
+  (`--aec` redoes only this step).
+
+Every run also builds the stop listener's venv (`plugin-data/alarm/listen-venv`,
+pinned `sherpa-onnx`, `sentencepiece`, `numpy`) and downloads the keyword model
+(checksum-pinned) when they're missing.
 
 The code lands in `~/.hermes/plugins/alarm/`, and `alarm` is linked into
 `~hermes/.local/bin`. `/usr/local/bin/alarm` lets `rbpi` run it as `hermes`.
@@ -80,27 +86,39 @@ The daemon waits for NTP at boot first.
 
 ### Stopping by voice
 
-Say the wake word, then "stop" (or "turn it off", "I'm up", "snooze").
+While an alarm rings, just say **"stop"** ("stop alarm", "alarm off") or
+**"snooze"**. No wake word.
 
-1. Hermes doesn't tell plugins when it hears its wake word, but it logs
-   `wake word: phrase detected` to `~/.hermes/logs/agent.log`.
-2. While an alarm rings, the daemon follows that log. When the line appears, it
-   freezes the sound for `voice_pause_seconds` (12) so your command records
-   cleanly, then carries on from the same spot. A song doesn't restart.
-3. The plugin's `pre_llm_call` hook sees a short stop or snooze phrase while
-   something rings. It stops the alarm and ends the turn with "Alarm off."
-   There's no model call, so it's instant.
+```mermaid
+flowchart LR
+  alarm["alarm sound"] --> sink["clanka_aec_sink"] --> speaker["Echo Dot"]
+  sink -. reference .-> aec["WebRTC echo cancel"]
+  mic["USB mic"] --> aec --> src["clanka_aec_source"]
+  src --> parec --> spot["hearstop.py (sherpa-onnx KWS)"] --> daemon["alarmd: dismiss / snooze"]
+```
 
-The sound plays without breaks, so the wake word has to be heard over it.
-Untested on the real speaker and mic so far. The 30 s fade-in from
-`start_volume` (25%) gives the easiest window. If it can't be heard at full
-volume, there are two levers:
+- **Echo cancellation.** The alarm plays into `clanka_aec_sink`, a PipeWire
+  echo-cancel filter (`deploy/hermes/60-clanka-aec.conf`, hosted by rbpi's
+  `filter-chain.service`). The filter forwards the sound to the default speaker
+  and subtracts it from the mic, so `clanka_aec_source` hears you, not the
+  song. Neither device becomes a default, so nothing else changes. If the
+  filter is down, the alarm and the listener use the default devices.
+- **The listener.** Only while something rings, `alarmd` runs `parec` on
+  `clanka_aec_source` into `hearstop.py`. That is sherpa-onnx's
+  open-vocabulary keyword spotter (the engine Hermes offers for wake words),
+  run from its own venv so the daemon stays stdlib-only. A heard phrase
+  dismisses (with the debrief) or snoozes, and the Pi says "Alarm off." Nothing
+  records when nothing rings.
+- **Tuning.** `alarm config stop_phrases "stop, stop alarm, alarm off"`,
+  `snooze_phrases`, `voice_stop_threshold` (0.15; higher = fewer false stops),
+  `voice_stop_boost` (2.0; higher = easier to fire), `voice_stop false` to turn
+  it off. On synthesized clips, 0.15 / 2.0 caught every "stop" and "snooze" and
+  falsely fired only on "stoplight".
 
-- Lower `volume` (the page's Settings, or `alarm config volume 70`).
-- Echo cancellation: load PipeWire's `module-echo-cancel` (see
-  `docs/spikes/wake-over-music.md` §0.4), point `alarm config sink` at its
-  sink and Hermes voice at its source. The mic then hears the room with the
-  alarm subtracted. The spike measured 21–22 dB of music removed.
+The Hermes route still works too: say the wake word, then "stop". The daemon
+follows `wake word: phrase detected` in `agent.log` and freezes the sound for
+`voice_pause_seconds` (12), then resumes from the same spot. The plugin's
+`pre_llm_call` hook then handles the short "stop" or "snooze" with no model call.
 
 ### Your own sounds
 
@@ -165,7 +183,10 @@ Settings live in `plugin-data/alarm/settings.json`. Change them with
 | `debrief_lead_seconds` | 180 | when to prepare the debrief |
 | `debrief_prompt` | see `settings.py` | `{weekday} {date} {time} {timezone} {label} {label_clause} {others}` |
 | `speak_command` | `["clanka-say"]` | text on stdin |
-| `sink` / `pulse_server` | default sink / clanka-audio socket | |
+| `sink` / `pulse_server` | `clanka_aec_sink` / clanka-audio socket | a missing sink falls back to the default |
+| `voice_stop`, `stop_phrases`, `snooze_phrases` | on, stop / stop alarm / alarm off, snooze | say it while ringing |
+| `voice_stop_threshold` / `voice_stop_boost` | 0.15 / 2.0 | keyword spotter strictness |
+| `listen_source` | `clanka_aec_source` | a missing source falls back to the default mic |
 | `port` | 8792 | loopback HTTP port |
 
 ## Operate

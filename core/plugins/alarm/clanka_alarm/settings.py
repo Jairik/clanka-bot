@@ -46,7 +46,15 @@ DEFAULTS: dict[str, Any] = {
     "announce_label": True,       # speak "<label>" once after the first loop
     "speak_command": ["clanka-say"],
     "pulse_server": "",           # empty = unix:/run/clanka-audio/native when that socket exists
-    "sink": "",                   # empty = the default sink
+    "sink": "clanka_aec_sink",    # echo-cancel reference sink; the default sink when it's missing
+    "voice_stop": True,           # while ringing, listen for the phrases below (no wake word needed)
+    "stop_phrases": ["stop", "stop alarm", "alarm off"],
+    "snooze_phrases": ["snooze"],
+    "voice_stop_threshold": 0.15, # sherpa keywords_threshold: higher = fewer false stops, more misses
+    "voice_stop_boost": 2.0,      # sherpa keywords_score: higher = easier to fire
+    "listen_source": "clanka_aec_source",  # echo-cancelled mic; the default mic when it's missing
+    "listen_python": "",          # empty = <data>/listen-venv/bin/python (install.sh builds it)
+    "kws_model_dir": "",          # empty = <data>/kws/<model> (install.sh downloads it)
     "debrief_alarms": True,       # default debrief flag for morning (04:00-12:00) clock alarms
     "debrief_timers": False,      # ... and for duration timers
     "debrief_lead_seconds": 180,  # prepare the debrief this long before the alarm
@@ -67,16 +75,20 @@ DEFAULTS: dict[str, Any] = {
 REMOTE_KEYS = frozenset({
     "default_sound", "volume", "start_volume", "alarm_ramp_seconds", "timer_ramp_seconds",
     "ring_timeout_minutes", "snooze_minutes", "gap_seconds", "voice_pause_seconds", "announce_label",
+    "voice_stop", "voice_stop_threshold", "voice_stop_boost",
     "debrief_alarms", "debrief_timers", "debrief_lead_seconds",
 })
 
 _RANGES = {
     "volume": (1, 150), "start_volume": (0, 150), "alarm_ramp_seconds": (0, 600), "timer_ramp_seconds": (0, 600),
     "ring_timeout_minutes": (1, 240), "snooze_minutes": (1, 120), "gap_seconds": (0, 30),
-    "voice_pause_seconds": (0, 60),
+    "voice_pause_seconds": (0, 60), "voice_stop_threshold": (0.01, 0.9), "voice_stop_boost": (0.1, 10),
     "debrief_lead_seconds": (0, 3600), "debrief_timeout_seconds": (10, 600), "debrief_max_age_minutes": (1, 720),
     "port": (1, 65535), "max_sound_mb": (1, 500), "max_sound_minutes": (1, 120),
 }
+
+
+_COMMA_LISTS = {"allowed_hosts", "stop_phrases", "snooze_phrases"}
 
 
 def hermes_home() -> Path:
@@ -118,7 +130,8 @@ def _coerce(key: str, value: Any) -> Any:
             raise ValueError(f"wake_pattern is not a valid regex: {exc}") from None
     if isinstance(default, list):
         if isinstance(value, str):
-            value = [part for part in value.split(",") if part.strip()] if key == "allowed_hosts" else value.split()
+            value = ([part.strip() for part in value.split(",") if part.strip()]
+                     if key in _COMMA_LISTS else value.split())
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise ValueError(f"{key} must be a list of strings")
         return value

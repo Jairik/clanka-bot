@@ -47,6 +47,7 @@ from .book import Alarm, AlarmBook, BookError
 from .debrief import Debriefs, ask_hermes, build_prompt, speak, stop_speech
 from .player import Player, Session, audio_problem
 from .sounds import SoundError, SoundLibrary
+from .voicestop import StopListener
 from .wakewatch import LogWatcher
 
 log = logging.getLogger("alarm")
@@ -81,7 +82,7 @@ class Settings:
 
 class AlarmService:
     def __init__(self, *, clock: Callable[[], float] = time.time, player: Optional[Player] = None,
-                 ask=ask_hermes, say=speak, watch_wake: bool = True):
+                 ask=ask_hermes, say=speak, watch_wake: bool = True, ears=None):
         self.data = settings_mod.data_dir()
         self.settings = Settings()
         cfg = self.settings()
@@ -98,6 +99,7 @@ class AlarmService:
         wake_log = Path(cfg["wake_log"]).expanduser() if cfg["wake_log"] else settings_mod.hermes_home() / "logs" / "agent.log"
         self.wake = LogWatcher(wake_log, cfg["wake_pattern"], self._on_wake)
         self._live_key = (cfg["timezone"], cfg["wake_log"], cfg["wake_pattern"])
+        self.ears = ears if ears is not None else StopListener(self.settings, self._on_heard)
         self.stopping = threading.Event()
         self.started = time.time()
 
@@ -170,12 +172,34 @@ class AlarmService:
             if self.player.current_key() and not self.player.current_key().startswith("test-"):
                 self.player.ring(None)
             self.wake.stop()
+            self.ears.stop()
             return
         first = ringing[0]
         if self.player.current_key() != (first.ring_id or first.id):
             self.player.ring(self._session_for(first))
         if self.watch_wake and self.settings()["wake_pattern"]:
             self.wake.start()
+        if self.settings()["voice_stop"]:
+            self.ears.start()
+        else:
+            self.ears.stop()
+
+    def _on_heard(self, action: str, phrase: str) -> None:
+        """The stop listener heard a phrase while ringing (called on its thread, lock not held)."""
+        cfg = self.settings()
+        try:
+            if action == "snooze":
+                done = self.snooze({"source": "voice"})["snoozed"]
+                reply = f"Snoozed for {cfg['snooze_minutes']} minutes." if done else ""
+            else:
+                done = self.dismiss({"source": "voice", "debrief": "speak"})["dismissed"]
+                reply = "Alarm off." if done else ""
+        except ApiError as exc:
+            log.info("voice %s ignored: %s", action, exc)
+            return
+        log.info("voice %s (%r): %d alarm(s)", action, phrase, len(done))
+        if reply:
+            threading.Thread(target=self.say, args=(reply, cfg), daemon=True).start()
 
     def _on_wake(self) -> None:
         with self.lock:
@@ -394,9 +418,13 @@ class AlarmService:
                             for h in reversed(self.book.history[-15:])],
                 "sounds": self.sounds.listing(),
                 "player": {"playing": self.player.playing, "paused_for": round(self.player.paused_for(), 1),
-                           "backend": self.player.backend, "error": self.player.last_error,
+                           "backend": self.player.backend, "sink": self.player.sink, "error": self.player.last_error,
                            "audio_problem": audio_problem(cfg)},
                 "wake_watch": self.wake.running,
+                "voice_stop": {"enabled": bool(cfg["voice_stop"]), "listening": self.ears.listening,
+                               "source": self.ears.source, "heard": self.ears.last_heard,
+                               "phrases": list(cfg["stop_phrases"]),
+                               "problem": (self.ears.problem(cfg) or self.ears.last_error) if cfg["voice_stop"] else None},
                 "default_sound": cfg["default_sound"], "snooze_minutes": cfg["snooze_minutes"],
                 "last_debrief": self.debriefs.last, "version": __version__,
             }
@@ -405,6 +433,7 @@ class AlarmService:
         self.stopping.set()
         self.notify()
         self.wake.stop()
+        self.ears.stop()
         self.player.shutdown()
         stop_speech()
 

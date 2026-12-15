@@ -135,6 +135,7 @@ def test_paplay_backend_command(sandbox, settings, audio, tmp_path, make_player,
     only_paplay = tmp_path / "only-paplay"
     only_paplay.mkdir()
     shutil.copy(sandbox.bin / "paplay", only_paplay / "paplay")
+    shutil.copy(sandbox.bin / "pactl", only_paplay / "pactl")
     monkeypatch.setenv("PATH", str(only_paplay))
     player = make_player()
     cmds, backend = player._commands(session(audio, volume=50, start_volume=50), audio[0], {**settings, "sink": "hdmi"})

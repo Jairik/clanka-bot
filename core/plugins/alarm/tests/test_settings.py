@@ -80,7 +80,7 @@ def test_save_validates_before_writing(sandbox):
 @pytest.mark.parametrize("key, value, expected", [
     ("announce_label", "yes", True), ("announce_label", "0", False), ("announce_label", True, True),
     ("announce_label", 0, False), ("volume", "90", 90), ("volume", 90.7, 90), ("gap_seconds", "1.5", 1.5),
-    ("allowed_hosts", "a.ts.net, b.ts.net", ["a.ts.net", " b.ts.net"]), ("speak_command", "say -v x", ["say", "-v", "x"]),
+    ("allowed_hosts", "a.ts.net, b.ts.net", ["a.ts.net", "b.ts.net"]), ("speak_command", "say -v x", ["say", "-v", "x"]),
     ("speak_command", ["x"], ["x"]), ("default_sound", 5, "5"),
 ])
 def test_coerce(key, value, expected):

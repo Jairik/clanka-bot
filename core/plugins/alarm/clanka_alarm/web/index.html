@@ -590,7 +590,7 @@ function renderRing() {
   const st = S.st, box = $("ring"), ringing = st.ringing;
   document.body.classList.toggle("ringing", ringing.length > 0);
   document.title = ringing.length ? "Ringing: " + (ringing[0].label || "Alarm") : "Alarms";
-  const sig = JSON.stringify(ringing.map((a) => [a.id, a.label, a.debrief]));
+  const sig = JSON.stringify([ringing.map((a) => [a.id, a.label, a.debrief]), !!(st.voice_stop || {}).listening]);
   if (!ringing.length) { box.hidden = true; S.ringSig = ""; return; }
   box.hidden = false;
   if (sig === S.ringSig) return;
@@ -605,12 +605,14 @@ function renderRing() {
     act(() => post("/api/snooze", { source: "web" }), "Snoozed for " + st.snooze_minutes + " min");
   } }, "Snooze " + st.snooze_minutes + " min");
   const debrief = ringing.some((a) => a.debrief);
+  const ears = st.voice_stop || {};
+  const voice = ears.listening ? "Or just say “stop”." : "Or say the wake word, then “stop”.";
   clear(box).append(el("div", { class: "wrap" },
     el("div", { class: "now", id: "ringnow" }),
     el("h2", { id: "ringlabel" }, names.join(", ")),
     el("p", { class: "for", id: "ringfor" }),
     el("div", { class: "stack" }, stop, snooze,
-      el("p", { class: "after" }, debrief ? "Stopping it plays your morning debrief." : "Or say the wake word, then “stop”."))));
+      el("p", { class: "after", id: "ringafter" }, voice + (debrief ? " Stopping it plays your morning debrief." : "")))));
   stop.focus();
 }
 
@@ -690,13 +692,21 @@ function renderSettings() {
   const deb = el("input", { type: "checkbox", class: "sw", role: "switch", id: "set-debrief_alarms" });
   deb.checked = !!c.debrief_alarms;
   deb.addEventListener("change", () => saveSetting("debrief_alarms", deb.checked));
+  const voice = el("input", { type: "checkbox", class: "sw", role: "switch", id: "set-voice_stop" });
+  voice.checked = !!c.voice_stop;
+  voice.addEventListener("change", () => saveSetting("voice_stop", voice.checked));
+  const ears = (S.st && S.st.voice_stop) || {};
   box.append(
     rangeSetting("volume", "Volume", 10, 150, 5, (v) => v + "%"),
     rangeSetting("alarm_ramp_seconds", "Fade in", 0, 120, 5, (v) => (v ? v + " s from " + c.start_volume + "%" : "Off")),
     selectSetting("snooze_minutes", "Snooze length", [5, 9, 10, 15, 20, 30], (v) => v + " min"),
     selectSetting("ring_timeout_minutes", "Give up ringing after", [5, 10, 15, 20, 30, 60], (v) => v + " min"),
     el("label", { class: "toggle", for: "set-debrief_alarms" }, el("span", {}, "Debrief new morning alarms"), deb),
-    el("p", { class: "note" }, "Fade in applies to clock alarms; timers start at full volume. If the wake word isn't heard over an alarm, lower the volume."));
+    el("label", { class: "toggle", for: "set-voice_stop" }, el("span", {}, "Stop by saying “stop” (no wake word)"), voice),
+    el("p", { class: "note" }, "While an alarm rings, the Pi listens for " + (c.stop_phrases || []).map((x) => "“" + x + "”").join(", ")
+      + " and " + (c.snooze_phrases || []).map((x) => "“" + x + "”").join(", ") + ", with the alarm's own sound removed from the mic."
+      + (ears.problem ? " Not available right now: " + ears.problem + "." : "")),
+    el("p", { class: "note" }, "Fade in applies to clock alarms; timers start at full volume."));
 }
 
 /* ---------- history and debrief ---------- */

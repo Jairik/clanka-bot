@@ -68,6 +68,48 @@ def audio_problem(settings: dict) -> Optional[str]:
     return None
 
 
+_DEVICES: dict[str, tuple[float, set[str]]] = {}
+_DEVICES_LOCK = threading.Lock()
+
+
+def pulse_devices(kind: str, env: dict[str, str]) -> Optional[set[str]]:
+    """Names of the server's ``sinks`` or ``sources``, cached 5 s; ``None`` when pactl can't tell."""
+    now = time.monotonic()
+    with _DEVICES_LOCK:
+        hit = _DEVICES.get(kind)
+        if hit and now - hit[0] < 5:
+            return hit[1]
+    pactl = shutil.which("pactl")
+    if not pactl:
+        return None
+    try:
+        out = subprocess.run([pactl, "list", "short", kind], capture_output=True, text=True, timeout=3,
+                             env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    names = {cols[1] for cols in (line.split("\t") for line in out.stdout.splitlines()) if len(cols) > 1}
+    with _DEVICES_LOCK:
+        _DEVICES[kind] = (now, names)
+    return names
+
+
+def pick_device(kind: str, wanted: str, env: dict[str, str]) -> str:
+    """``wanted`` when the server has it, else "" (the default device).
+
+    The echo-cancel sink and source are virtual: if that filter isn't running, an alarm aimed at
+    it would be silent. Falling back to the default device keeps it audible.
+    """
+    if not wanted:
+        return ""
+    names = pulse_devices(kind, env)
+    if names is not None and wanted in names:
+        return wanted
+    log.info("%s %r not found; using the default", kind[:-1], wanted)
+    return ""
+
+
 def _guard() -> list[str]:
     setpriv = shutil.which("setpriv")
     return [setpriv, "--pdeathsig", "KILL", "--"] if setpriv else []
@@ -104,6 +146,7 @@ class Player:
         self.last_error: Optional[str] = None
         self.playing = False
         self.backend = ""
+        self.sink = ""
         self._thread = threading.Thread(target=self._run, name="alarm-player", daemon=True)
         self._thread.start()
 
@@ -212,7 +255,7 @@ class Player:
 
     def _commands(self, session: Session, path: Path, cfg: dict) -> tuple[list[list[str]], str]:
         offset = time.monotonic() - session.started
-        sink = cfg.get("sink") or ""
+        sink = self.sink = pick_device("sinks", cfg.get("sink") or "", audio_env(cfg))
         name = (session.label or "alarm")[:60]
         if shutil.which("ffmpeg") and shutil.which("pacat"):
             expr = _volume_expr(session, offset)

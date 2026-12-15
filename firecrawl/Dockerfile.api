@@ -3,3 +3,14 @@
 # clanka/firecrawl-api:<content-key> image for rollback. The upstream manifest
 # list publishes linux/amd64 and linux/arm64, so the Pi pulls its own layer set.
 FROM ghcr.io/firecrawl/firecrawl:2.11.162@sha256:1b223ef18d410f67615f32ccaa3dcedfc26af4286f096247bddca3b624545e63
+
+# The harness always starts `worker` (deep-research and llms.txt queues) and
+# `extract-worker` (/extract). Both serve LLM features clanka does not use and
+# cost ~400 MB each on the Pi. FIRECRAWL_LLM_WORKERS=false skips them; every
+# later use of the handles in harness.js is already optional. The grep fails
+# the build if an upstream bump changes these lines.
+RUN sed -i \
+      -e 's|^    const worker = execForward("worker",|    const worker = process.env.FIRECRAWL_LLM_WORKERS === "false" ? undefined : execForward("worker",|' \
+      -e 's|^    const extractWorker = execForward("extract-worker",|    const extractWorker = process.env.FIRECRAWL_LLM_WORKERS === "false" ? undefined : execForward("extract-worker",|' \
+      dist/src/harness.js \
+ && test "$(grep -c 'FIRECRAWL_LLM_WORKERS === "false"' dist/src/harness.js)" = 2

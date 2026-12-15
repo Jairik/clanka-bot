@@ -508,6 +508,9 @@ services:
       # Upstream defaults to 5 NUQ workers; that many Node processes do not
       # fit a 1g container (and OOM-kill the harness on boot).
       NUQ_WORKER_COUNT: ${FIRECRAWL_NUQ_WORKERS:-1}
+      # Skip the deep-research/llms.txt queue worker and the /extract worker
+      # (Dockerfile.api patch): ~800 MB on the Pi for LLM features unused here.
+      FIRECRAWL_LLM_WORKERS: "false"
       TZ: ${TZ:-UTC}
     depends_on:
       firecrawl-redis:

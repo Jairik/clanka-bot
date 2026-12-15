@@ -15,6 +15,7 @@ logged; only durations and whether a correction applied.
 
 from __future__ import annotations
 
+import ctypes
 import io
 import logging
 import os
@@ -42,6 +43,7 @@ VOCAB = Path(os.environ.get("STT_VOCAB", Path(__file__).with_name("vocab.json"))
 RATE = 16000
 MAX_BYTES = 25 * 1024 * 1024
 MAX_SECONDS = 120
+_LIBC = ctypes.CDLL("libc.so.6")
 
 
 def _pcm_from_wav(data: bytes) -> np.ndarray | None:
@@ -79,20 +81,28 @@ class Engine:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = THREADS
         opts.inter_op_num_threads = 1
+        # The BFC arena keeps its high-water mark forever: one long clip left
+        # the service at ~3 GB RSS. Without it, plus malloc_trim after each
+        # request, RSS settles at ~0.73 GB and only peaks ~1.5 GB on a 100 s
+        # clip, at the same short-clip latency (pi-stt-memory-2026-12-14.md).
+        opts.enable_cpu_mem_arena = False
         t0 = time.monotonic()
         self._model = onnx_asr.load_model(
             MODEL, path=MODEL_DIR, quantization=QUANT,
             sess_options=opts, providers=["CPUExecutionProvider"])
         self._lock = threading.Lock()
         self._fix = VocabularyCorrector.from_path(VOCAB)
-        self.transcribe(np.zeros(RATE // 2, dtype=np.float32))  # warm ORT arenas
+        self.transcribe(np.zeros(RATE // 2, dtype=np.float32))  # warm-up run
         LOG.info("loaded %s (%s, %d threads) in %.1fs", MODEL, QUANT, THREADS, time.monotonic() - t0)
 
     def transcribe(self, audio: np.ndarray) -> str:
         if audio.size == 0:
             return ""
         with self._lock:
-            result = self._model.recognize(np.ascontiguousarray(audio), sample_rate=RATE)
+            try:
+                result = self._model.recognize(np.ascontiguousarray(audio), sample_rate=RATE)
+            finally:
+                _LIBC.malloc_trim(0)  # hand freed activation buffers back to the OS
         raw = (getattr(result, "text", result) or "").strip()
         fixed = self._fix.apply(raw)
         if fixed.replacements:

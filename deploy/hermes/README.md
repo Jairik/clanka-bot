@@ -176,8 +176,11 @@ sudo tailscale serve --bg --https=8444 8791   # https://pi.<tailnet>.ts.net:8444
 
 The page controls one light, a chosen group, or a saved preset (one setting
 per light, stored in the `lights-state` volume). The service keeps every BLE
-light connected, so a command does not pay for a fresh connect; that also
-means the vendor phone app cannot connect while the service runs.
+light connected while audio is idle, and pauses background reconnects while
+the Echo sink is `RUNNING` (read from the shared Pulse socket mounted
+read-only; missing audio state fails open). Commands still connect on demand,
+and a warm link answers immediately; that also means the vendor phone app
+cannot connect while the service runs.
 
 The page has no login: anyone on the tailnet can switch the lights, which is
 the same reach the Webapp's tailnet listener already has. It accepts writes

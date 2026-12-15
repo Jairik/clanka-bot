@@ -11,6 +11,7 @@ import asyncio
 import json
 import sys
 import time
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -20,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from lights import mcp as mcp_module  # noqa: E402
 from lights import protocol  # noqa: E402
-from lights.ble import BleSessions, _reason  # noqa: E402
+from lights.ble import BleSessions, _DirectBleakClient, _reason, bluez_device_path  # noqa: E402
 from lights.mcp import LightsMcp  # noqa: E402
 from lights.service import Device, LightService, LightsError, parse_devices, reason, select  # noqa: E402
 
@@ -471,6 +472,251 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await sessions.close_all()
         self.assertEqual(client.disconnects, 1)
         self.assertEqual(sessions.sessions, {})
+
+
+class KeepaliveTests(unittest.IsolatedAsyncioTestCase):
+    async def wait_for(self, predicate, timeout=1.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    def start_keepalive(self, sessions, addresses, **kwargs):
+        task = asyncio.create_task(sessions.maintain(addresses, **kwargs))
+
+        async def stop():
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.addAsyncCleanup(stop)
+        return task
+
+    async def test_audio_pause_keeps_links_and_allows_on_demand_connect(self):
+        async def probe():
+            return True
+
+        warm = "AA:BB:CC:DD:EE:FF"
+        cold = "BB:CC:DD:EE:FF:AA"
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory, idle_s=0, is_audio_playing=probe)
+        await sessions.write(warm, "char", b"warm")
+        first = factory.clients[0]
+        self.start_keepalive(sessions, [warm, cold], interval=0.01)
+        await asyncio.sleep(0.05)
+        # The existing link stays up; no background connect starts during audio.
+        self.assertTrue(first.is_connected)
+        self.assertEqual(len(factory.clients), 1)
+        # A command still connects on demand while audio is playing.
+        await sessions.write(cold, "char", b"now")
+        self.assertEqual(len(factory.clients), 2)
+        self.assertEqual(factory.clients[1].writes, [("char", b"now")])
+
+    async def test_keepalive_resumes_after_audio_stops(self):
+        state = {"playing": True}
+
+        async def probe():
+            return state["playing"]
+
+        address = "AA:BB:CC:DD:EE:FF"
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory, idle_s=0, is_audio_playing=probe)
+        self.start_keepalive(sessions, [address], interval=0.01)
+        await asyncio.sleep(0.05)
+        self.assertEqual(factory.clients, [])
+        state["playing"] = False
+        self.assertTrue(await self.wait_for(lambda: sessions.is_connected(address)))
+        self.assertEqual(len(factory.clients), 1)
+
+    async def test_keepalive_fails_open_when_audio_probe_raises(self):
+        async def probe():
+            raise OSError("no socket")
+
+        address = "AA:BB:CC:DD:EE:FF"
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory, idle_s=0, is_audio_playing=probe)
+        self.assertFalse(await sessions.audio_playing())
+        self.start_keepalive(sessions, [address], interval=0.01)
+        self.assertTrue(await self.wait_for(lambda: sessions.is_connected(address)))
+
+    async def test_failed_background_connect_backs_off(self):
+        address = "AA:BB:CC:DD:EE:FF"
+        factory = ClientFactory()
+        factory.fail_connects = 100
+        sessions = BleSessions(
+            client_factory=factory, idle_s=0, backoff_base=0.4, backoff_cap=2.0
+        )
+        self.start_keepalive(sessions, [address], interval=0.01, timeout=0.5)
+        await asyncio.sleep(0.15)
+        self.assertEqual(len(factory.clients), 1)
+        self.assertEqual(sessions.failures(address), 1)
+        self.assertTrue(
+            await self.wait_for(lambda: len(factory.clients) >= 2, timeout=1.5)
+        )
+
+    async def test_flapping_link_backs_off_instead_of_reconnecting(self):
+        address = "AA:BB:CC:DD:EE:FF"
+        factory = ClientFactory()
+        sessions = BleSessions(client_factory=factory, idle_s=0, backoff_base=0.6)
+        self.start_keepalive(sessions, [address], interval=0.01)
+        self.assertTrue(await self.wait_for(lambda: sessions.is_connected(address)))
+        self.assertEqual(len(factory.clients), 1)
+        factory.clients[0].connected = False
+        self.assertTrue(await self.wait_for(lambda: not sessions.is_connected(address)))
+        await asyncio.sleep(0.15)
+        self.assertEqual(len(factory.clients), 1)
+        self.assertEqual(sessions.failures(address), 1)
+
+    async def test_stable_link_clears_failure_streak(self):
+        now = [100.0]
+        address = "AA:BB:CC:DD:EE:FF"
+        factory = ClientFactory()
+        factory.fail_connects = 1
+        sessions = BleSessions(
+            client_factory=factory,
+            idle_s=0,
+            clock=lambda: now[0],
+            backoff_base=0.01,
+            stable_after=10.0,
+        )
+        self.start_keepalive(sessions, [address], interval=0.01)
+        self.assertTrue(await self.wait_for(lambda: sessions.is_connected(address)))
+        self.assertEqual(sessions.failures(address), 1)
+        now[0] += 11.0
+        self.assertTrue(await self.wait_for(lambda: sessions.failures(address) == 0))
+
+
+class DirectBleakClientTests(unittest.IsolatedAsyncioTestCase):
+    def fake_bleak(self, known_paths, scan_device=True):
+        made = []
+        scans = []
+
+        class FakeBLEDevice:
+            def __init__(self, address, name, details, **kwargs):
+                self.address = address
+                self.name = name
+                self.details = details
+
+        class FakeClient:
+            def __init__(self, device, timeout=10):
+                self.device = device
+                self.timeout = timeout
+                self.connected = False
+                self.writes = []
+                self.services = "services"
+                made.append(self)
+
+            async def connect(self):
+                self.connected = True
+
+            async def disconnect(self):
+                self.connected = False
+
+            @property
+            def is_connected(self):
+                return self.connected
+
+            async def write_gatt_char(self, characteristic, data, response=False):
+                self.writes.append((characteristic, data, response))
+
+        class FakeScanner:
+            @classmethod
+            async def find_device_by_address(cls, address, timeout=10, **kwargs):
+                scans.append((address, timeout))
+                if not scan_device:
+                    return None
+                path = bluez_device_path("/org/bluez/hci0", address)
+                return FakeBLEDevice(address, "Fallback", {"path": path})
+
+        class FakeNotFoundError(Exception):
+            def __init__(self, identifier, *args):
+                super().__init__(*args)
+                self.identifier = identifier
+
+        class FakeManager:
+            def get_default_adapter(self):
+                return "/org/bluez/hci0"
+
+            def get_device_address(self, path):
+                if path not in known_paths:
+                    raise RuntimeError("device not found")
+                return known_paths[path]
+
+        async def get_manager():
+            return FakeManager()
+
+        modules = {}
+        bleak = types.ModuleType("bleak")
+        bleak.BleakClient = FakeClient
+        bleak.BleakScanner = FakeScanner
+        backends = types.ModuleType("bleak.backends")
+        backends.__path__ = []
+        bleak.backends = backends
+        bluez = types.ModuleType("bleak.backends.bluezdbus")
+        bluez.__path__ = []
+        backends.bluezdbus = bluez
+        manager = types.ModuleType("bleak.backends.bluezdbus.manager")
+        manager.get_global_bluez_manager = get_manager
+        bluez.manager = manager
+        device = types.ModuleType("bleak.backends.device")
+        device.BLEDevice = FakeBLEDevice
+        backends.device = device
+        exc = types.ModuleType("bleak.exc")
+        exc.BleakDeviceNotFoundError = FakeNotFoundError
+        bleak.exc = exc
+        modules.update(
+            {
+                "bleak": bleak,
+                "bleak.backends": backends,
+                "bleak.backends.bluezdbus": bluez,
+                "bleak.backends.bluezdbus.manager": manager,
+                "bleak.backends.device": device,
+                "bleak.exc": exc,
+            }
+        )
+        return modules, made, scans, FakeNotFoundError
+
+    async def test_known_device_connects_without_scanning(self):
+        address = "AA:BB:CC:DD:EE:FF"
+        path = bluez_device_path("/org/bluez/hci0", address)
+        modules, made, scans, _ = self.fake_bleak({path: address})
+        with unittest.mock.patch.dict(sys.modules, modules):
+            client = _DirectBleakClient(address, 4.0)
+            await client.connect()
+            self.assertEqual(scans, [])
+            self.assertEqual(len(made), 1)
+            self.assertEqual(made[0].device.details["path"], path)
+            self.assertEqual(made[0].timeout, 4.0)
+            self.assertTrue(client.is_connected)
+            self.assertEqual(client.services, "services")
+            await client.write_gatt_char("char", b"x", response=True)
+            self.assertEqual(made[0].writes, [("char", b"x", True)])
+            await client.disconnect()
+            self.assertFalse(client.is_connected)
+            self.assertFalse(made[0].connected)
+
+    async def test_unknown_device_scans_once_as_fallback(self):
+        address = "AA:BB:CC:DD:EE:FF"
+        modules, made, scans, _ = self.fake_bleak({})
+        with unittest.mock.patch.dict(sys.modules, modules):
+            client = _DirectBleakClient(address, 4.0)
+            await client.connect()
+            self.assertEqual(scans, [(address, 4.0)])
+            self.assertEqual(
+                made[0].device.details["path"], bluez_device_path("/org/bluez/hci0", address)
+            )
+            self.assertTrue(client.is_connected)
+
+    async def test_missing_device_raises_bleak_not_found(self):
+        address = "AA:BB:CC:DD:EE:FF"
+        modules, _, _, not_found = self.fake_bleak({}, scan_device=False)
+        with unittest.mock.patch.dict(sys.modules, modules):
+            client = _DirectBleakClient(address, 4.0)
+            with self.assertRaises(not_found):
+                await client.connect()
+            self.assertFalse(client.is_connected)
 
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):

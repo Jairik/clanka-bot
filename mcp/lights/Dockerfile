@@ -4,6 +4,11 @@ FROM python:3.12-slim
 
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
+# pactl reads the shared Pulse socket only to see whether the Echo sink is
+# RUNNING; the service fails open if audio state is unavailable.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pulseaudio-utils \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY . /app/lights

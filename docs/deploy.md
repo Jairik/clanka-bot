@@ -520,7 +520,9 @@ one long-lived Bleak process. It keeps the same Lotus/HappyLighting wire
 formats, saved-device validation, 14-second shared write budget, idle
 connection release and one-shot reconnect. It is the only new-stack service
 with the host BlueZ system bus, and `scripts/check-compose.sh` fails if another
-service adds that mount.
+service adds that mount. It also mounts the shared Pulse socket read-only to
+pause background reconnects while the Echo sink is `RUNNING`; missing audio
+state fails open, and commands still connect on demand.
 
 1. Use the [operator scan](ble-lights.md#hermes-operator-scan-and-saved-devices)
    to select and confirm controllers, or copy the legacy Dashboard's

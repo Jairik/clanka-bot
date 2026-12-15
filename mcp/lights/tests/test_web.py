@@ -318,6 +318,39 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         await service.apply("Desk", "color", "#00ff00")
         self.assertEqual(service.pending_names(), [])
 
+    async def test_audio_playing_holds_background_retries(self):
+        state = {"playing": True}
+
+        async def probe():
+            return state["playing"]
+
+        factory = ClientFactory()
+        factory.fail_connects = 3
+        devices = parse_devices(
+            json.dumps([{"address": "AA:BB:CC:DD:EE:FF", "name": "Desk", "protocol": "lotus"}])
+        )
+        sessions = BleSessions(
+            client_factory=factory, pace=0, is_audio_playing=probe
+        )
+        service = LightService(devices, sessions, retry_ttl=600.0)
+        with self.assertRaises(service_module.LightsError):
+            await service.apply("Desk", "power", "on")
+        service._pending["AA:BB:CC:DD:EE:FF"].next_try = 0
+        task = asyncio.create_task(service.run_retries(tick=0.01))
+        await asyncio.sleep(0.05)
+        self.assertEqual(service.pending_names(), ["Desk"])
+        self.assertEqual(len(factory.clients), 3)
+        state["playing"] = False
+        for _ in range(200):
+            if not service.pending_names():
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(service.pending_names(), [])
+        self.assertGreaterEqual(len(factory.clients), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

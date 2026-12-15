@@ -364,6 +364,10 @@ class LightService:
         pending = self._pending.get(item.address)
         if pending is None:
             return
+        if await self.sessions.audio_playing():
+            # Background retries yield to Bluetooth audio like the keepalive.
+            pending.next_try = time.monotonic() + 1.0
+            return
         deadline = time.monotonic() + WRITE_BUDGET
         try:
             await self._write_one(item, list(pending.ops.items()), deadline)
@@ -391,6 +395,8 @@ class LightService:
         try:
             while True:
                 await asyncio.sleep(tick)
+                if await self.sessions.audio_playing():
+                    continue
                 now = time.monotonic()
                 for item in self.devices:
                     pending = self._pending.get(item.address)

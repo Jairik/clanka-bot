@@ -20,7 +20,7 @@ import random
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import Awaitable, Callable, Optional
 
 log = logging.getLogger("lights")
 _MAC = re.compile(
@@ -42,10 +42,86 @@ def _reason(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {text}"[:200] if text else type(exc).__name__
 
 
-def _default_client(address: str, timeout: float = 10):
-    from bleak import BleakClient  # imported only on a real BLE write
+def bluez_device_path(adapter: str, address: str) -> str:
+    """BlueZ's D-Bus path for a known controller address."""
+    return f"{adapter}/dev_{address.upper().replace(':', '_')}"
 
-    return BleakClient(address, timeout=timeout)
+
+class _DirectBleakClient:
+    """Bleak client that connects to BlueZ's existing device object.
+
+    ``BleakClient(address)`` runs a fresh BleakScanner discovery before every
+    connect. On BlueZ that is a 100% duty-cycle active scan, which starves
+    A2DP, drops the other LE links, and explains the multi-second connects and
+    timeout failures. Passing a BLEDevice with BlueZ's D-Bus path skips it.
+    Scanning is only a fallback for a controller BlueZ has not seen yet.
+    """
+
+    def __init__(self, address: str, timeout: float = 10) -> None:
+        self.address = address
+        self._timeout = timeout
+        self._client: Optional[object] = None
+
+    async def connect(self) -> None:
+        from bleak import BleakClient, BleakScanner
+        from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+        from bleak.backends.device import BLEDevice
+        from bleak.exc import BleakDeviceNotFoundError
+
+        manager = await get_global_bluez_manager()
+        adapter = manager.get_default_adapter()
+        path = bluez_device_path(adapter, self.address)
+        try:
+            manager.get_device_address(path)
+        except Exception:  # noqa: BLE001 - not in BlueZ yet; resolve once
+            device = await BleakScanner.find_device_by_address(
+                self.address, timeout=self._timeout
+            )
+            if device is None:
+                raise BleakDeviceNotFoundError(
+                    self.address, f"Device with address {self.address} was not found."
+                ) from None
+        else:
+            device = BLEDevice(self.address, None, {"path": path})
+        client = BleakClient(device, timeout=self._timeout)
+        await client.connect()
+        self._client = client
+
+    async def disconnect(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            await client.disconnect()
+
+    @property
+    def is_connected(self) -> bool:
+        client = self._client
+        if client is None:
+            return False
+        try:
+            return bool(client.is_connected)
+        except Exception:  # noqa: BLE001 - a broken client is not connected
+            return False
+
+    @property
+    def services(self):
+        client = self._client
+        return None if client is None else client.services
+
+    async def write_gatt_char(self, characteristic, data, response: bool = False) -> None:
+        client = self._client
+        if client is None:
+            raise OSError("not connected")
+        await client.write_gatt_char(characteristic, data, response=response)
+
+    def __getattr__(self, name: str):
+        client = self.__dict__.get("_client")
+        if client is None:
+            raise AttributeError(name)
+        return getattr(client, name)
+
+
+def _default_client(address: str, timeout: float = 10):
+    return _DirectBleakClient(address, timeout)
 
 
 def connected(client) -> bool:
@@ -74,6 +150,7 @@ def wants_response(client, characteristic: str) -> bool:
 class Session:
     client: object
     used: float = field(default_factory=time.monotonic)
+    since: float = field(default_factory=time.monotonic)
 
 
 class BleSessions:
@@ -86,12 +163,14 @@ class BleSessions:
         clock: Callable[[], float] = time.monotonic,
         attempts: int = 3,
         pace: float = 0.3,
+        is_audio_playing: Optional[Callable[[], Awaitable[bool]]] = None,
+        backoff_base: float = 3.0,
+        backoff_cap: float = 300.0,
+        stable_after: float = 60.0,
     ) -> None:
         self._factory = client_factory or _default_client
-        # On the Pi about half of the connects to these controllers drop during
-        # service discovery within 2-5 s, so two attempts left one write in four
-        # unanswered. A third attempt still fits the service's write budget,
-        # which bounds the slow case where BlueZ keeps aborting the link.
+        # On the Pi a cold connect can still take several seconds during GATT
+        # discovery, so keep three attempts inside the service's write budget.
         self._attempts = max(1, attempts)
         self._idle_s = idle_s
         self._clock = clock
@@ -116,6 +195,14 @@ class BleSessions:
         # keepalive connect instead of queueing behind a flaky controller.
         self._adapter = asyncio.Lock()
         self._background: Optional[asyncio.Task] = None
+        # Background reconnects yield while Bluetooth audio is playing; on-demand
+        # command writes never consult this probe.
+        self._is_audio_playing = is_audio_playing
+        self._audio_paused = False
+        self._audio_error_logged = False
+        self._backoff_base = backoff_base
+        self._backoff_cap = backoff_cap
+        self._stable_after = stable_after
 
     @property
     def sessions(self) -> dict[str, Session]:
@@ -207,7 +294,8 @@ class BleSessions:
                     finally:
                         self._adapter.release()
                     log.info("lights: connected on attempt %d in %.1fs", attempt + 1, time.monotonic() - started)
-                    session = Session(client, used=self._clock())
+                    now = self._clock()
+                    session = Session(client, used=now, since=now)
                     self._sessions[address] = session
                 session.used = self._clock()
                 gap = self._last_write.get(address, 0.0) + self._pace - time.monotonic()
@@ -221,6 +309,7 @@ class BleSessions:
                         )
                     self._last_write[address] = time.monotonic()
                     self._failures.pop(address, None)
+                    self._next_try.pop(address, None)
                     return
                 except asyncio.CancelledError:
                     self._suspect.add(address)
@@ -263,29 +352,77 @@ class BleSessions:
                 await self._drop(address)
 
     async def maintain(self, addresses: list[str], interval: float = 1.0, timeout: float = 10.0) -> None:
-        """Keep every saved controller connected (``idle_s <= 0``).
+        """Keep healthy links connected without crowding Bluetooth audio.
 
-        Some controllers only accept a fraction of connects, so paying for one
-        on every command loses most commands. A disconnected controller is
-        retried at 3 s, then 5 s longer each time up to once a minute, and a
-        controller a write is already using is skipped, so a command usually
-        finds an open link.
+        Existing links are never dropped to make room. While the Echo sink is
+        RUNNING no background reconnect starts; a command still connects on
+        demand. Otherwise a lost or failed controller backs off exponentially
+        (3 s doubling to 5 min) so a flaky one cannot keep the radio busy.
         """
         while not self._closing:
+            checked_audio: Optional[bool] = None
             for address in addresses:
+                if self._closing:
+                    return
                 session = self._sessions.get(address)
                 if session is not None and connected(session.client):
+                    # A link that survives the grace period clears its streak.
+                    if self._failures.get(address) and self._clock() - session.since >= self._stable_after:
+                        self._failures.pop(address, None)
+                        self._next_try.pop(address, None)
+                    continue
+                if session is not None:
+                    lock = await self._lock_for(address)
+                    if lock.locked():
+                        continue
+                    async with lock:
+                        if self._closing:
+                            return
+                        current = self._sessions.get(address)
+                        if current is not session:
+                            continue
+                        if current is not None and connected(current.client):
+                            continue
+                        if current is not None:
+                            lifetime = max(0.0, self._clock() - current.since)
+                            fails = (
+                                1
+                                if lifetime >= self._stable_after
+                                else self._failures.get(address, 0) + 1
+                            )
+                            self._failures[address] = fails
+                            delay = self._background_delay(fails)
+                            self._next_try[address] = time.monotonic() + delay
+                            log.info(
+                                "lights: keepalive link %s dropped after %.1fs; next try in %.0fs",
+                                address[-5:],
+                                lifetime,
+                                delay,
+                            )
+                            await self._drop(address)
                     continue
                 if time.monotonic() < self._next_try.get(address, 0.0):
                     continue
                 lock = await self._lock_for(address)
                 if lock.locked():
                     continue
+                if self._adapter.locked():
+                    continue
+                # Probe outside the controller lock so a command never waits
+                # for pactl; a command still connects on demand during audio.
+                playing = await self.audio_playing()
+                checked_audio = playing
+                if playing:
+                    break
                 async with lock:
                     if self._closing:
                         return
                     session = self._sessions.get(address)
                     if session is not None and connected(session.client):
+                        continue
+                    if session is not None:
+                        continue
+                    if time.monotonic() < self._next_try.get(address, 0.0):
                         continue
                     if self._adapter.locked():
                         continue
@@ -307,27 +444,60 @@ class BleSessions:
                         # without counting it as a controller failure.
                         log.info("lights: keepalive connect %s yielded to a command", address[-5:])
                         self._next_try[address] = time.monotonic() + 2.0
-                        continue
+                        break
                     except Exception as exc:  # noqa: BLE001 - retried after backoff
                         fails = self._failures.get(address, 0) + 1
                         self._failures[address] = fails
-                        # 3 s, then 5 s longer each time, capped at a minute, so a
-                        # dead controller does not crowd the shared radio.
-                        delay = min(60.0, 3.0 + 5.0 * (fails - 1)) * random.uniform(0.9, 1.1)
+                        delay = self._background_delay(fails)
                         self._next_try[address] = time.monotonic() + delay
                         log.info(
-                            "lights: keepalive connect %s failed (%d in a row) after %.1fs: %s",
+                            "lights: keepalive connect %s failed (%d in a row) after %.1fs: %s; next in %.0fs",
                             address[-5:],
                             fails,
                             time.monotonic() - started,
                             _reason(exc),
+                            delay,
                         )
-                        continue
-                    self._failures.pop(address, None)
+                        # Leave the rest of the controllers for the next sweep
+                        # instead of starting another connect back to back.
+                        break
                     self._next_try.pop(address, None)
                     log.info("lights: keepalive connected %s in %.1fs", address[-5:], time.monotonic() - started)
-                    self._sessions[address] = Session(client, used=self._clock())
+                    now = self._clock()
+                    self._sessions[address] = Session(client, used=now, since=now)
+            if checked_audio is not None:
+                if checked_audio and not self._audio_paused:
+                    self._audio_paused = True
+                    log.info("lights: audio playing; pausing background reconnects")
+                elif not checked_audio and self._audio_paused:
+                    self._audio_paused = False
+                    log.info("lights: audio idle; resuming background reconnects")
             await asyncio.sleep(interval)
+
+    def _background_delay(self, failures: int) -> float:
+        """Exponential backoff for recurring background reconnect failures."""
+        exponent = min(max(0, failures - 1), 20)
+        delay = min(self._backoff_cap, self._backoff_base * (2**exponent))
+        return delay * random.uniform(0.8, 1.2)
+
+    async def audio_playing(self) -> bool:
+        """Whether Bluetooth audio is playing; probe errors fail open as idle."""
+        if self._is_audio_playing is None:
+            return False
+        try:
+            playing = bool(await self._is_audio_playing())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never block lights on the probe
+            if not self._audio_error_logged:
+                self._audio_error_logged = True
+                log.warning(
+                    "lights: audio state probe failed (%s); continuing keepalive",
+                    type(exc).__name__,
+                )
+            return False
+        self._audio_error_logged = False
+        return playing
 
     def failures(self, address: str) -> int:
         """Consecutive failed connects or writes for one controller."""

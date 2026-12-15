@@ -108,7 +108,6 @@ def test_clean_for_speech_never_exceeds_the_limit_without_spaces():
 
 
 def test_debriefs_use_the_configured_max_chars():
-    import time as _t
     cfg = {"debrief_max_chars": 120, "debrief_timeout_seconds": 5, "debrief_max_age_minutes": 45}
     d = db.Debriefs(lambda: cfg, now=lambda: MORNING, ask=lambda p, c: "Word sentence here. " * 40,
                     say=lambda t, c: None)

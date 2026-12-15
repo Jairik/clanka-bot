@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import time
 from pathlib import Path
 
@@ -23,8 +24,7 @@ OK = 'echo "{n} $$ $*" >> "$LOG"\nexit 0'
 
 @pytest.fixture
 def settings():
-    return {**settings_mod.DEFAULTS, "gap_seconds": 0.02, "listen_every_seconds": 10, "listen_gap_seconds": 0,
-            "pulse_server": "", "sink": ""}
+    return {**settings_mod.DEFAULTS, "gap_seconds": 0.02, "pulse_server": "", "sink": ""}
 
 
 @pytest.fixture
@@ -85,23 +85,18 @@ def long_stubs(sandbox):
 # --- pure helpers -------------------------------------------------------------------------------
 
 
-def test_volume_expression_without_ramp_or_gap(audio):
-    assert pl._volume_expr(session(audio, volume=80), 0, 10, 0) == "0.800"
+def test_volume_expression_without_ramp(audio):
+    assert pl._volume_expr(session(audio, volume=80), 0) == "0.800"
 
 
-def test_volume_expression_ramp_and_listen_gap(audio):
+def test_volume_expression_ramp(audio):
     s = session(audio, volume=80, start_volume=20, ramp=30)
-    assert pl._volume_expr(s, 2.5, 10, 1.5) == "min(0.800,0.200+0.600*(t+2.50)/30.00)*lt(mod(t+2.50,10.00),8.50)"
+    assert pl._volume_expr(s, 2.5) == "min(0.800,0.200+0.600*(t+2.50)/30.00)"
 
 
 def test_volume_expression_no_ramp_when_already_at_volume(audio):
     s = session(audio, volume=50, start_volume=50, ramp=30)
-    assert pl._volume_expr(s, 0, 10, 2) == "0.500*lt(mod(t+0.00,10.00),8.00)"
-
-
-@pytest.mark.parametrize("gap, every", [(0, 10), (10, 10), (12, 10)])
-def test_no_listen_gap_when_disabled_or_longer_than_the_period(audio, gap, every):
-    assert "lt(" not in pl._volume_expr(session(audio, volume=100), 0, every, gap)
+    assert pl._volume_expr(s, 0) == "0.500"
 
 
 @pytest.mark.parametrize("elapsed, expected", [(0, 25), (15, 62), (30, 100), (500, 100), (-5, 25)])
@@ -153,14 +148,13 @@ def test_paplay_backend_command(sandbox, settings, audio, tmp_path, make_player,
 
 def test_ring_runs_ffmpeg_into_pacat_with_the_volume_expression(sandbox, settings, audio, make_player):
     long_stubs(sandbox)
-    settings.update(listen_every_seconds=10, listen_gap_seconds=1.5, sink="speakers")
+    settings.update(sink="speakers")
     player = make_player()
     player.ring(session(audio, volume=80, start_volume=20, ramp=30))
     assert wait_for(lambda: sandbox.log_lines("ffmpeg ") and sandbox.log_lines("pacat "))
     ffmpeg, pacat = sandbox.log_lines("ffmpeg ")[0], sandbox.log_lines("pacat ")[0]
     assert f"-i {audio[0]}" in ffmpeg
-    assert re.search(r"volume='min\(0\.800,0\.200\+0\.600\*\(t\+[\d.]+\)/30\.00\)\*lt\(mod\(t\+[\d.]+,10\.00\),8\.50\)':eval=frame",
-                     ffmpeg), ffmpeg
+    assert re.search(r"volume='min\(0\.800,0\.200\+0\.600\*\(t\+[\d.]+\)/30\.00\)':eval=frame", ffmpeg), ffmpeg
     assert "-f s16le -" in ffmpeg
     assert "--device=speakers" in pacat and "--stream-name=wake up" in pacat and "--property=media.role=alarm" in pacat
     assert player.backend == "ffmpeg+pacat"
@@ -168,22 +162,12 @@ def test_ring_runs_ffmpeg_into_pacat_with_the_volume_expression(sandbox, setting
     assert player.current_key() == "ring-1"
 
 
-def test_no_ramp_or_listen_gap_terms_when_not_configured(sandbox, settings, audio, make_player):
+def test_no_ramp_term_when_not_configured(sandbox, settings, audio, make_player):
     long_stubs(sandbox)
-    settings.update(listen_gap_seconds=0)
     make_player().ring(session(audio, volume=100, start_volume=100, ramp=0))
     assert wait_for(lambda: sandbox.log_lines("ffmpeg "))
     line = sandbox.log_lines("ffmpeg ")[0]
     assert "volume='1.000':eval=frame" in line and "min(" not in line and "lt(" not in line
-
-
-def test_a_preview_has_no_listen_gap(sandbox, settings, audio, make_player):
-    sandbox.stub("ffmpeg", OK.format(n="ffmpeg"))
-    sandbox.stub("pacat", OK.format(n="pacat"))
-    settings.update(listen_gap_seconds=2)
-    make_player().ring(session(audio, key="test-1", loops=1))
-    assert wait_for(lambda: sandbox.log_lines("ffmpeg "))
-    assert "lt(" not in sandbox.log_lines("ffmpeg ")[0]
 
 
 def test_ring_none_kills_every_child_process(sandbox, audio, make_player):
@@ -266,23 +250,51 @@ def test_pause_without_a_session_is_a_noop(make_player):
     assert player.paused_for() == 0.0
 
 
-def test_pause_stops_playback_for_the_duration_then_resumes(sandbox, audio, make_player):
+def proc_state(pid):
+    """The kernel's one-letter state: "T" while stopped by SIGSTOP."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def test_pause_freezes_the_sound_in_place_then_resumes_it(sandbox, audio, make_player):
     long_stubs(sandbox)
     player = make_player()
     player.ring(session(audio))
     assert wait_for(lambda: pids(sandbox, "ffmpeg") and pids(sandbox, "pacat"))
     first = pids(sandbox, "ffmpeg") + pids(sandbox, "pacat")
-    remaining = player.pause(2.5)  # long enough that a slow kill under load still lands inside it
-    assert 2.0 < remaining <= 2.5
-    assert wait_for(lambda: not any(alive(p) for p in first), timeout=3)
-    started = len(pids(sandbox, "ffmpeg"))
-    assert 0 < player.paused_for() <= 2.5
-    assert not player.playing
-    time.sleep(0.4)
-    assert len(pids(sandbox, "ffmpeg")) == started, "restarted while paused"
-    assert wait_for(lambda: len(pids(sandbox, "ffmpeg")) > started, timeout=4), "did not resume after the pause"
+    remaining = player.pause(1.5)
+    assert 1.0 < remaining <= 1.5
+    assert wait_for(lambda: all(proc_state(p) == "T" for p in first), timeout=1), "not frozen"
+    assert 0 < player.paused_for() <= 1.5
+    assert wait_for(lambda: not player.playing, timeout=1)
+    assert wait_for(lambda: all(proc_state(p) not in ("T", None) for p in first), timeout=3), "not resumed"
+    assert wait_for(lambda: player.playing, timeout=1)
+    # Resumed, not restarted: a song carries on from the same spot.
+    assert pids(sandbox, "ffmpeg") + pids(sandbox, "pacat") == first
     assert player.paused_for() == 0.0
     assert player.current_key() == "ring-1"
+    player.ring(None)
+
+
+def test_stopping_during_a_pause_kills_the_frozen_sound_without_resuming_it(sandbox, audio, make_player, monkeypatch):
+    long_stubs(sandbox)
+    sent = []
+    real_killpg = pl.os.killpg
+    monkeypatch.setattr(pl.os, "killpg", lambda pgid, sig: (sent.append(sig), real_killpg(pgid, sig)))
+    player = make_player()
+    player.ring(session(audio))
+    assert wait_for(lambda: pids(sandbox, "ffmpeg") and pids(sandbox, "pacat"))
+    first = pids(sandbox, "ffmpeg") + pids(sandbox, "pacat")
+    player.pause(30)
+    assert wait_for(lambda: all(proc_state(p) == "T" for p in first), timeout=1)
+    player.ring(None)
+    assert wait_for(lambda: not any(alive(p) for p in first), timeout=2), "frozen processes survived the stop"
+    # SIGCONT (or a SIGTERM that only lands once continued) would play a moment of sound after the stop.
+    assert sent == [signal.SIGSTOP, signal.SIGKILL]
+    time.sleep(0.2)
+    assert len(pids(sandbox, "ffmpeg")) == 1, "restarted after the stop"
 
 
 def test_pause_never_shortens_an_existing_pause(sandbox, audio, make_player):

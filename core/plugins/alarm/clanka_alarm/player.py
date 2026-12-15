@@ -2,10 +2,12 @@
 
 Backends, best first:
 
-* ``ffmpeg | pacat``: decodes any format and shapes volume with one filter
-  expression: a ramp from ``start_volume`` and short periodic mutes (listen gaps)
-  that give the wake word a chance over a loud alarm.
-* ``paplay --volume``: libsndfile formats only; the ramp steps once per loop.
+* ``ffmpeg | pacat``: decodes any format and fades in from ``start_volume`` with
+  one filter expression.
+* ``paplay --volume``: libsndfile formats only; the fade steps once per loop.
+
+A pause (the wake word was heard) freezes the processes with SIGSTOP and resumes
+them with SIGCONT, so a song carries on from the same spot instead of restarting.
 
 Each loop's processes get their own process group and, when ``setpriv`` exists,
 a parent-death signal, so they never outlive the daemon. Under systemd the unit's
@@ -71,16 +73,12 @@ def _guard() -> list[str]:
     return [setpriv, "--pdeathsig", "KILL", "--"] if setpriv else []
 
 
-def _volume_expr(session: Session, offset: float, every: float, gap: float) -> str:
+def _volume_expr(session: Session, offset: float) -> str:
     v1 = session.volume / 100.0
     if session.ramp > 0 and session.start_volume < session.volume:
         v0 = session.start_volume / 100.0
-        env = f"min({v1:.3f},{v0:.3f}+{v1 - v0:.3f}*(t+{offset:.2f})/{session.ramp:.2f})"
-    else:
-        env = f"{v1:.3f}"
-    if gap > 0 and every > gap:
-        env += f"*lt(mod(t+{offset:.2f},{every:.2f}),{every - gap:.2f})"
-    return env
+        return f"min({v1:.3f},{v0:.3f}+{v1 - v0:.3f}*(t+{offset:.2f})/{session.ramp:.2f})"
+    return f"{v1:.3f}"
 
 
 def ramp_volume(session: Session, elapsed: float) -> int:
@@ -101,6 +99,7 @@ class Player:
         self._session: Optional[Session] = None
         self._paused_until = 0.0
         self._procs: list[subprocess.Popen] = []
+        self._frozen = False
         self._stopping = False
         self.last_error: Optional[str] = None
         self.playing = False
@@ -216,8 +215,7 @@ class Player:
         sink = cfg.get("sink") or ""
         name = (session.label or "alarm")[:60]
         if shutil.which("ffmpeg") and shutil.which("pacat"):
-            expr = _volume_expr(session, offset, float(cfg.get("listen_every_seconds", 10)),
-                                float(cfg.get("listen_gap_seconds", 0)) if session.loops is None else 0.0)
+            expr = _volume_expr(session, offset)
             decode = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
                       "-af", f"volume='{expr}':eval=frame", "-ac", "2", "-ar", "48000", "-f", "s16le", "-"]
             play = ["pacat", "--playback", "--raw", "--format=s16le", "--rate=48000", "--channels=2",
@@ -268,8 +266,13 @@ class Player:
         try:
             while any(p.poll() is None for p in procs):
                 if self._changed.wait(timeout=0.1):
-                    interrupted = True
-                    break
+                    self._changed.clear()
+                    held = self._hold(session, procs)
+                    if held is None:
+                        interrupted = True
+                        break
+                    started += held
+                    continue
                 if time.monotonic() - started > limit:
                     self.last_error = f"player hung on {path.name}; killed"
                     log.warning(self.last_error)
@@ -279,8 +282,6 @@ class Player:
             self.playing = False
         try:
             if interrupted:
-                # Consume the change; the loop re-reads the session, and a later change sets it again.
-                self._changed.clear()
                 return True, True
             codes = [p.returncode for p in procs]
             if all(code == 0 for code in codes):
@@ -294,13 +295,50 @@ class Player:
         finally:
             errlog.close()
 
+    def _hold(self, session: Session, procs: list[subprocess.Popen]) -> Optional[float]:
+        """Freeze ``procs`` in place while ``session`` is paused.
+
+        Returns the seconds spent frozen once the pause is over, or ``None`` when the session
+        changed or the player is stopping (the caller kills the processes, still frozen, so not
+        a sample plays after a stop).
+        """
+        began = time.monotonic()
+        while True:
+            with self._lock:
+                if self._session is not session or self._stopping:
+                    return None
+                wait = self._paused_until - time.monotonic()
+                if wait > 0 and not self._frozen:
+                    self._signal(procs, signal.SIGSTOP)
+                    self._frozen = True
+                elif wait <= 0 and self._frozen:
+                    self._signal(procs, signal.SIGCONT)
+                    self._frozen = False
+            self.playing = wait <= 0
+            if wait <= 0:
+                return time.monotonic() - began
+            self._changed.wait(timeout=wait)
+            self._changed.clear()
+
+    @staticmethod
+    def _signal(procs: list[subprocess.Popen], sig: int) -> None:
+        try:
+            os.killpg(procs[0].pid, sig)
+        except (ProcessLookupError, PermissionError):
+            for p in procs:
+                if p.poll() is None:
+                    p.send_signal(sig)
+
     def _kill(self) -> None:
         with self._lock:
             procs, self._procs = self._procs, []
+            frozen, self._frozen = self._frozen, False
         if not procs:
             return
         group = procs[0].pid
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        # A stopped process holds SIGTERM until it is continued, and continuing it would play a
+        # moment of sound after the stop. SIGKILL works on a stopped process, so use it alone.
+        for sig in (signal.SIGKILL,) if frozen else (signal.SIGTERM, signal.SIGKILL):
             if all(p.poll() is not None for p in procs):
                 break
             try:

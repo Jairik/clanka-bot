@@ -63,7 +63,7 @@ work at once.
 | Voice / chat | "set a timer for 10 minutes for the pasta", "wake me at 6:45 on weekdays", "how long is left?", "stop", "snooze 5 minutes" |
 | `alarm` CLI | `alarm set 7:30am -l "wake up" -r weekdays`, `alarm timer 10m pasta`, `alarm`, `alarm stop`, `alarm snooze -m 5`, `alarm skip ID`, `alarm disable ID` |
 | Slash | `/alarm`, `/alarm stop`, `/alarm snooze 5`, `/alarm set 6:30am wake up`, `/alarm timer 10 tea` |
-| Web | `https://pi.<tailnet>.ts.net:8445`: big Stop/Snooze while ringing, toggles, add form, sounds, upload |
+| Web | `https://pi.<tailnet>.ts.net:8445`: full-screen Stop/Snooze while ringing, on/off switches, alarm editor, one-tap timers, sounds and uploads, volume and fade-in |
 
 Times are local (`America/New_York` on the Pi). A duration needs a unit (`10m`,
 `1h30m`, "half an hour"); `alarm timer 10` means minutes. A bare `7:30` means
@@ -85,15 +85,22 @@ Say the wake word, then "stop" (or "turn it off", "I'm up", "snooze").
 1. Hermes doesn't tell plugins when it hears its wake word, but it logs
    `wake word: phrase detected` to `~/.hermes/logs/agent.log`.
 2. While an alarm rings, the daemon follows that log. When the line appears, it
-   pauses the alarm for `voice_pause_seconds` (12) so your command records
-   cleanly.
+   freezes the sound for `voice_pause_seconds` (12) so your command records
+   cleanly, then carries on from the same spot. A song doesn't restart.
 3. The plugin's `pre_llm_call` hook sees a short stop or snooze phrase while
    something rings. It stops the alarm and ends the turn with "Alarm off."
    There's no model call, so it's instant.
 
-A loud alarm can drown out the wake word itself. To help, the player mutes for
-`listen_gap_seconds` (1.5 s) every `listen_every_seconds` (10 s); set the gap
-to 0 to turn this off. Turning the alarm volume down also helps.
+The sound plays without breaks, so the wake word has to be heard over it.
+Untested on the real speaker and mic so far. The 30 s fade-in from
+`start_volume` (25%) gives the easiest window. If it can't be heard at full
+volume, there are two levers:
+
+- Lower `volume` (the page's Settings, or `alarm config volume 70`).
+- Echo cancellation: load PipeWire's `module-echo-cancel` (see
+  `docs/spikes/wake-over-music.md` §0.4), point `alarm config sink` at its
+  sink and Hermes voice at its source. The mic then hears the room with the
+  alarm subtracted. The spike measured 21–22 dB of music removed.
 
 ### Your own sounds
 
@@ -151,7 +158,6 @@ Settings live in `plugin-data/alarm/settings.json`. Change them with
 | `alarm_ramp_seconds` / `timer_ramp_seconds` | 30 / 0 | fade-in length |
 | `snooze_minutes` | 9 | |
 | `ring_timeout_minutes` | 20 | then stop and log `missed` |
-| `listen_every_seconds` / `listen_gap_seconds` | 10 / 1.5 | periodic mute so the wake word can be heard |
 | `voice_pause_seconds` | 12 | pause after the wake word while ringing |
 | `announce_label` | true | say "Pasta timer is done." after the first loop |
 | `default_sound` | `beep` | |

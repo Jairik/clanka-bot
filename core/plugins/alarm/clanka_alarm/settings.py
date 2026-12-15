@@ -40,9 +40,7 @@ DEFAULTS: dict[str, Any] = {
     "ring_timeout_minutes": 20,   # stop ringing and record "missed" after this long
     "snooze_minutes": 9,
     "gap_seconds": 0.8,           # silence between loops of the sound
-    "listen_every_seconds": 10,   # every N seconds of playback ...
-    "listen_gap_seconds": 1.5,    # ... mute this long so the wake word can be heard (0 = off)
-    "voice_pause_seconds": 12,    # pause after the wake word is heard while ringing
+    "voice_pause_seconds": 12,    # freeze the sound this long after the wake word is heard while ringing
     "wake_log": "",               # empty = <HERMES_HOME>/logs/agent.log
     "wake_pattern": r"wake word: phrase detected",
     "announce_label": True,       # speak "<label>" once after the first loop
@@ -68,14 +66,14 @@ DEFAULTS: dict[str, Any] = {
 # therefore tune volumes and snooze, but never choose what runs or where the API key is sent.
 REMOTE_KEYS = frozenset({
     "default_sound", "volume", "start_volume", "alarm_ramp_seconds", "timer_ramp_seconds",
-    "ring_timeout_minutes", "snooze_minutes", "gap_seconds", "listen_every_seconds", "listen_gap_seconds",
-    "voice_pause_seconds", "announce_label", "debrief_alarms", "debrief_timers", "debrief_lead_seconds",
+    "ring_timeout_minutes", "snooze_minutes", "gap_seconds", "voice_pause_seconds", "announce_label",
+    "debrief_alarms", "debrief_timers", "debrief_lead_seconds",
 })
 
 _RANGES = {
     "volume": (1, 150), "start_volume": (0, 150), "alarm_ramp_seconds": (0, 600), "timer_ramp_seconds": (0, 600),
     "ring_timeout_minutes": (1, 240), "snooze_minutes": (1, 120), "gap_seconds": (0, 30),
-    "listen_every_seconds": (2, 120), "listen_gap_seconds": (0, 10), "voice_pause_seconds": (0, 60),
+    "voice_pause_seconds": (0, 60),
     "debrief_lead_seconds": (0, 3600), "debrief_timeout_seconds": (10, 600), "debrief_max_age_minutes": (1, 720),
     "port": (1, 65535), "max_sound_mb": (1, 500), "max_sound_minutes": (1, 120),
 }

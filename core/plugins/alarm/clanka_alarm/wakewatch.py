@@ -4,8 +4,8 @@ Hermes has no plugin hook for wake detection, but the voice surface logs
 ``wake word: phrase detected`` to ``<HERMES_HOME>/logs/agent.log``. While
 something rings, this thread follows that file from its current end (old lines
 never count) and calls ``on_wake`` for each new match. It copes with rotation
-and truncation. If the line ever changes, ringing simply isn't paused: the
-listen gaps, chat, CLI and web page still work.
+and truncation. If the line ever changes, ringing simply isn't paused: chat,
+the CLI and the web page still stop it.
 """
 
 from __future__ import annotations

@@ -46,6 +46,8 @@ def test_web_page_and_assets(harness):
     assert status == 200 and b"<html" in body.lower()
     assert harness.call("GET", "/manifest.webmanifest")[1]["name"] == "Alarms"
     assert harness.call("GET", "/icon.svg")[0] == 200
+    status, font = harness.call("GET", "/saira.woff2")
+    assert status == 200 and font[:4] == b"wOF2"
     assert harness.call("GET", "/nope")[0] == 404
     assert harness.call("GET", "/api/nope")[0] == 404
 

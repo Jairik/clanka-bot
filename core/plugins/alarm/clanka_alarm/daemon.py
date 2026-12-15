@@ -415,7 +415,7 @@ class AlarmService:
 def _manifest() -> bytes:
     return json.dumps({
         "name": "Alarms", "short_name": "Alarms", "start_url": "/", "display": "standalone",
-        "background_color": "#f4f4f8", "theme_color": "#222135",
+        "background_color": "#131416", "theme_color": "#131416",
         "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
     }).encode()
 
@@ -543,6 +543,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, (WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
         elif path == "/icon.svg":
             self._send(HTTPStatus.OK, (WEB_DIR / "icon.svg").read_bytes(), "image/svg+xml", cache=True)
+        elif path == "/saira.woff2":
+            self._send(HTTPStatus.OK, (WEB_DIR / "saira.woff2").read_bytes(), "font/woff2", cache=True)
         elif path == "/manifest.webmanifest":
             self._send(HTTPStatus.OK, _manifest(), "application/manifest+json", cache=True)
         elif path == "/api/health":

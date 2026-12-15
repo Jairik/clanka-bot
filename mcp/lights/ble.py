@@ -126,6 +126,10 @@ class BleSessions:
     ) -> None:
         if not address:
             raise ValueError("missing address")
+        if not self.is_connected(address):
+            # A background reconnect may hold this controller's lock or the
+            # adapter; a command always goes first.
+            await self._preempt_background()
         lock = await self._lock_for(address)
         async with lock:
             if self._closing:
@@ -151,21 +155,32 @@ class BleSessions:
                     await self._drop(address)
                     # Cleanup can await Bleak's disconnect reply; re-check the
                     # budget before starting a fresh connect.
-                    timeout = remaining()
-                    client = self._factory(address, timeout=timeout)
-                    # Constructing a Bleak client captures its timeout, so a
-                    # later attribute write is ignored by the BlueZ backend.
-                    # Enforce what is left around the connect itself.
-                    timeout = remaining()
                     started = time.monotonic()
+                    # Waiting for the adapter is bounded by the whole budget,
+                    # not by one connect attempt: a reliable controller queued
+                    # behind another's connect must not time out unattempted.
+                    await self._preempt_background()
+                    budget = 10.0 if deadline is None else deadline - time.monotonic()
+                    if budget <= 0:
+                        raise TimeoutError("write budget exhausted")
                     try:
+                        async with asyncio.timeout(budget):
+                            await self._adapter.acquire()
+                    except TimeoutError:
+                        log.warning("lights: adapter busy for %.1fs", time.monotonic() - started)
+                        raise
+                    try:
+                        # Constructing a Bleak client captures its timeout, so
+                        # enforce what is left around the connect itself.
+                        client = self._factory(address, timeout=remaining())
+                        # The factory can block; re-check before connecting.
+                        timeout = remaining()
+                        started = time.monotonic()
                         # One connect at a time. Cancelling and awaiting lets
                         # Bleak finish its own cleanup before a retry, so no
                         # abandoned task can disconnect a later session.
-                        await self._preempt_background()
                         async with asyncio.timeout(timeout):
-                            async with self._adapter:
-                                await client.connect()
+                            await client.connect()
                     except TimeoutError as exc:
                         self._failures[address] = self._failures.get(address, 0) + 1
                         log.warning("lights: connect attempt %d exceeded %.1fs", attempt + 1, time.monotonic() - started)
@@ -189,6 +204,8 @@ class BleSessions:
                         if last:
                             raise
                         continue
+                    finally:
+                        self._adapter.release()
                     log.info("lights: connected on attempt %d in %.1fs", attempt + 1, time.monotonic() - started)
                     session = Session(client, used=self._clock())
                     self._sessions[address] = session
@@ -250,7 +267,7 @@ class BleSessions:
 
         Some controllers only accept a fraction of connects, so paying for one
         on every command loses most commands. A disconnected controller is
-        retried with jittered backoff (1, 2, 4, 8, then every 20 s), and a
+        retried with jittered backoff (1, 2, 4, 8, 16 s, then every 60 s), and a
         controller a write is already using is skipped, so a command usually
         finds an open link.
         """
@@ -294,7 +311,9 @@ class BleSessions:
                     except Exception as exc:  # noqa: BLE001 - retried after backoff
                         fails = self._failures.get(address, 0) + 1
                         self._failures[address] = fails
-                        delay = min(20.0, 2.0 ** (fails - 1)) * random.uniform(0.8, 1.2)
+                        # A controller that keeps failing backs off to 60 s so
+                        # its connect attempts do not crowd the shared radio.
+                        delay = (min(20.0, 2.0 ** (fails - 1)) if fails <= 5 else 60.0) * random.uniform(0.8, 1.2)
                         self._next_try[address] = time.monotonic() + delay
                         log.info(
                             "lights: keepalive connect %s failed (%d in a row) after %.1fs: %s",

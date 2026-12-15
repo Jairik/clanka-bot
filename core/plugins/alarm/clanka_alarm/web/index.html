@@ -104,6 +104,10 @@ h2.group{margin:6px 0 0;padding:0 0 8px;font-size:15px;font-weight:600;color:var
 .field>span{font-size:14px;color:var(--dim)}
 .in{width:100%;min-height:44px;border:1px solid var(--rule);border-radius:10px;background:var(--field);padding:0 12px}
 select.in{appearance:none;-webkit-appearance:none;padding-right:36px;background-image:linear-gradient(45deg,transparent 50%,var(--dim) 50%),linear-gradient(135deg,var(--dim) 50%,transparent 50%);background-position:calc(100% - 19px) 50%,calc(100% - 14px) 50%;background-size:5px 5px;background-repeat:no-repeat}
+.lights-row{display:flex;gap:8px;align-items:center}
+.lights-row select{flex:1;min-width:0}
+.lights-row input[type=color]{flex:none;width:52px;padding:3px}
+.lights-row .btn{flex:none;min-height:44px;padding:0 10px}
 .daypick{display:grid;grid-template-columns:repeat(7,minmax(0,44px));gap:6px}
 .daypick button{width:100%;aspect-ratio:1;min-height:36px;padding:0;border-radius:50%;border:1px solid var(--rule);background:transparent;font-weight:600}
 .daypick button[aria-pressed=true]{background:var(--lit);border-color:var(--lit);color:var(--on-lit)}
@@ -364,9 +368,13 @@ async function poll() {
   polling = true;
   try {
     const st = await api("GET", "/api/state");
+    const presetsKey = JSON.stringify((st.lights && st.lights.scenes && st.lights.scenes.presets) || []);
+    const presetsChanged = S.presetsKey !== undefined && S.presetsKey !== presetsKey;
+    S.presetsKey = presetsKey;
     S.st = st; S.at = Date.now();
     $("offline").hidden = true;
     if (!S.settings) loadSettings();
+    else if (presetsChanged && !$("settings").contains(document.activeElement)) renderSettings();
     render();
   } catch (e) {
     $("offline").hidden = false;
@@ -393,7 +401,8 @@ function render() {
   $("warn").textContent = problem ? "Sound problem: " + problem : "";
   renderRing();
   const strip = (a) => { const { remaining_s, remaining_text, ringing_for_s, due_text, ...rest } = a; return rest; };
-  const sig = JSON.stringify([st.alarms.map(strip), S.open, st.sounds.map((s) => s.name), st.default_sound, st.timezone, dayNum(nowMs())]);
+  const sig = JSON.stringify([st.alarms.map(strip), S.open, st.sounds.map((s) => s.name), st.default_sound, st.timezone,
+    dayNum(nowMs()), st.lights ? st.lights.scenes : null]);
   const typing = $("lists").contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)
     && document.activeElement.type !== "checkbox";
   if (sig !== S.sig && !typing) { S.sig = sig; renderLists(); }
@@ -401,6 +410,7 @@ function render() {
   if (soundSig !== S.soundSig) { S.soundSig = soundSig; renderSounds(); }
   $("stopprev").hidden = !(p.playing && !st.ringing.length);
   renderHistory();
+  updateLightsStatus();
   clear($("foot")).append(...[
     "Times shown in " + st.timezone,
     "alarmd " + st.version,
@@ -446,6 +456,7 @@ function alarmRow(a) {
     LETTER.forEach((l, i) => days.append(el("span", { class: set.has(i) ? "on" : "" }, l)));
     sub.append(days, el("span", { class: "sr" }, repeatWords(set)));
   } else sub.append(el("span", {}, dayWord(due)));
+  for (const text of lightWords(a)) sub.append(el("span", {}, text));
   if (!a.enabled) sub.append(el("span", {}, "Off"));
   const name = a.label || "alarm at " + p.hm + " " + p.ap;
   const main = el("button", { class: "main", type: "button", "aria-expanded": String(S.open === a.id), "data-key": "row-" + a.id,
@@ -460,6 +471,7 @@ function alarmRow(a) {
 function timerRow(a) {
   const sub = el("span", { class: "sub" }, el("span", { class: "lbl" }, a.label || "Timer"),
     el("span", {}, a.state === "snoozed" ? "Snoozed" : "Ends " + clockText(a.due * 1000)));
+  for (const text of lightWords(a)) sub.append(el("span", {}, text));
   const main = el("div", { class: "main" }, el("span", { class: "t", "data-left": a.due }, countdown(a.due - nowMs() / 1000)), sub);
   const cancel = el("button", { class: "x", type: "button", "aria-label": "Cancel " + (a.label || "timer"),
     onclick: () => act(() => post(alarmUrl(a), { delete: true, source: "web" }), "Timer cancelled") }, "×");
@@ -472,6 +484,28 @@ function soundSelect(value) {
   for (const s of st.sounds) sel.append(el("option", { value: s.name }, s.name));
   sel.value = st.sounds.some((s) => s.name === value) ? value : "";
   return sel;
+}
+
+function lightLabel(scene) {
+  if (!scene || scene === "none") return "None";
+  if (scene.startsWith("preset:")) return "Preset: " + scene.slice(7);
+  if (/^#[0-9a-f]{6}$/i.test(scene)) return scene;
+  return scene.charAt(0).toUpperCase() + scene.slice(1);
+}
+function lightScenes() {
+  const l = (S.st && S.st.lights) || {};
+  const sc = l.scenes || {};
+  const modes = sc.modes && sc.modes.length ? sc.modes : ["pulse", "rainbow", "strobe"];
+  return { modes: [...new Set([...modes, "pulse", "rainbow", "strobe"])], presets: sc.presets || [] };
+}
+function lightWords(a) {
+  const parts = [];
+  const sun = a.sunrise_effective != null ? a.sunrise_effective : a.sunrise_minutes;
+  if (a.kind !== "timer" && sun) parts.push("Sunrise " + sun + " min");
+  const eff = a.lights_effective != null ? a.lights_effective : (a.lights === "none" ? null : a.lights);
+  if (eff) parts.push("Lights " + lightLabel(eff).toLowerCase());
+  else if (a.lights === "none") parts.push("Lights none");
+  return parts;
 }
 
 /* One editor for both a new alarm (saved with the button) and an existing one (saved as you go). */
@@ -516,12 +550,71 @@ function editor(a) {
   sound.dataset.key = k + "sound";
   if (a) sound.addEventListener("change", () => save({ sound: sound.value }));
 
+  const defaultLights = S.settings ? ((a && a.kind === "timer" ? S.settings.timer_lights : S.settings.alarm_lights) || "") : "";
+  const lightsSelect = el("select", { class: "in", "data-key": k + "lights" });
+  lightsSelect.append(el("option", { value: "" }, "Default (" + (defaultLights && defaultLights !== "none" ? lightLabel(defaultLights) : "none") + ")"));
+  lightsSelect.append(el("option", { value: "none" }, "None"));
+  const { modes: lightModes, presets: lightPresets } = lightScenes();
+  for (const m of lightModes) lightsSelect.append(el("option", { value: m }, lightLabel(m)));
+  for (const p of lightPresets) lightsSelect.append(el("option", { value: "preset:" + p }, "Preset: " + p));
+  const curLights = a ? (a.lights || "") : "";
+  if (curLights.startsWith("preset:") && !lightPresets.includes(curLights.slice(7))) {
+    lightsSelect.append(el("option", { value: curLights }, "Preset: " + curLights.slice(7)));
+  } else if (curLights && ![...lightsSelect.options].some((o) => o.value === curLights) && !/^#[0-9a-f]{6}$/i.test(curLights)) {
+    lightsSelect.append(el("option", { value: curLights }, lightLabel(curLights)));
+  }
+  lightsSelect.append(el("option", { value: "__custom" }, "Custom colour…"));
+  const colorInput = el("input", { type: "color", class: "in", "aria-label": "Custom light colour", "data-key": k + "lightcolor" });
+  const curHex = /^#[0-9a-f]{6}$/i.test(curLights);
+  colorInput.value = curHex ? curLights : "#ffb547";
+  colorInput.hidden = !curHex;
+  lightsSelect.value = curHex ? "__custom" : curLights;
+  const selectedScene = () => (lightsSelect.value === "__custom" ? colorInput.value : lightsSelect.value);
+  lightsSelect.addEventListener("change", () => {
+    colorInput.hidden = lightsSelect.value !== "__custom";
+    if (a) save({ lights: selectedScene() || null });
+  });
+  if (a) colorInput.addEventListener("change", () => { if (lightsSelect.value === "__custom") save({ lights: colorInput.value }); });
+  const tryLights = el("button", { class: "btn quiet", type: "button", "data-key": k + "lighttry", onclick: async () => {
+    let scene = selectedScene();
+    if (!scene && S.settings) scene = defaultLights;
+    if (!scene || scene === "none") { toast("Pick a light scene first", true); return; }
+    try { await post("/api/lights/test", { scene }); toast("Testing " + lightLabel(scene) + " for 10 s"); }
+    catch (e) { toast(e.message, true); }
+  } }, "Try");
+  const lightsField = el("div", { class: "field" }, el("span", {}, "Lights"),
+    el("div", { class: "lights-row" }, lightsSelect, colorInput, tryLights));
+
+  const sunrise = el("input", { type: "number", class: "in", min: "0", max: "120", step: "1", inputmode: "numeric",
+    placeholder: "Default (" + (S.settings ? S.settings.sunrise_minutes : 0) + " min)", "data-key": k + "sunrise" });
+  sunrise.value = a && a.sunrise_minutes != null ? String(a.sunrise_minutes) : "";
+  const sunriseField = el("label", { class: "field" }, el("span", {}, "Sunrise minutes"), sunrise);
+  if (a && a.kind === "timer") sunriseField.hidden = true;
+
   const deb = el("input", { type: "checkbox", class: "sw", role: "switch", "data-key": k + "deb" });
   const morning = () => { const h = Number((time.value || "0").split(":")[0]); return h >= 4 && h < 12; };
   let debTouched = false;
   deb.checked = a ? !!a.debrief : !!(S.settings ? S.settings.debrief_alarms : true) && morning();
   deb.addEventListener("change", () => { debTouched = true; if (a) save({ debrief: deb.checked }); });
   if (isNew) time.addEventListener("input", () => { if (!debTouched) deb.checked = !!(S.settings ? S.settings.debrief_alarms : true) && morning(); });
+
+  const parseSunrise = () => {
+    const raw = sunrise.value.trim();
+    if (raw === "") return null;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 0 || n > 120) return undefined;
+    return n;
+  };
+  if (a) sunrise.addEventListener("change", () => {
+    const n = parseSunrise();
+    const err = form.querySelector(".err");
+    if (n === undefined) {
+      if (err) { err.textContent = "Sunrise minutes must be between 0 and 120."; err.hidden = false; }
+      return;
+    }
+    if (err) err.hidden = true;
+    save({ sunrise_minutes: n });
+  });
 
   const err = el("p", { class: "err", hidden: true });
   const acts = el("div", { class: "acts" });
@@ -532,11 +625,16 @@ function editor(a) {
       e.preventDefault();
       err.hidden = true;
       if (!time.value) { err.textContent = "Pick a time."; err.hidden = false; return; }
+      const single = parseSunrise();
+      if (single === undefined) { err.textContent = "Sunrise minutes must be between 0 and 120."; err.hidden = false; return; }
       const body = { when: hhmmToWhen(time.value), source: "web" };
       if (picked.size) body.repeat = repeatValue(picked);
       if (label.value.trim()) body.label = label.value.trim();
       if (sound.value) body.sound = sound.value;
       if (debTouched) body.debrief = deb.checked;
+      const scene = selectedScene();
+      if (scene) body.lights = scene;
+      if (single !== null) body.sunrise_minutes = single;
       try {
         const r = await post("/api/alarms", body);
         closeNew();
@@ -558,6 +656,7 @@ function editor(a) {
     el("div", { class: "field" }, el("span", {}, "Repeat"), daypick, words),
     el("label", { class: "field" }, el("span", {}, "Label"), label),
     el("label", { class: "field" }, el("span", {}, "Sound"), sound),
+    lightsField, sunriseField,
     el("label", { class: "toggle" }, el("span", {}, "Debrief after I stop it"), deb),
     err, acts);
   return form;
@@ -706,6 +805,35 @@ function selectSetting(key, label, options, show) {
   sel.addEventListener("change", () => saveSetting(key, Number(sel.value)));
   return el("div", { class: "setting" }, el("label", { for: id }, label), sel);
 }
+function textSelectSetting(key, label, options) {
+  const id = "set-" + key;
+  const sel = el("select", { class: "in", id });
+  const seen = new Set();
+  for (const o of options) {
+    const [value, text] = Array.isArray(o) ? o : [o, lightLabel(o)];
+    if (seen.has(value)) continue;
+    seen.add(value);
+    sel.append(el("option", { value }, text));
+  }
+  const cur = S.settings[key];
+  if (cur != null && !seen.has(cur)) sel.append(el("option", { value: cur }, lightLabel(cur)));
+  sel.value = cur == null ? "" : cur;
+  sel.addEventListener("change", () => saveSetting(key, sel.value));
+  return el("div", { class: "setting" }, el("label", { for: id }, label), sel);
+}
+function updateLightsStatus(node) {
+  node = node || $("lightsstatus");
+  if (!node) return;
+  if (!S.settings) { node.textContent = ""; return; }
+  if (S.settings.lights_enabled === false) { node.textContent = "Lights are off (enable them to use scenes and sunrise)."; return; }
+  const L = S.st && S.st.lights;
+  if (!L) { node.textContent = "Lights service status unavailable."; return; }
+  if (L.ok) {
+    const presets = (L.scenes && L.scenes.presets) || [];
+    node.textContent = "Lights service: connected." + (presets.length ? " Presets: " + presets.join(", ") + "." : "");
+  } else if (L.error) node.textContent = "Lights service: " + L.error;
+  else node.textContent = "Lights service: waiting for a response.";
+}
 function renderSettings() {
   const c = S.settings, box = clear($("settings"));
   const deb = el("input", { type: "checkbox", class: "sw", role: "switch", id: "set-debrief_alarms" });
@@ -714,6 +842,14 @@ function renderSettings() {
   const voice = el("input", { type: "checkbox", class: "sw", role: "switch", id: "set-voice_stop" });
   voice.checked = !!c.voice_stop;
   voice.addEventListener("change", () => saveSetting("voice_stop", voice.checked));
+  const lightsOn = el("input", { type: "checkbox", class: "sw", role: "switch", id: "set-lights_enabled" });
+  lightsOn.checked = c.lights_enabled !== false;
+  lightsOn.addEventListener("change", () => saveSetting("lights_enabled", lightsOn.checked));
+  const { modes: lightModes, presets: lightPresets } = lightScenes();
+  const lightOpts = [["", "None"], ...lightModes.map((m) => [m, lightLabel(m)]),
+    ...lightPresets.map((p) => ["preset:" + p, "Preset: " + p])];
+  const afterOpts = [["", "Auto (keep after sunrise, else baseline)"], ["baseline", "Restore baseline"],
+    ["keep", "Keep lights as they are"], ...lightPresets.map((p) => ["preset:" + p, "Preset: " + p])];
   const ears = (S.st && S.st.voice_stop) || {};
   box.append(
     rangeSetting("volume", "Volume", 10, 150, 5, (v) => v + "%"),
@@ -723,12 +859,22 @@ function renderSettings() {
     rangeSetting("fade_out_seconds", "Fade out on voice stop", 0, 5, 0.25, (v) => (v ? v + " s to " + c.fade_out_volume + "%" : "Off")),
     selectSetting("snooze_minutes", "Snooze length", [5, 9, 10, 15, 20, 30], (v) => v + " min"),
     selectSetting("ring_timeout_minutes", "Give up ringing after", [5, 10, 15, 20, 30, 60], (v) => v + " min"),
+    el("label", { class: "toggle", for: "set-lights_enabled" }, el("span", {}, "Lights"), lightsOn),
+    textSelectSetting("alarm_lights", "Default alarm lights", lightOpts),
+    textSelectSetting("timer_lights", "Default timer lights", lightOpts),
+    selectSetting("sunrise_minutes", "Sunrise for new alarms", [0, 5, 10, 15, 20, 30, 45, 60, 90, 120],
+      (v) => (v ? v + " min" : "Off")),
+    textSelectSetting("lights_after", "After dismissing an alarm", afterOpts),
+    selectSetting("lights_preconnect_seconds", "Pre-connect lights", [0, 10, 15, 30, 45, 60],
+      (v) => (v ? v + " s before" : "Off")),
+    el("p", { class: "note", id: "lightsstatus" }),
     el("label", { class: "toggle", for: "set-debrief_alarms" }, el("span", {}, "Debrief new morning alarms"), deb),
     el("label", { class: "toggle", for: "set-voice_stop" }, el("span", {}, "Stop by saying “stop” (no wake word)"), voice),
     el("p", { class: "note" }, "While an alarm rings, the Pi listens for " + (c.stop_phrases || []).map((x) => "“" + x + "”").join(", ")
       + " and " + (c.snooze_phrases || []).map((x) => "“" + x + "”").join(", ") + ", with the alarm's own sound removed from the mic."
       + (ears.problem ? " Not available right now: " + ears.problem + "." : "")),
     el("p", { class: "note" }, "Alarms rise from the fade-in volume to full volume. Saying “stop” or “snooze” fades the sound out; the buttons stop it at once."));
+  updateLightsStatus($("lightsstatus"));
 }
 
 /* ---------- history and debrief ---------- */

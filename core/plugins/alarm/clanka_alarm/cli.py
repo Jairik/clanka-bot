@@ -21,6 +21,7 @@ from .client import ApiError, Client, DaemonDown, seg
 
 EPILOG = """examples:
   alarm set 7:30am -l "wake up" -r weekdays   repeating alarm (Mon-Fri)
+  alarm set 7:00am --sunrise 20 --lights pulse  sunrise ramp and pulsing lights
   alarm set tomorrow 6:45                     one-off alarm
   alarm timer 10m pasta                       timer with a label (a bare number = minutes)
   alarm                                       list everything with ids and time left
@@ -53,6 +54,21 @@ def _line(a: dict[str, Any]) -> str:
         bits.append(f"sound={a['sound']}")
     if a.get("debrief"):
         bits.append("debrief")
+    light_bits = []
+    sunrise = a.get("sunrise_effective")
+    if sunrise is None:
+        sunrise = a.get("sunrise_minutes")
+    if a.get("kind") != "timer" and sunrise:
+        light_bits.append(f"sunrise {sunrise}m")
+    lights = a.get("lights_effective")
+    if lights is None:
+        lights = a.get("lights")
+    if lights and lights != "none":
+        light_bits.append(f"lights {lights}")
+    elif a.get("lights") == "none":
+        light_bits.append("lights none")
+    if light_bits:
+        bits.append(", ".join(light_bits))
     if not a.get("enabled", True):
         bits.append("(disabled)")
     return "  ".join(bits)
@@ -89,11 +105,15 @@ def build_parser(parser: Optional[argparse.ArgumentParser] = None) -> argparse.A
     p.add_argument("--volume", type=int, help="percent, 1-150")
     p.add_argument("--ramp", type=int, help="seconds to fade in")
     p.add_argument("--from", dest="start_volume", type=int, help="percent the fade-in starts at")
+    p.add_argument("--lights", help="ring scene: none, pulse, rainbow, strobe, #rrggbb or preset:<name>")
+    p.add_argument("--sunrise", "--sunrise-minutes", dest="sunrise_minutes", type=int,
+                   help="sunrise ramp length in minutes, 0-120 (clock alarms)")
 
     p = sub.add_parser("timer", help="start a timer: alarm timer 10m [label]")
     p.add_argument("duration")
     p.add_argument("label", nargs="*")
     p.add_argument("-s", "--sound")
+    p.add_argument("--lights", help="ring scene: none, pulse, rainbow, strobe, #rrggbb or preset:<name>")
 
     sub.add_parser("list", aliases=["ls"], help="list alarms and timers (default)")
     sub.add_parser("status", help="ringing state, audio health, next alarm")
@@ -111,7 +131,7 @@ def build_parser(parser: Optional[argparse.ArgumentParser] = None) -> argparse.A
         p = sub.add_parser(name, help=help_text, aliases=["rm", "delete"] if name == "cancel" else [])
         p.add_argument("id", help="id or exact label")
 
-    p = sub.add_parser("edit", help="change an alarm")
+    p = sub.add_parser("edit", aliases=["update"], help="change an alarm")
     p.add_argument("id")
     p.add_argument("--when")
     p.add_argument("-l", "--label")
@@ -122,6 +142,9 @@ def build_parser(parser: Optional[argparse.ArgumentParser] = None) -> argparse.A
     p.add_argument("--volume", type=int)
     p.add_argument("--ramp", type=int)
     p.add_argument("--from", dest="start_volume", type=int)
+    p.add_argument("--lights", help="ring scene: none, pulse, rainbow, strobe, #rrggbb or preset:<name>")
+    p.add_argument("--sunrise", "--sunrise-minutes", dest="sunrise_minutes", type=int,
+                   help="sunrise ramp length in minutes, 0-120")
 
     p = sub.add_parser("sounds", help="list, add, remove, test sounds")
     p.add_argument("action", nargs="?", default="list", choices=["list", "add", "rm", "remove", "default", "test", "stop"])
@@ -208,11 +231,13 @@ def _run(client: Client, cmd: str, args: argparse.Namespace, as_json: bool) -> i
         return 0
     if cmd in ("set", "add", "new", "timer"):
         if cmd == "timer":
-            body = {"when": args.duration, "label": " ".join(args.label), "sound": args.sound, "bare_minutes": True}
+            body = {"when": args.duration, "label": " ".join(args.label), "sound": args.sound, "bare_minutes": True,
+                    "lights": args.lights}
         else:
             body = {"when": " ".join(args.when), "label": args.label or "", "repeat": args.repeat, "sound": args.sound,
                     "debrief": args.debrief, "volume": args.volume, "ramp": args.ramp,
-                    "start_volume": args.start_volume}
+                    "start_volume": args.start_volume, "lights": args.lights,
+                    "sunrise_minutes": args.sunrise_minutes}
         alarm = client.post("/api/alarms", {k: v for k, v in body.items() if v is not None})["alarm"]
         _out(as_json, alarm, "Set " + _line(alarm))
         return 0
@@ -238,10 +263,11 @@ def _run(client: Client, cmd: str, args: argparse.Namespace, as_json: bool) -> i
         alarm = client.post("/api/alarms/" + seg(args.id), {**body, "source": "cli"})["alarm"]
         _out(as_json, alarm, _line(alarm))
         return 0
-    if cmd == "edit":
+    if cmd in ("edit", "update"):
         body = {"when": args.when, "label": args.label, "repeat": args.repeat, "sound": args.sound,
                 "debrief": args.debrief, "volume": args.volume, "ramp": args.ramp,
-                    "start_volume": args.start_volume}
+                "start_volume": args.start_volume, "lights": args.lights,
+                "sunrise_minutes": args.sunrise_minutes}
         alarm = client.post("/api/alarms/" + seg(args.id), {k: v for k, v in body.items() if v is not None})["alarm"]
         _out(as_json, alarm, _line(alarm))
         return 0

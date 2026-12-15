@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import threading
 import time
-from datetime import datetime
 
 import pytest
 
@@ -667,3 +666,10 @@ def test_fade_in_defaults_are_25_percent_over_3_seconds(harness):
     ring_one(harness)
     s = harness.player.sessions[-1]
     assert (s.start_volume, s.volume, s.ramp) == (25, 100, 3.0)
+
+
+def test_debrief_prompt_names_the_configured_skill(harness, write_settings):
+    write_settings(debrief_skill="my-brief")
+    status, body = harness.call("POST", "/api/debrief", {})
+    assert status == 200
+    assert "`my-brief` skill" in harness.ask_calls[-1] and "morning-debrief" not in harness.ask_calls[-1]

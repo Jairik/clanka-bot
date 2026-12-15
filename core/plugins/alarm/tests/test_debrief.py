@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 from datetime import datetime
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
@@ -47,7 +48,8 @@ def test_build_prompt_fills_the_template_and_lists_others():
     prompt = db.build_prompt(st.DEBRIEF_PROMPT, now=MORNING, label="wake up",
                              others=[("timer", datetime(2026, 12, 15, 17, 30, tzinfo=NY)), ("alarm", MORNING)])
     assert "Tuesday, December 15, 2026, 7:00 AM (America/New_York)" in prompt
-    assert "The user's alarm just went off" in prompt
+    assert "morning alarm is going off now" in prompt
+    assert "Load the `morning-debrief` skill with skill_view" in prompt
     assert "timer at 5:30 PM, alarm at 7:00 AM" in prompt
     assert timeparse.fmt_clock(MORNING) == "7:00 AM"
 
@@ -71,8 +73,51 @@ def test_build_prompt_caps_the_other_alarms_list():
     assert "alarm at 7:07 AM" in prompt and "alarm at 7:08 AM" not in prompt
 
 
+def test_build_prompt_names_the_configured_skill():
+    prompt = db.build_prompt(st.DEBRIEF_PROMPT, now=MORNING, label="", others=[], skill="my-brief")
+    assert "`my-brief` skill" in prompt and "morning-debrief" not in prompt
+
+
+def test_prompt_is_facts_only():
+    """Content, wording and length belong to the Hermes skill, not the Python template."""
+    prompt = db.build_prompt(st.DEBRIEF_PROMPT, now=MORNING, label="", others=[])
+    for word in ("weather", "calendar", "sentence", "warm"):
+        assert word not in prompt.lower()
+
+
+def test_debrief_skill_setting_is_a_plain_name():
+    assert st.validate({"debrief_skill": "morning-debrief"}) == {"debrief_skill": "morning-debrief"}
+    with pytest.raises(ValueError):
+        st.validate({"debrief_skill": "../../etc; rm -rf"})
+
+
+def test_skill_seed_matches_the_default_name():
+    seed = Path(__file__).resolve().parents[1] / "skills" / st.DEFAULTS["debrief_skill"] / "SKILL.md"
+    head = seed.read_text().split("---")[1]
+    assert f"name: {st.DEFAULTS['debrief_skill']}" in head and "description:" in head
+
+
+def test_template_without_skill_still_names_it():
+    prompt = db.build_prompt("Brief me. {time}", now=MORNING, label="", others=[], skill="morning-debrief")
+    assert prompt.startswith("Brief me. 7:00 AM") and "`morning-debrief` skill" in prompt
+
+
+def test_clean_for_speech_never_exceeds_the_limit_without_spaces():
+    out = db.clean_for_speech("x" * 500, limit=100)
+    assert len(out) <= 100 and out.endswith(".")
+
+
+def test_debriefs_use_the_configured_max_chars():
+    cfg = {"debrief_max_chars": 120, "debrief_timeout_seconds": 5, "debrief_max_age_minutes": 45}
+    d = db.Debriefs(lambda: cfg, now=lambda: MORNING, ask=lambda p, c: "Word sentence here. " * 40,
+                    say=lambda t, c: None)
+    job = d.prepare("k", lambda: "p")
+    assert job.ready.wait(5) and len(job.text) <= 120
+
+
 def test_unknown_template_fields_survive():
-    assert db.build_prompt("hello {nobody} {time}", now=MORNING, label="", others=[]) == "hello {nobody} 7:00 AM"
+    assert db.build_prompt("hello {nobody} {time}", now=MORNING, label="", others=[],
+                           skill="") == "hello {nobody} 7:00 AM"
 
 
 # --- ask_hermes ---------------------------------------------------------------------------------
@@ -138,6 +183,12 @@ def test_ask_hermes_raises_when_nothing_answers(sandbox, api):
         db.ask_hermes("x", {"api_url": api.url})
     assert api.seen == {}                                       # the API was never contacted
     assert any(ln.startswith("hermes -z x") for ln in sandbox.log_lines())   # only the stub ran
+
+
+def test_cli_fallback_preloads_the_skill(sandbox, api):
+    with pytest.raises(db.DebriefError):
+        db.ask_hermes("x", {"api_url": api.url, "debrief_skill": "morning-debrief"})
+    assert any(ln.startswith("hermes -z x --skills morning-debrief") for ln in sandbox.log_lines())
 
 
 def test_ask_hermes_bad_api_reply_falls_through(sandbox, api):

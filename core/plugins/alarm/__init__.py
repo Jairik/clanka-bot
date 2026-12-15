@@ -35,6 +35,21 @@ _WHEN = {
 _REPEAT = {"type": "string", "description": "Repeat rule for a clock alarm: 'daily', 'weekdays', 'weekends', or days "
                                           "like 'mon,wed,fri'. Omit for a one-off."}
 _ID = {"type": "string", "description": "Alarm id from timer_list (or its exact label)."}
+_LIGHTS = {
+    "type": "string",
+    "description": (
+        "Light scene when it rings: 'pulse' (pulsing lights), 'rainbow', 'strobe', '#rrggbb' for a custom "
+        "colour, 'preset:<name>' for a saved preset, or 'none' for no lights. So 'pulsing lights' -> 'pulse', "
+        "'rainbow lights' -> 'rainbow'. Omit for the default."
+    ),
+}
+_SUNRISE = {
+    "type": "integer", "minimum": 0, "maximum": 120,
+    "description": (
+        "Clock alarms only: minutes of gradual sunrise light ramp before the alarm rings (0-120). So "
+        "'a 20-minute sunrise' -> 20. Omit for the default; 0 turns it off."
+    ),
+}
 
 
 def _schema(name: str, description: str, properties: dict, required: tuple = ()) -> dict:
@@ -44,8 +59,8 @@ def _schema(name: str, description: str, properties: dict, required: tuple = ())
 
 TIMER_START = _schema("timer_start", (
     "Set a timer or alarm that rings on the home speaker until the user stops it. Use for 'set a timer for "
-    "10 minutes', 'wake me up at 7', 'alarm every weekday at 6:30'. Returns the resolved time; tell the user "
-    "that time back so a misheard request is caught."
+    "10 minutes', 'wake me up at 7', 'wake me at 7 with a 20-minute sunrise and pulsing lights', 'alarm every "
+    "weekday at 6:30'. Returns the resolved time; tell the user that time back so a misheard request is caught."
 ), {
     "when": _WHEN,
     "label": {"type": "string", "description": "Short name, e.g. 'pasta' or 'wake up'. Spoken when it rings."},
@@ -53,6 +68,8 @@ TIMER_START = _schema("timer_start", (
     "sound": {"type": "string", "description": "Sound name from timer_sounds; omit for the default."},
     "debrief": {"type": "boolean", "description": "Speak a one-or-two sentence debrief of the day after it is "
                                                   "stopped. Defaults on for morning clock alarms (04:00-12:00), off otherwise."},
+    "lights": _LIGHTS,
+    "sunrise_minutes": _SUNRISE,
 }, ("when",))
 
 TIMER_LIST = _schema("timer_list", (
@@ -72,7 +89,8 @@ TIMER_DISMISS = _schema("timer_dismiss", (
 })
 
 TIMER_UPDATE = _schema("timer_update", (
-    "Change an existing alarm: turn it on or off, rename it, move it, change its repeat rule or sound, or delete it."
+    "Change an existing alarm: turn it on or off, rename it, move it, change its repeat rule, sound, lights "
+    "or sunrise, or delete it."
 ), {
     "id": _ID,
     "enabled": {"type": "boolean"},
@@ -81,6 +99,8 @@ TIMER_UPDATE = _schema("timer_update", (
     "repeat": {"type": "string", "description": "New repeat rule, or 'once' to stop repeating."},
     "sound": {"type": "string", "description": "Sound name, or '' for the default."},
     "debrief": {"type": "boolean"},
+    "lights": _LIGHTS,
+    "sunrise_minutes": _SUNRISE,
     "delete": {"type": "boolean", "description": "Remove the alarm entirely."},
 }, ("id",))
 
@@ -101,7 +121,7 @@ TIMER_SOUNDS = _schema("timer_sounds", (
 
 def _brief(a: dict[str, Any]) -> dict[str, Any]:
     keys = ("id", "label", "kind", "state", "enabled", "due_iso", "due_text", "remaining_text", "repeat_text",
-            "sound", "debrief")
+            "sound", "debrief", "lights", "sunrise_minutes")
     return {k: a.get(k) for k in keys if a.get(k) not in (None, "")}
 
 
@@ -122,7 +142,8 @@ def _guard(fn):
 
 @_guard
 def timer_start(args: dict) -> dict:
-    body = {k: args.get(k) for k in ("when", "label", "repeat", "sound", "debrief") if args.get(k) not in (None, "")}
+    body = {k: args.get(k) for k in ("when", "label", "repeat", "sound", "debrief", "lights", "sunrise_minutes")
+            if args.get(k) not in (None, "")}
     alarm = Client().post("/api/alarms", {**body, "source": "tool"})["alarm"]
     if alarm.get("days"):
         message = (f"Alarm set {alarm['repeat_text']}; the next one rings {alarm['due_text']} "
@@ -193,7 +214,8 @@ def timer_update(args: dict) -> dict:
     ident = (args.get("id") or "").strip()
     if not ident:
         return {"error": "id is required"}
-    body = {k: args[k] for k in ("enabled", "label", "when", "repeat", "sound", "debrief", "delete") if k in args}
+    body = {k: args[k] for k in ("enabled", "label", "when", "repeat", "sound", "debrief", "lights",
+                                 "sunrise_minutes", "delete") if k in args}
     result = Client().post("/api/alarms/" + seg(ident), {**body, "source": "tool"})
     if "deleted" in result:
         return {"deleted": _brief(result["deleted"])}

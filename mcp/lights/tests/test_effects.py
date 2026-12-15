@@ -1258,11 +1258,13 @@ class EffectsTests(unittest.IsolatedAsyncioTestCase):
         await self.connect_light(DESK)
         await self.sleeper.release(future)
         self.assertTrue(
-            await self.wait_for(lambda: len(self.hexes_for(DESK)) == before + 2)
+            await self.wait_for(lambda: len(self.hexes_for(DESK)) == before + 3)
         )
         self.assertEqual(
             self.hexes_for(DESK)[before:],
             [
+                # Powered on first: an effect may have left the light off.
+                self.expected("lotus", "power", "on"),
                 self.expected("lotus", "color", "#123456"),
                 self.expected("lotus", "brightness", "40", "#123456"),
             ],

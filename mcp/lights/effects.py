@@ -217,6 +217,13 @@ def baseline_operations(state: Optional[dict]) -> list[tuple[str, str]]:
     return commands
 
 
+def powered(ops: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """``ops`` with the power-on the normal command path adds before a colour or mode."""
+    if ops and ops[0][0] in ("color", "mode"):
+        return [("power", "on"), *ops]
+    return ops
+
+
 class EffectEngine:
     def __init__(
         self,
@@ -353,6 +360,10 @@ class EffectEngine:
             if task is not None and not task.done():
                 task.cancel()
                 tasks.append(task)
+        for task in list(self._catch_ups):
+            if not task.done():
+                task.cancel()
+                tasks.append(task)
         return tasks
 
     async def _wait_tasks(self, tasks: list[asyncio.Task]) -> None:
@@ -408,11 +419,13 @@ class EffectEngine:
             was_active = self._stack[-1] == owner
             spec = self._specs.pop(owner)
             self._stack.remove(owner)
+            if not was_active:
+                # Nothing on the lights changes, so an in-flight PUT of the
+                # active effect must not see a new generation.
+                return {"ok": True, "changed": True, "text": "Effect removed."}
             self.generation += 1
             generation = self.generation
             self.service.clear_effect_pending()
-            if not was_active:
-                return {"ok": True, "changed": True, "text": "Effect removed."}
             old_tasks = self._cancel_tasks_sync()
             new_owner = self._stack[-1] if self._stack else None
             new_spec = self._specs[new_owner] if new_owner is not None else None
@@ -484,17 +497,16 @@ class EffectEngine:
                     ready.set_result("Effect cancelled.")
                 return
             if spec["kind"] == "scene":
-                before = set(self._touched)
-                self._touched.clear()
-                text = await self._apply_scene(spec["scene"])
-                answered = set(self._touched)
-                self._touched |= before
+                complete: set[str] = set()
+                text = await self._apply_scene(spec["scene"], complete)
                 if not ready.done():
                     ready.set_result(text)
+                # A light counts as done only when every command of the scene
+                # reached it; a light that only got its power-on is caught up.
                 missed = {
                     address: ops
                     for address, ops in self._scene_ops(spec["scene"]).items()
-                    if address not in answered
+                    if address not in complete
                 }
                 await self._catch_up(missed, lambda: self._is_active(owner, spec))
                 return
@@ -536,38 +548,58 @@ class EffectEngine:
     def _ble(self) -> list:
         return [item for item in self.service.devices if item.protocol in protocol.PROTOCOLS]
 
-    async def _apply_scene(self, scene: str) -> str:
-        """Scenes drive the BLE lights only (a preset names its own lights)."""
+    async def _apply_scene(self, scene: str, complete: set[str]) -> str:
+        """Send a scene: one write sequence per BLE light (connecting on demand once).
+
+        BLE lights get exactly the per-light commands of ``_scene_ops``, so the
+        first attempt and any catch-up send the same thing; ``complete`` collects
+        the lights that took every command. A preset's non-BLE lights (OpenRGB)
+        go through the normal preset path. Nothing is queued for retry.
+        """
         service = self.service
-
-        def written(item) -> None:
-            self._touched.add(item.address)
-
+        ops_by_address = self._scene_ops(scene)
+        devices = {item.address: item for item in service.devices}
+        text_parts: list[str] = []
         if scene.startswith("preset:"):
             preset = self._find_preset(scene[len("preset:") :])
             if preset is None:
                 raise LightsError("unknown preset")
-            _ok, text = await preset_lib.apply(
-                service, preset, user=False, queue=False, on_success=written
+            others = {}
+            for light, setting in preset["lights"].items():
+                with contextlib.suppress(LightsError):
+                    chosen = select_lights(light, service.devices)
+                    if any(item.protocol not in protocol.PROTOCOLS for item in chosen):
+                        others[light] = setting
+            if others:
+                _ok, text = await preset_lib.apply(
+                    service,
+                    {"name": preset["name"], "lights": others},
+                    user=False,
+                    queue=False,
+                    on_success=lambda item: self._touched.add(item.address),
+                )
+                text_parts.append(text)
+        if not ops_by_address:
+            return text_parts[0] if text_parts else "No BLE lights configured."
+
+        async def one(address: str, ops: list) -> bool:
+            item = devices.get(address)
+            if item is None:
+                return False
+            results = await service.write_direct(
+                [item], ops, on_success=lambda d: self._touched.add(d.address)
             )
-            return text
-        ble = self._ble()
-        if not ble:
-            return "No BLE lights configured."
-        if scene in MODES:
-            return await service.apply_to(
-                ble, "mode", scene, user=False, queue=False, on_success=written
-            )
-        if scene == "sunrise-end":
-            await service.apply_to(
-                ble, "color", SUNRISE_END, user=False, queue=False, on_success=written
-            )
-            return await service.apply_to(
-                ble, "brightness", "100", user=False, queue=False, on_success=written
-            )
-        return await service.apply_to(
-            ble, "color", scene, user=False, queue=False, on_success=written
-        )
+            return bool(results) and results[0][1] is None
+
+        addresses = list(ops_by_address)
+        oks = await asyncio.gather(*(one(a, ops_by_address[a]) for a in addresses))
+        complete.update(a for a, ok in zip(addresses, oks) if ok)
+        done = sum(1 for ok in oks if ok)
+        if done == len(addresses):
+            text_parts.insert(0, "Scene sent.")
+        else:
+            text_parts.insert(0, f"Scene sent to {done} of {len(addresses)} lights; catching up the rest.")
+        return " ".join(text_parts)
 
     async def _run_sunrise(self, owner: str, spec: dict, ready: asyncio.Future) -> None:
         service = self.service
@@ -688,6 +720,8 @@ class EffectEngine:
             if not valid() or self._clock() >= deadline:
                 return
             for address in [a for a in pending if self.service.sessions.is_connected(a)]:
+                if not valid():
+                    return
                 item = devices.get(address)
                 ops = pending[address]
                 ops = ops() if callable(ops) else ops
@@ -695,7 +729,10 @@ class EffectEngine:
                     pending.pop(address, None)
                     continue
                 results = await self.service.write_direct(
-                    [item], ops, connect=False, on_success=lambda d: self._touched.add(d.address)
+                    [item],
+                    ops,
+                    connect=False,
+                    on_success=lambda d: valid() and self._touched.add(d.address),
                 )
                 if not valid():
                     return
@@ -789,9 +826,9 @@ class EffectEngine:
         failures = [result for result in results if result]
         if failures:
             missed = {
-                item.address: baseline_operations(self.baseline.get(item.address))
+                item.address: powered(baseline_operations(self.baseline.get(item.address)))
                 for item, result in zip(devices, results)
-                if result
+                if result and item.protocol in protocol.PROTOCOLS
             }
             text = f"Baseline restored for {len(devices) - len(failures)} of {len(devices)} lights."
             task = asyncio.get_running_loop().create_task(

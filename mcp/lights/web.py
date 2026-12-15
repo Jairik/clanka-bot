@@ -189,11 +189,11 @@ PAGE = """<!doctype html>
 <link rel="apple-touch-icon" sizes="180x180" href="/static/icon-180.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Lights">
+<meta name="apple-mobile-web-app-title" content="lights n' shii">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f4f8">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#15151e">
 <meta name="color-scheme" content="light dark">
-<title>Lights</title>
+<title>lights n' shii</title>
 <style>
 /* Keep the page chrome quiet around the colour controls. */
 :root{--bg:#f4f4f8;--card:#fff;--fg:#222135;--mute:#606077;--line:#dfdfe8;--btn:#eeeef5;--ok:#137048;--bad:#b12931}
@@ -258,7 +258,7 @@ output{min-width:44px;text-align:right;font-size:14px;font-variant-numeric:tabul
 <main>
 <header>
 <img src="/static/icon.svg" width="50" height="50" alt="">
-<div><h1>Lights</h1><div id="status" role="status">Loading…</div></div>
+<div><h1>lights n' shii</h1><div id="status" role="status">Loading…</div></div>
 </header>
 <section class="card hidden" id="presets">
 <div class="head"><h2>Presets</h2><button class="link" id="edit">Edit</button></div>

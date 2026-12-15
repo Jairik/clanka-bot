@@ -1,13 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <!-- Full bleed background keeps the bulb inside the maskable safe circle. -->
-  <path fill="#28263e" d="M0 0h128v128H0z"/>
-  <path fill="#c5c4ec" d="M49 88h30v15l-8 8H57l-8-8z"/>
-  <path stroke="#28263e" stroke-width="4" d="M47 99l34-4m-34 12 34-4"/>
-  <path fill="#ffb632" d="M48 91C48 80 27 76 27 52a37 37 0 0 1 74 0c0 24-21 28-21 39z"/>
-  <path fill="#ffdc55" d="M48 86C44 78 27 73 27 52a37 37 0 0 1 57-31C103 43 91 78 66 86z"/>
-  <path fill="none" stroke="#fff6b1" stroke-width="6" stroke-linecap="round" d="M41 35q6-9 18-11"/>
-  <!-- Stepped lenses and two pixel glints. -->
-  <path fill="#100f1a" d="M18 43h92v8h-8v8h-4v4h-4v4H74v-4h-4v-4h-4v-8h-4v8h-4v4h-4v4H34v-4h-4v-4h-4v-8h-8z"/>
-  <path fill="white" d="M34 47h5v5h5v5h-5v-5h-5zm10 0h5v5h-5zm30 0h5v5h5v5h-5v-5h-5zm10 0h5v5h-5z"/>
-  <path fill="none" stroke="#352139" stroke-width="4" stroke-linecap="round" d="M57 75q9 4 16-3"/>
+  <rect width="128" height="128" fill="#0f172a"/>
+  <g transform="translate(0 6)">
+  <path fill="#64748b" d="M50 92h28v4a14 14 0 0 1-28 0Z"/>
+  <path fill="#475569" d="M50 96h28v3H50z"/>
+  <path fill="#fbbf24" d="M50 87C50 77 31 74 31 51a33 33 0 0 1 66 0C97 74 78 77 78 87Z"/>
+  <path fill="#000" d="M24 44h80v8h-8v8h-4v4H72v-4h-4v-8h-8v8h-4v4H36v-4h-4v-8h-8Z"/>
+  <path fill="#fff" d="M36 48h4v4h-4zm4 4h4v4h-4zm4 4h4v4h-4zm0-8h4v4h-4zm4 4h4v4h-4zM72 48h4v4h-4zm4 4h4v4h-4zm4 4h4v4h-4zm0-8h4v4h-4zm4 4h4v4h-4z"/>
+  <path fill="#0f172a" d="M57 71q10 2 18-4-4 12-18 4Z"/>
+  <g transform="rotate(12 64 26)">
+    <path fill="#e2e8f0" d="M50 10q14-2 28 0l12 22q-26 5-52 0Z"/>
+    <path fill="#94a3b8" d="M38 32q26 5 52 0l-1.5 3.5q-24.5 5-49 0Z"/>
+  </g>
+  <path fill="#94a3b8" d="M94 32h2.4v5h-2.4z"/>
+  <circle cx="95.2" cy="39.5" r="2.6" fill="#cbd5e1"/>
+  </g>
 </svg>

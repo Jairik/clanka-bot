@@ -63,7 +63,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         status, head, body = await self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"text/html", head)
-        self.assertIn(b"<title>Lights</title>", body)
+        self.assertIn(b"<title>lights n' shii</title>", body)
         self.assertIn(b"/manifest.webmanifest", body)
         self.assertNotIn(b"Cache-Control", head)
 

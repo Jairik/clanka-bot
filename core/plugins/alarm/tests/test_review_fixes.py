@@ -184,3 +184,30 @@ def test_malformed_entries_are_skipped(tmp_path, make_book, payload):
     book = make_book(path)
     assert book.alarms == {}
     assert isinstance(book.history, list)
+
+
+def test_dst_fall_back_never_schedules_in_the_past():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from alarm_plugin.clanka_alarm import timeparse as tp
+    ny = ZoneInfo("America/New_York")
+    now = datetime(2026, 11, 1, 1, 15, tzinfo=ny, fold=1)   # the second 01:15
+    assert tp.parse("1:30am", now=now).due.timestamp() > now.timestamp()
+    assert tp.next_occurrence("01:30", tuple(range(7)), now).timestamp() > now.timestamp()
+
+
+@pytest.mark.parametrize("text", ["midnight tonight", "tonight at midnight", "tonight at 12 am", "12 midnight"])
+def test_midnight_tonight(text):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from alarm_plugin.clanka_alarm import timeparse as tp
+    now = datetime(2026, 12, 15, 14, 0, tzinfo=ZoneInfo("America/New_York"))
+    assert tp.parse(text, now=now).due == datetime(2026, 12, 16, 0, 0, tzinfo=ZoneInfo("America/New_York"))
+
+
+def test_labels_with_spaces_and_unicode_reach_the_daemon(harness):
+    from alarm_plugin.clanka_alarm.client import Client, seg
+    harness.add("7am", label="café / wake?")
+    client = Client(url=harness.base)
+    alarm = client.post("/api/alarms/" + seg("café / wake?"), {"enabled": False})["alarm"]
+    assert alarm["label"] == "café / wake?" and alarm["enabled"] is False

@@ -9,7 +9,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Alarms">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon.svg">
@@ -22,7 +22,7 @@
 :root{
   color-scheme:dark;
   --bg:#131416;--raised:#1c1e21;--field:#131416;--rule:#2a2d32;
-  --ink:#ecebe6;--dim:#8f939a;--unlit:#41454c;--knob:#e2e0da;
+  --ink:#ecebe6;--dim:#8f939a;--unlit:#5c6169;--knob:#f4f2ec;
   --lit:#ffb547;--on-lit:#1d1405;--lit-text:#ffb547;--digit:#ffb547;--glow:rgba(255,181,71,.28);
   --alert:#ff6f5e;--good:#7fd8a6;
   --wide:100%;--cond:80%;
@@ -30,7 +30,7 @@
 @media (prefers-color-scheme:light){:root{
   color-scheme:light;
   --bg:#eeeff1;--raised:#fff;--field:#f6f7f8;--rule:#d5d8dc;
-  --ink:#16181b;--dim:#5a6068;--unlit:#b3b8bf;--knob:#fff;
+  --ink:#16181b;--dim:#5a6068;--unlit:#8b9199;--knob:#fff;
   --lit:#f5a83a;--on-lit:#1d1405;--lit-text:#975500;--digit:#16181b;--glow:transparent;
   --alert:#c4372a;--good:#1d7a48;
 }}
@@ -89,7 +89,7 @@ h2.group{margin:6px 0 0;padding:0 0 8px;font-size:15px;font-weight:600;color:var
 
 /* switch */
 .sw{appearance:none;-webkit-appearance:none;flex:none;position:relative;width:52px;height:32px;margin:0;border-radius:16px;background:var(--unlit);cursor:pointer;transition:background .15s}
-.sw::after{content:"";position:absolute;top:4px;left:4px;width:24px;height:24px;border-radius:50%;background:var(--knob);transition:transform .15s}
+.sw::after{content:"";position:absolute;top:4px;left:4px;width:24px;height:24px;border-radius:50%;background:var(--knob);box-shadow:0 0 0 1px rgba(0,0,0,.35),0 1px 2px rgba(0,0,0,.3);transition:transform .15s}
 .sw:checked{background:var(--lit)}
 .sw:checked::after{transform:translateX(20px)}
 .sw::before{content:"";position:absolute;inset:-6px -4px}
@@ -146,7 +146,8 @@ label.btn:focus-within{outline:2px solid var(--lit-text);outline-offset:2px}
 
 .hist{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--rule);font-size:15px}
 .hist:first-child{border-top:1px solid var(--rule)}
-.hist time{color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
+.hist span{min-width:0;overflow-wrap:anywhere}
+.hist time{flex:none;color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
 blockquote{margin:0;padding:12px 14px;border-left:3px solid var(--lit);background:var(--raised);font-size:17px;line-height:1.55}
 
 footer{display:flex;flex-wrap:wrap;gap:4px 18px;padding:22px 0 max(28px,env(safe-area-inset-bottom));color:var(--dim);font-size:13px}
@@ -173,7 +174,7 @@ body.ringing{overflow:hidden}
 </head>
 <body>
 <h1 class="sr">Alarms</h1>
-<div class="wrap">
+<div class="wrap" id="page">
   <header class="face">
     <div class="clock" id="clock" aria-live="off"><span id="clockhm">--:--</span><small id="clockap"></small></div>
     <p id="next">Connecting to the alarm service…</p>
@@ -195,8 +196,8 @@ body.ringing{overflow:hidden}
   </div>
 
   <form class="editor" id="timerform" autocomplete="off" hidden>
-    <div class="field"><span>How long</span><input class="in" id="tdur" type="text" placeholder="45m, 1h30m, 90 seconds" autocapitalize="off" spellcheck="false" required></div>
-    <div class="field"><span>Label</span><input class="in" id="tlabel" type="text" maxlength="80" placeholder="Optional"></div>
+    <label class="field"><span>How long</span><input class="in" id="tdur" type="text" placeholder="45m, 1h30m, 90 seconds" autocapitalize="off" spellcheck="false" required></label>
+    <label class="field"><span>Label</span><input class="in" id="tlabel" type="text" maxlength="80" placeholder="Optional"></label>
     <p class="err" id="terr" hidden></p>
     <div class="acts"><button class="btn primary" type="submit">Start timer</button><button class="btn quiet" type="button" id="tcancel">Cancel</button></div>
   </form>
@@ -297,18 +298,19 @@ function fmt(opts) {
   const key = zone + JSON.stringify(opts);
   if (!fmtCache.has(key)) {
     let f;
-    try { f = new Intl.DateTimeFormat([], zone ? { ...opts, timeZone: zone } : opts); }
-    catch (e) { f = new Intl.DateTimeFormat([], opts); }
+    const base = { ...opts, numberingSystem: "latn" };
+    try { f = new Intl.DateTimeFormat([], zone ? { ...base, timeZone: zone } : base); }
+    catch (e) { f = new Intl.DateTimeFormat([], base); }
     fmtCache.set(key, f);
   }
   return fmtCache.get(key);
 }
 function clockParts(ms) {
-  let hm = "", ap = "";
-  for (const p of fmt({ hour: "numeric", minute: "2-digit" }).formatToParts(new Date(ms))) {
-    if (p.type === "dayPeriod") ap = p.value;
-    else if (!ap) hm += p.value;
-  }
+  // Hour through minute, whatever order the locale puts the day period in ("下午2:30", "2:30 PM").
+  const parts = fmt({ hour: "numeric", minute: "2-digit" }).formatToParts(new Date(ms));
+  const from = parts.findIndex((p) => p.type === "hour"), to = parts.findIndex((p) => p.type === "minute");
+  const hm = parts.slice(from, to + 1).map((p) => p.value).join("");
+  const ap = (parts.find((p) => p.type === "dayPeriod") || {}).value || "";
   return { hm: hm.trim(), ap };
 }
 const clockText = (ms) => { const p = clockParts(ms); return p.hm + (p.ap ? " " + p.ap : ""); };
@@ -332,7 +334,7 @@ function countdown(s) {
 function inWords(s) {
   s = Math.max(0, Math.round(s));
   if (s < 60) return s + " s";
-  if (s < 3600) return Math.ceil(s / 60) + " min";
+  if (s < 3600) return Math.floor(s / 60) + " min";
   const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
   if (d) return d + (d === 1 ? " day" : " days") + (h ? " " + h + " h" : "");
   return h + " h" + (m ? " " + m + " min" : "");
@@ -379,7 +381,7 @@ const refresh = () => { clearTimeout(pollTimer); return poll(); };
 
 async function act(fn, done) {
   try { const r = await fn(); if (done) toast(done); return r; }
-  catch (e) { toast(e.message, true); }
+  catch (e) { toast(e.message, true); S.ringSig = ""; }   // rebuild the ring screen: its buttons were disabled
   finally { S.sig = ""; await refresh(); }
 }
 
@@ -408,6 +410,14 @@ function render() {
 }
 
 function renderLists() {
+  // Rebuilding replaces every node; put keyboard focus back on the same control afterwards.
+  const active = document.activeElement;
+  const key = active && $("lists").contains(active) ? active.dataset.key : null;
+  buildLists();
+  if (key) { const n = $("lists").querySelector('[data-key="' + CSS.escape(key) + '"]'); if (n) n.focus(); }
+}
+
+function buildLists() {
   const st = S.st, box = clear($("lists"));
   const rest = st.alarms.filter((a) => a.state !== "ringing");
   const timers = rest.filter((a) => a.kind === "timer");
@@ -438,10 +448,10 @@ function alarmRow(a) {
   } else sub.append(el("span", {}, dayWord(due)));
   if (!a.enabled) sub.append(el("span", {}, "Off"));
   const name = a.label || "alarm at " + p.hm + " " + p.ap;
-  const main = el("button", { class: "main", type: "button", "aria-expanded": String(S.open === a.id),
+  const main = el("button", { class: "main", type: "button", "aria-expanded": String(S.open === a.id), "data-key": "row-" + a.id,
       "aria-label": "Edit " + name, onclick: () => { S.open = S.open === a.id ? null : a.id; S.sig = ""; renderLists(); } },
     el("span", { class: "t" }, p.hm, p.ap ? el("small", {}, p.ap) : null), sub);
-  const sw = el("input", { type: "checkbox", class: "sw", role: "switch", "aria-label": "Enable " + name });
+  const sw = el("input", { type: "checkbox", class: "sw", role: "switch", "aria-label": "Enable " + name, "data-key": "sw-" + a.id });
   sw.checked = a.enabled;
   sw.addEventListener("change", () => act(() => post(alarmUrl(a), { enabled: sw.checked, source: "web" })));
   return el("div", { class: "item" + (a.enabled ? "" : " off") }, main, sw);
@@ -467,10 +477,11 @@ function soundSelect(value) {
 /* One editor for both a new alarm (saved with the button) and an existing one (saved as you go). */
 function editor(a) {
   const isNew = !a;
+  const k = (a ? a.id : "new") + "-";
   const save = (body, done) => act(() => post(alarmUrl(a), { ...body, source: "web" }), done || "Saved");
   const form = el("form", { class: "editor", autocomplete: "off" });
 
-  const time = el("input", { type: "time", class: "time-in", required: true, "aria-label": "Time" });
+  const time = el("input", { type: "time", class: "time-in", required: true, "aria-label": "Time", "data-key": k + "time" });
   time.value = a ? (a.wall || "") : "07:00";
   const hint = el("span", { class: "hint" });
   if (a) {
@@ -487,7 +498,7 @@ function editor(a) {
   const words = el("span", { class: "hint" }, repeatWords(picked));
   const daypick = el("div", { class: "daypick", role: "group", "aria-label": "Repeat on" });
   LETTER.forEach((l, i) => {
-    const b = el("button", { type: "button", "aria-pressed": String(picked.has(i)), "aria-label": DAYS[i] }, l);
+    const b = el("button", { type: "button", "aria-pressed": String(picked.has(i)), "aria-label": DAYS[i], "data-key": k + "day" + i }, l);
     b.addEventListener("click", () => {
       picked.has(i) ? picked.delete(i) : picked.add(i);
       b.setAttribute("aria-pressed", String(picked.has(i)));
@@ -497,14 +508,15 @@ function editor(a) {
     daypick.append(b);
   });
 
-  const label = el("input", { type: "text", class: "in", maxlength: "80", placeholder: "Optional" });
+  const label = el("input", { type: "text", class: "in", maxlength: "80", placeholder: "Optional", "data-key": k + "label" });
   label.value = a ? a.label || "" : "";
   if (a) label.addEventListener("change", () => save({ label: label.value.trim() }));
 
   const sound = soundSelect(a ? a.sound : "");
+  sound.dataset.key = k + "sound";
   if (a) sound.addEventListener("change", () => save({ sound: sound.value }));
 
-  const deb = el("input", { type: "checkbox", class: "sw", role: "switch", "aria-label": "Morning debrief" });
+  const deb = el("input", { type: "checkbox", class: "sw", role: "switch", "data-key": k + "deb" });
   const morning = () => { const h = Number((time.value || "0").split(":")[0]); return h >= 4 && h < 12; };
   let debTouched = false;
   deb.checked = a ? !!a.debrief : !!(S.settings ? S.settings.debrief_alarms : true) && morning();
@@ -533,7 +545,7 @@ function editor(a) {
       } catch (ex) { err.textContent = ex.message; err.hidden = false; }
     });
   } else {
-    if (a.days && a.days.length) acts.append(el("button", { class: "btn", type: "button",
+    if (a.days && a.days.length) acts.append(el("button", { class: "btn", type: "button", "data-key": k + "skip",
       onclick: () => save({ skip_next: true }, "Skipped the next one") }, "Skip next"));
     acts.append(el("button", { class: "btn danger push", type: "button", onclick: () => {
       if (confirm("Delete this alarm?")) { S.open = null; save({ delete: true }, "Alarm deleted"); }
@@ -591,7 +603,14 @@ function renderRing() {
   document.body.classList.toggle("ringing", ringing.length > 0);
   document.title = ringing.length ? "Ringing: " + (ringing[0].label || "Alarm") : "Alarms";
   const sig = JSON.stringify([ringing.map((a) => [a.id, a.label, a.debrief]), !!(st.voice_stop || {}).listening]);
-  if (!ringing.length) { box.hidden = true; S.ringSig = ""; return; }
+  if (!ringing.length) {
+    if (!box.hidden) {
+      box.hidden = true; $("page").inert = false;
+      if (S.lastFocus && document.contains(S.lastFocus)) S.lastFocus.focus();
+    }
+    S.ringSig = ""; return;
+  }
+  if (box.hidden) { S.lastFocus = document.activeElement; $("page").inert = true; }
   box.hidden = false;
   if (sig === S.ringSig) return;
   S.ringSig = sig;
@@ -667,7 +686,7 @@ async function loadSettings() {
   catch (e) { /* retried on the next poll */ }
 }
 function saveSetting(key, value) {
-  return post("/api/settings", { [key]: value }).then((r) => { S.settings = r.settings; toast("Saved"); }).catch((e) => toast(e.message, true));
+  return post("/api/settings", { [key]: value }).then((r) => { S.settings = r.settings; toast("Saved"); }).catch((e) => { toast(e.message, true); loadSettings(); });   // put the controls back to what's saved
 }
 function rangeSetting(key, label, min, max, step, show) {
   const id = "set-" + key;
@@ -710,13 +729,13 @@ function renderSettings() {
 }
 
 /* ---------- history and debrief ---------- */
-const EVENTS = { dismissed: "Stopped", snoozed: "Snoozed", missed: "Missed", rang: "Rang", cancelled: "Cancelled", deleted: "Deleted", skipped: "Skipped" };
+const EVENTS = { dismissed: "Stopped", snoozed: "Snoozed", missed: "Missed", rang: "Rang", cancelled: "Deleted", skipped: "Skipped", error: "Error" };
 function renderHistory() {
   const box = clear($("history"));
   if (!S.st.history.length) { box.append(el("p", { class: "note" }, "Nothing has rung yet.")); return; }
   for (const h of S.st.history) {
     const what = EVENTS[h.event] || (h.event ? h.event[0].toUpperCase() + h.event.slice(1) : "");
-    box.append(el("div", { class: "hist" }, el("span", {}, what + (h.label ? ": " + h.label : "")),
+    box.append(el("div", { class: "hist" }, el("span", {}, what + (h.label ? ": " + h.label : "") + (h.detail ? " (" + h.detail + ")" : "")),
       el("time", {}, h.at ? dayWord(h.at * 1000) + ", " + clockText(h.at * 1000) : "")));
   }
 }
@@ -734,10 +753,10 @@ $("debriefnow").addEventListener("click", async (e) => {
 
 /* ---------- every second ---------- */
 function tick() {
+  if (!S.st) return;   // until the Pi answers, there's no Pi clock or zone to show
   const now = nowMs();
   const p = clockParts(now);
   $("clockhm").textContent = p.hm; $("clockap").textContent = p.ap;
-  if (!S.st) return;
   const nx = $("next");
   const up = S.st.alarms.filter((a) => a.enabled && a.state !== "ringing").sort((x, y) => x.due - y.due)[0];
   if (!up) nx.textContent = "No alarms on.";

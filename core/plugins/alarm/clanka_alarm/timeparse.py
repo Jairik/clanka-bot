@@ -197,7 +197,7 @@ def _parse_time_of_day(t: str) -> tuple[list[tuple[int, int]], bool]:
     t = re.sub(r"\s*o'?clock\b", "", t).strip()
     if t in ("noon", "midday", "12 noon"):
         return [(12, 0)], True
-    if t == "midnight":
+    if t in ("midnight", "12 midnight"):
         return [(0, 0)], True
     words = _words_to_numbers(t)
     rel = re.fullmatch(r"(half|quarter) (past|to) (\d{1,2})(?: (am|pm))?", words)
@@ -282,7 +282,7 @@ def parse_clock(text: str, now: datetime) -> tuple[datetime, str]:
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}[t ]\d{1,2}:\d{2}(?::\d{2})?", t):
         parsed = datetime.fromisoformat(t.replace(" ", "T")).replace(tzinfo=tz)
         parsed = parsed.astimezone(timezone.utc).astimezone(tz)
-        if parsed <= now:
+        if parsed.timestamp() <= now.timestamp():
             raise ParseError(f"{text!r} is in the past")
         return parsed, parsed.strftime("%H:%M")
     rest, day, hint = _split_day(t, now)
@@ -290,7 +290,9 @@ def parse_clock(text: str, now: datetime) -> tuple[datetime, str]:
         raise ParseError(f"no time of day in {text!r}")
     candidates, explicit = _parse_time_of_day(rest)
     night_midnight = False
-    if not explicit and hint == "night":
+    if explicit and hint == "night" and candidates and all(h == 0 for h, _ in candidates):
+        night_midnight = True   # "midnight tonight", "tonight at 12 am": the coming midnight
+    elif not explicit and hint == "night":
         # Evening hours, except that "12 at night" / "tonight at 12" is the coming midnight.
         night_midnight = any(h == 0 for h, _ in candidates)
         candidates = ([(h, m) for h, m in candidates if h == 0] if night_midnight
@@ -304,18 +306,18 @@ def parse_clock(text: str, now: datetime) -> tuple[datetime, str]:
     for hour, minute in candidates:
         if day is not None:
             when = at_local(day, hour, minute, tz)
-            if when <= now and named_weekday:
+            if when.timestamp() <= now.timestamp() and named_weekday:
                 when = at_local(day + timedelta(days=7), hour, minute, tz)
-            if when > now:
+            if when.timestamp() > now.timestamp():
                 options.append(when)
         else:
             when = at_local(now.date(), hour, minute, tz)
-            if when <= now:
+            if when.timestamp() <= now.timestamp():
                 when = at_local(now.date() + timedelta(days=1), hour, minute, tz)
             options.append(when)
     if not options:
         raise ParseError(f"{text!r} has already passed")
-    best = min(options)
+    best = min(options, key=lambda d: d.timestamp())
     return best, f"{best.hour:02d}:{best.minute:02d}"
 
 
@@ -426,7 +428,7 @@ def next_occurrence(wall: str, days: tuple[int, ...], after: datetime) -> dateti
         day = after.date() + timedelta(days=offset)
         if day.weekday() in days:
             when = at_local(day, hour, minute, tz)
-            if when > after:
+            if when.timestamp() > after.timestamp():
                 return when
     raise ParseError("no upcoming day for that repeat rule")  # unreachable with a non-empty rule
 

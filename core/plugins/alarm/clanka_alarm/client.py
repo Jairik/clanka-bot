@@ -22,6 +22,11 @@ class ApiError(RuntimeError):
     pass
 
 
+def seg(value: object) -> str:
+    """One URL path segment: labels can hold spaces, slashes, "?" or non-ASCII."""
+    return urllib.parse.quote(str(value), safe="")
+
+
 class Client:
     def __init__(self, url: Optional[str] = None, timeout: float = 10.0):
         self.url = (url or settings_mod.daemon_url()).rstrip("/")

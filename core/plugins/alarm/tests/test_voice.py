@@ -68,3 +68,19 @@ def test_long_messages_are_ignored():
 @pytest.mark.parametrize("value", [None, 5, 3.2, ["stop"], {"text": "stop"}, b"stop", True])
 def test_non_strings(value):
     assert classify(value) is None
+
+
+@pytest.mark.parametrize("text", [
+    "cancel my 3pm meeting", "turn off the kitchen light", "I'm off to work", "the coffee is off", "alright",
+    "got it", "I can't stop thinking about work", "stop the music in the kitchen and play jazz",
+])
+def test_requests_for_hermes_are_not_ring_commands(text):
+    assert classify(text) is None
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("I am up", ("stop", None)), ("alarm off", ("stop", None)), ("turn off the alarm", ("stop", None)),
+    ("snooze 5", ("snooze", 5)), ("snooze for 10", ("snooze", 10)), ("give me five more minutes", ("snooze", 5)),
+])
+def test_more_direct_commands(text, expected):
+    assert classify(text) == expected

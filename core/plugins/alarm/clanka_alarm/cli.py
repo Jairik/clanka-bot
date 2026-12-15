@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import settings as settings_mod
-from .client import ApiError, Client, DaemonDown
+from .client import ApiError, Client, DaemonDown, seg
 
 EPILOG = """examples:
   alarm set 7:30am -l "wake up" -r weekdays   repeating alarm (Mon-Fri)
@@ -157,6 +157,9 @@ def run(args: argparse.Namespace) -> int:
         return daemon_main(argv + (["-v"] if args.verbose else []))
     if cmd == "url":
         port = settings_mod.load()["port"]
+        if as_json:
+            print(json.dumps({"local": f"http://127.0.0.1:{port}/", "tailnet_port": 8445}))
+            return 0
         print(f"local:   http://127.0.0.1:{port}/")
         print("tailnet: https://<pi>.<tailnet>.ts.net:8445/  (after `tailscale serve --bg --https=8445 "
               f"{port}`)")
@@ -193,7 +196,7 @@ def _run(client: Client, cmd: str, args: argparse.Namespace, as_json: bool) -> i
         ringing = state["ringing"]
         print("ringing: " + (", ".join(f"{a['id']} {a['label'] or a['kind']}" for a in ringing) if ringing else "nothing"))
         upcoming = [a for a in state["alarms"] if a["state"] != "ringing" and a["enabled"]]
-        print("next:    " + (_line(upcoming[0]) if upcoming else "none"))
+        print("next:    " + (_line(min(upcoming, key=lambda a: a["due"])) if upcoming else "none"))
         player = state["player"]
         if player.get("paused_for"):
             print(f"paused:  {player['paused_for']}s (wake word)")
@@ -224,18 +227,18 @@ def _run(client: Client, cmd: str, args: argparse.Namespace, as_json: bool) -> i
         _out(as_json, result, text)
         return 0
     if cmd in ("cancel", "rm", "delete"):
-        result = client.post(f"/api/alarms/{args.id}", {"delete": True, "source": "cli"})
+        result = client.post("/api/alarms/" + seg(args.id), {"delete": True, "source": "cli"})
         _out(as_json, result, "Deleted " + _line(result["deleted"]))
         return 0
     if cmd in ("skip", "enable", "disable"):
         body = {"skip_next": True} if cmd == "skip" else {"enabled": cmd == "enable"}
-        alarm = client.post(f"/api/alarms/{args.id}", {**body, "source": "cli"})["alarm"]
+        alarm = client.post("/api/alarms/" + seg(args.id), {**body, "source": "cli"})["alarm"]
         _out(as_json, alarm, _line(alarm))
         return 0
     if cmd == "edit":
         body = {"when": args.when, "label": args.label, "repeat": args.repeat, "sound": args.sound,
                 "debrief": args.debrief, "volume": args.volume, "ramp": args.ramp}
-        alarm = client.post(f"/api/alarms/{args.id}", {k: v for k, v in body.items() if v is not None})["alarm"]
+        alarm = client.post("/api/alarms/" + seg(args.id), {k: v for k, v in body.items() if v is not None})["alarm"]
         _out(as_json, alarm, _line(alarm))
         return 0
     if cmd == "sounds":
@@ -263,7 +266,7 @@ def _sounds(client: Client, args: argparse.Namespace, as_json: bool) -> int:
         print(f"(* = default; drop audio files into {settings_mod.data_dir() / 'sounds'} or use `alarm sounds add`)")
         return 0
     if action == "stop":
-        client.post("/api/test", {"stop": True})
+        _out(as_json, client.post("/api/test", {"stop": True}), "Stopped the preview")
         return 0
     if not args.target and action != "test":
         return _fail(f"sounds {action} needs a {'URL or file' if action == 'add' else 'sound name'}")
@@ -283,10 +286,10 @@ def _sounds(client: Client, args: argparse.Namespace, as_json: bool) -> int:
         _out(as_json, result, f"Added sound {sound['name']}" + (f" ({sound['duration_s']:.0f}s)" if sound.get("duration_s") else ""))
         return 0
     if action in ("rm", "remove"):
-        _out(as_json, client.post(f"/api/sounds/{args.target}", {"delete": True}), f"Removed {args.target}")
+        _out(as_json, client.post("/api/sounds/" + seg(args.target), {"delete": True}), f"Removed {args.target}")
         return 0
     if action == "default":
-        _out(as_json, client.post(f"/api/sounds/{args.target}", {"default": True}), f"Default sound: {args.target}")
+        _out(as_json, client.post("/api/sounds/" + seg(args.target), {"default": True}), f"Default sound: {args.target}")
         return 0
     if action == "test":
         result = client.post("/api/test", {"sound": args.target})
@@ -299,13 +302,16 @@ def _config(client: Client, args: argparse.Namespace, as_json: bool) -> int:
     if args.key and args.value:
         raw = " ".join(args.value)
         default = settings_mod.DEFAULTS.get(args.key)
-        value: Any = json.loads(raw) if isinstance(default, list) and raw.startswith("[") else raw
+        try:
+            value: Any = json.loads(raw) if isinstance(default, list) and raw.startswith("[") else raw
+        except ValueError as exc:
+            return _fail(f"{args.key}: not valid JSON ({exc})")
         # Written straight to settings.json (as the hermes user); the daemon re-reads it on change.
         try:
             current = settings_mod.save({args.key: value})
         except ValueError as exc:
             return _fail(str(exc))
-        print(f"{args.key} = {json.dumps(current[args.key])}")
+        print(json.dumps({args.key: current[args.key]}) if as_json else f"{args.key} = {json.dumps(current[args.key])}")
         return 0
     try:
         current = client.get("/api/settings")["settings"]
@@ -316,8 +322,11 @@ def _config(client: Client, args: argparse.Namespace, as_json: bool) -> int:
             return _fail(f"unknown setting {args.key}")
         print(json.dumps(current[args.key]) if not as_json else json.dumps({args.key: current[args.key]}))
         return 0
+    if as_json:
+        print(json.dumps(current, indent=2))
+        return 0
     for key, value in current.items():
-        if key == "debrief_prompt" and not as_json:
+        if key == "debrief_prompt":
             value = value[:60] + "..."
         print(f"{key} = {json.dumps(value)}")
     return 0

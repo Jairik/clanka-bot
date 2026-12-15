@@ -18,7 +18,7 @@ from typing import Any
 
 from .clanka_alarm import cli as alarm_cli
 from .clanka_alarm import voice
-from .clanka_alarm.client import ApiError, Client, DaemonDown
+from .clanka_alarm.client import ApiError, Client, DaemonDown, seg
 
 log = logging.getLogger(__name__)
 
@@ -52,7 +52,7 @@ TIMER_START = _schema("timer_start", (
     "repeat": _REPEAT,
     "sound": {"type": "string", "description": "Sound name from timer_sounds; omit for the default."},
     "debrief": {"type": "boolean", "description": "Speak a one-or-two sentence debrief of the day after it is "
-                                                  "stopped. Defaults on for clock alarms, off for timers."},
+                                                  "stopped. Defaults on for morning clock alarms (04:00-12:00), off otherwise."},
 }, ("when",))
 
 TIMER_LIST = _schema("timer_list", (
@@ -163,12 +163,17 @@ def timer_dismiss(args: dict) -> dict:
                 "message": f"Snoozed until {result['snoozed'][0]['due_text']}."}
     if ident:
         state = client.state()
-        match = next((a for a in state["alarms"] if a["id"] == ident.lower() or (a.get("label") or "").lower() == ident.lower()), None)
+        by_id = [a for a in state["alarms"] if a["id"] == ident.lower()]
+        by_label = [a for a in state["alarms"] if (a.get("label") or "").lower() == ident.lower()]
+        if not by_id and len(by_label) > 1:
+            return {"error": f"{len(by_label)} alarms are labelled {ident!r}; pass the id instead",
+                    "matches": [_brief(a) for a in by_label]}
+        match = (by_id or by_label or [None])[0]
         if match is not None and match["state"] != "ringing":
             if match.get("days"):
-                alarm = client.post(f"/api/alarms/{match['id']}", {"skip_next": True, "source": "tool"})["alarm"]
+                alarm = client.post("/api/alarms/" + seg(match["id"]), {"skip_next": True, "source": "tool"})["alarm"]
                 return {"skipped": _brief(alarm), "message": f"Skipped once; next ring {alarm['due_text']}."}
-            deleted = client.post(f"/api/alarms/{match['id']}", {"delete": True, "source": "tool"})["deleted"]
+            deleted = client.post("/api/alarms/" + seg(match["id"]), {"delete": True, "source": "tool"})["deleted"]
             return {"cancelled": _brief(deleted), "message": "Cancelled."}
     result = client.post("/api/dismiss", {"ids": [ident] if ident else None, "source": "tool",
                                           "debrief": "return", "wait": 20})
@@ -189,7 +194,7 @@ def timer_update(args: dict) -> dict:
     if not ident:
         return {"error": "id is required"}
     body = {k: args[k] for k in ("enabled", "label", "when", "repeat", "sound", "debrief", "delete") if k in args}
-    result = Client().post(f"/api/alarms/{ident}", {**body, "source": "tool"})
+    result = Client().post("/api/alarms/" + seg(ident), {**body, "source": "tool"})
     if "deleted" in result:
         return {"deleted": _brief(result["deleted"])}
     return {"updated": _brief(result["alarm"])}
@@ -210,9 +215,9 @@ def timer_sounds(args: dict) -> dict:
     if not name:
         return {"error": f"{action} needs a sound name"}
     if action == "remove":
-        return client.post(f"/api/sounds/{name}", {"delete": True})
+        return client.post("/api/sounds/" + seg(name), {"delete": True})
     if action == "set_default":
-        return client.post(f"/api/sounds/{name}", {"default": True})
+        return client.post("/api/sounds/" + seg(name), {"default": True})
     if action == "test":
         return client.post("/api/test", {"sound": name})
     return {"error": f"unknown action {action}"}
@@ -278,7 +283,7 @@ def slash_command(raw_args: str) -> str:
             alarm = client.post("/api/alarms", {**body, "source": "slash"})["alarm"]
             return "Set " + alarm_cli._line(alarm)
         if cmd in ("cancel", "rm", "delete") and rest:
-            return "Deleted " + alarm_cli._line(client.post(f"/api/alarms/{rest[0]}", {"delete": True})["deleted"])
+            return "Deleted " + alarm_cli._line(client.post("/api/alarms/" + seg(rest[0]), {"delete": True})["deleted"])
         if cmd == "sounds":
             return ", ".join(("*" if s["default"] else "") + s["name"] for s in client.get("/api/sounds")["sounds"])
         return _SLASH_HELP

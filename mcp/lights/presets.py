@@ -19,7 +19,7 @@ from . import protocol
 from .service import LightService, LightsError, select
 
 MAX_PRESETS = 30
-COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
+COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 
 
 def validate(raw: object) -> list[dict]:
@@ -53,7 +53,7 @@ def validate(raw: object) -> list[dict]:
             elif "color" in setting:
                 color = setting["color"]
                 brightness = setting.get("brightness", 100)
-                if not isinstance(color, str) or not COLOR.match(color):
+                if not isinstance(color, str) or not COLOR.fullmatch(color):
                     raise LightsError(f"{name}: invalid colour for {light}")
                 if not isinstance(brightness, int) or isinstance(brightness, bool) or not 0 <= brightness <= 100:
                     raise LightsError(f"{name}: invalid brightness for {light}")
@@ -102,12 +102,31 @@ def steps(setting: dict) -> list[tuple[str, str]]:
     return [("color", setting["color"]), ("brightness", str(setting["brightness"]))]
 
 
-async def apply(service: LightService, preset: dict) -> tuple[bool, str]:
+async def apply(
+    service: LightService,
+    preset: dict,
+    *,
+    user: bool = True,
+    queue: bool = True,
+    on_success=None,
+    check=None,
+) -> tuple[bool, str]:
     async def one(light: str, setting: dict) -> Optional[tuple[str, str]]:
         try:
             chosen = select(light, service.devices)
             for operation, value in steps(setting):
-                await service.apply_to(chosen, operation, value)
+                if check is not None and not check():
+                    return None
+                await service.apply_to(
+                    chosen,
+                    operation,
+                    value,
+                    user=user,
+                    queue=queue,
+                    on_success=on_success,
+                )
+                if check is not None and not check():
+                    return None
         except LightsError as exc:
             return light, str(exc)
         return None

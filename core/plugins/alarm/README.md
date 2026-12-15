@@ -181,7 +181,7 @@ Settings live in `plugin-data/alarm/settings.json`. Change them with
 | `default_sound` | `beep` | |
 | `debrief_alarms` / `debrief_timers` | true / false | defaults for new alarms (alarms: mornings only) |
 | `debrief_lead_seconds` | 180 | when to prepare the debrief |
-| `debrief_prompt` | see `settings.py` | `{weekday} {date} {time} {timezone} {label} {label_clause} {others}` |
+| `debrief_prompt` | see `settings.py` | `{weekday} {date} {time} {timezone} {others}`; labels are never sent (any tailnet peer can write one) |
 | `speak_command` | `["clanka-say"]` | text on stdin |
 | `sink` / `pulse_server` | `clanka_aec_sink` / clanka-audio socket | a missing sink falls back to the default |
 | `voice_stop`, `stop_phrases`, `snooze_phrases` | on, stop / stop alarm / alarm off, snooze | say it while ringing |

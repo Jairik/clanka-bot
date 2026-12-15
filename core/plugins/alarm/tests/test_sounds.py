@@ -132,7 +132,7 @@ def test_import_rejects_non_audio_and_empty(lib, data, why):
 
 @needs_ffprobe
 def test_import_rejects_a_valid_header_with_garbage_audio(lib):
-    with pytest.raises(SoundError, match="ffprobe could not read"):
+    with pytest.raises(SoundError, match="couldn't read any audio"):
         lib.import_bytes(b"ID3" + b"\x03\x00\x00\x00\x00\x00\x00" + b"junk" * 50, name="x")
     with pytest.raises(SoundError):
         lib.import_bytes(b"RIFF\x04\x00\x00\x00WAVEjunkjunk", name="x")

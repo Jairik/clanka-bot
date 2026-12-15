@@ -23,28 +23,41 @@ KWS_SHA256=f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a
 install_aec() {
   # rbpi's filter-chain.service hosts the echo canceller; restarting it leaves the main PipeWire alone.
   echo "== echo-cancel filter (clanka_aec_sink / clanka_aec_source)"
-  install -D -m 644 "$REPO/deploy/hermes/60-clanka-aec.conf" "$HOME/.config/pipewire/filter-chain.conf.d/60-clanka-aec.conf"
-  systemctl --user restart filter-chain.service
+  export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  install -D -m 644 "$REPO/deploy/hermes/60-clanka-aec.conf" "$HOME/.config/pipewire/filter-chain.conf.d/60-clanka-aec.conf" || return 1
+  systemctl --user enable filter-chain.service || return 1
+  systemctl --user restart filter-chain.service || return 1
   sleep 2
-  XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} pactl list short sinks | grep -q clanka_aec_sink \
-    && echo "   clanka_aec_sink is up" || echo "   WARNING: clanka_aec_sink missing; alarms use the default speaker"
+  pactl list short sinks | grep -q clanka_aec_sink || { echo "   clanka_aec_sink missing"; return 1; }
+  pactl list short sources | grep -q clanka_aec_source || { echo "   clanka_aec_source missing"; return 1; }
+  echo "   clanka_aec_sink and clanka_aec_source are up"
 }
 
 if [ "$FIRST" = "--aec" ]; then
   install_aec
-  exit 0
+  exit $?
 fi
 
-echo "== plugin -> $DEST"
 STAGE=$(mktemp -d)
-trap 'rm -rf "$STAGE"' EXIT
+MODEL_TMP=$(mktemp -d)
+trap 'rm -rf "$STAGE" "$MODEL_TMP"' EXIT
+
+echo "== plugin -> $DEST"
 tar -C "$HERE" --exclude=tests --exclude=__pycache__ --exclude='*.pyc' --exclude=.pytest_cache -cf - . | tar -C "$STAGE" -xf -
-sudo install -d -o hermes -g hermes "$DEST"
-sudo rm -rf "$DEST.new" && sudo cp -r "$STAGE" "$DEST.new"
-sudo chown -R hermes:hermes "$DEST.new" && sudo chmod 755 "$DEST.new/bin/alarm"
-sudo rm -rf "$DEST.old" && sudo mv "$DEST" "$DEST.old" && sudo mv "$DEST.new" "$DEST" && sudo rm -rf "$DEST.old"
-sudo -u hermes mkdir -p /home/hermes/.local/bin
-sudo -u hermes ln -sfn "$DEST/bin/alarm" /home/hermes/.local/bin/alarm
+chmod -R a+rX "$STAGE"
+# Everything under /home/hermes happens as hermes. Root never creates, copies, chowns or chmods a
+# path there: hermes could have swapped it for a symlink to /etc.
+sudo -u hermes sh -eu -c '
+  dest=$1 stage=$2
+  rm -rf "$dest.new" "$dest.old"
+  cp -R "$stage" "$dest.new"
+  chmod 755 "$dest.new/bin/alarm"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then mv "$dest" "$dest.old"; fi
+  mv "$dest.new" "$dest"
+  rm -rf "$dest.old"
+  mkdir -p /home/hermes/.local/bin
+  ln -sfn "$dest/bin/alarm" /home/hermes/.local/bin/alarm
+' sh "$DEST" "$STAGE"
 
 # rbpi (and anyone in sudo) gets `alarm` too; it runs as hermes so it reads the same settings.
 printf '#!/bin/sh\nexec sudo -n -u hermes HERMES_HOME=/home/hermes/.hermes /home/hermes/.local/bin/alarm "$@"\n' \
@@ -54,21 +67,30 @@ sudo chmod 755 /usr/local/bin/alarm
 # The "stop" listener: a small venv (the daemon itself stays stdlib-only) and a ~13 MB keyword model.
 if ! sudo -u hermes "$VENV/bin/python" -c "import sherpa_onnx, sentencepiece, numpy" 2>/dev/null; then
   echo "== stop listener venv -> $VENV"
+  sudo -u hermes mkdir -p "$DATA"
   sudo -u hermes /usr/bin/python3 -m venv "$VENV"
   sudo -u hermes "$VENV/bin/pip" install --quiet --disable-pip-version-check \
     sherpa-onnx==2.0.4 sentencepiece==0.2.3 numpy==2.4.6
 fi
-if [ ! -f "$DATA/kws/$KWS_NAME/tokens.txt" ]; then
+model_ok() {
+  sudo -u hermes sh -c 'cd "$1" 2>/dev/null && [ -s tokens.txt ] && [ -s bpe.model ] &&
+    ls encoder-*.onnx decoder-*.onnx joiner-*.onnx >/dev/null 2>&1' sh "$DATA/kws/$KWS_NAME"
+}
+if ! model_ok; then
   echo "== keyword model -> $DATA/kws"
-  sudo -u hermes mkdir -p "$DATA/kws"
-  sudo -u hermes curl -fsSL -o "$DATA/kws/model.tar.bz2" "$KWS_URL"
-  echo "$KWS_SHA256  $DATA/kws/model.tar.bz2" | sudo -u hermes sha256sum -c --quiet
-  sudo -u hermes tar -C "$DATA/kws" -xjf "$DATA/kws/model.tar.bz2" --no-same-owner
-  sudo -u hermes rm -f "$DATA/kws/model.tar.bz2"
+  # Downloaded and checked in rbpi's temp dir, then streamed to tar: hermes can't swap the file
+  # between the checksum and the extraction.
+  curl -fsSL -o "$MODEL_TMP/model.tar.bz2" "$KWS_URL"
+  echo "$KWS_SHA256  $MODEL_TMP/model.tar.bz2" | sha256sum -c --quiet
+  sudo -u hermes sh -eu -c '
+    rm -rf "$1/kws.new"; mkdir -p "$1/kws" "$1/kws.new"
+    tar -C "$1/kws.new" -xjf - --no-same-owner
+    rm -rf "$1/kws/$2"; mv "$1/kws.new/$2" "$1/kws/$2"; rm -rf "$1/kws.new"
+  ' sh "$DATA" "$KWS_NAME" < "$MODEL_TMP/model.tar.bz2"
+  model_ok || { echo "keyword model is incomplete after extraction" >&2; exit 1; }
 fi
 
 if [ "$FIRST" = "--first" ]; then
-  install_aec
   echo "== systemd unit + sandbox drop-in"
   sudo install -m 644 "$REPO/deploy/hermes/hermes-alarm.service" /etc/systemd/system/hermes-alarm.service
   sudo install -D -m 644 "$REPO/deploy/hermes/10-clanka-sandbox.conf" /etc/systemd/system/hermes-alarm.service.d/10-clanka-sandbox.conf
@@ -78,6 +100,8 @@ if [ "$FIRST" = "--first" ]; then
   sudo -iu hermes hermes plugins enable alarm || echo "   (enable it by hand: sudo -iu hermes hermes plugins enable alarm)"
   echo "== web page on the tailnet: https://<pi>.<tailnet>.ts.net:8445"
   sudo tailscale serve --bg --https=8445 8792 || echo "   (run by hand: sudo tailscale serve --bg --https=8445 8792)"
+  # Optional: without it alarms use the default speaker and voice stop stays off. Never blocks the rest.
+  install_aec || echo "   WARNING: echo cancellation isn't set up; voice stop stays off. Retry: sh $0 --aec"
 fi
 
 echo "== restart hermes-alarm"

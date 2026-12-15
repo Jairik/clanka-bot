@@ -74,7 +74,8 @@ def test_cross_origin_write_is_forbidden(harness):
 
 def test_same_origin_and_null_origin_writes_are_allowed(harness):
     assert harness.call("POST", "/api/alarms", {"when": "10m"}, headers={"Origin": harness.base})[0] == 201
-    assert harness.call("POST", "/api/alarms", {"when": "10m"}, headers={"Origin": "null"})[0] == 201
+    assert harness.call("POST", "/api/alarms", {"when": "10m"}, headers={"Origin": "null"})[0] == 403
+    assert harness.call("POST", "/api/alarms", {"when": "10m"}, headers={"X-Alarm-Client": "yes"})[0] == 403
 
 
 def test_cross_origin_on_a_different_port_is_forbidden(harness):
@@ -391,7 +392,7 @@ def test_debrief_speak_says_the_agent_text_exactly_once(harness):
     assert harness.say_calls == ["Good morning. Sunny and 40 today."]
     assert len(harness.ask_calls) == 1
     assert harness.sleeps == [2.5]                      # the pause that lets the alarm stream close first
-    assert "wake" in harness.ask_calls[0] and "America/New_York" in harness.ask_calls[0]
+    assert "America/New_York" in harness.ask_calls[0]
 
 
 def test_debrief_speak_is_the_default_mode(harness):

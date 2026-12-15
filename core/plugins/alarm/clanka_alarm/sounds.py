@@ -201,13 +201,20 @@ class SoundLibrary:
             if ext == ".ogg" and claimed in (".opus", ".oga"):
                 ext = claimed
             duration = probe_duration(tmp)
+            if duration is None and ext == ".wav":
+                try:
+                    with wave.open(str(tmp), "rb") as handle:
+                        duration = handle.getnframes() / float(handle.getframerate())
+                except (wave.Error, OSError, EOFError, ZeroDivisionError):
+                    duration = None
             max_minutes = float(self.settings()["max_sound_minutes"])
             if duration is not None and duration > max_minutes * 60:
                 raise SoundError(f"the sound is {duration / 60:.1f} minutes long; the limit is {max_minutes:g}")
             if duration is not None and duration < 0.2:
                 raise SoundError("the sound is shorter than 0.2 s")
-            if duration is None and shutil.which("ffprobe"):
-                raise SoundError("ffprobe could not read any audio from that file")
+            if duration is None:
+                raise SoundError("couldn't read any audio from that file" if shutil.which("ffprobe")
+                                 else "can't check that file's length without ffprobe (apt install ffmpeg)")
             existing = self._user_files().get(name)
             if existing is not None and not replace:
                 raise SoundError(f"a sound named {name!r} exists; remove it or pass replace")

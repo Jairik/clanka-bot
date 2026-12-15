@@ -373,8 +373,13 @@ def test_enable_an_enabled_alarm_changes_nothing(book, clock):
 
 def test_update_label_sound_volume_ramp(book, clock):
     alarm = book.add(parse("10m", clock))
-    book.update(alarm.id, label="  new   name ", sound="chime", volume=80, ramp=-5, debrief=True)
-    assert (alarm.label, alarm.sound, alarm.volume, alarm.ramp, alarm.debrief) == ("new name", "chime", 80, 0, True)
+    book.update(alarm.id, label="  new   name ", sound="chime", volume=80, ramp=45, debrief=True)
+    assert (alarm.label, alarm.sound, alarm.volume, alarm.ramp, alarm.debrief) == ("new name", "chime", 80, 45, True)
+    for bad in (-5, 601, 10 ** 400, "x"):
+        with pytest.raises(BookError):
+            book.update(alarm.id, ramp=bad)
+    alarm = book.find(alarm.id)          # a failed update rolls back by restoring a copy
+    assert alarm.ramp == 45
     book.update(alarm.id, sound="")
     assert alarm.sound is None
     with pytest.raises(BookError):

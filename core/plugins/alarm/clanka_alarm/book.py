@@ -83,6 +83,19 @@ class BookError(ValueError):
     pass
 
 
+
+def _bounded(value: Any, low: int, high: int) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        raise BookError(f"expected a number from {low} to {high}") from None
+    if not low <= number <= high:
+        raise BookError(f"expected a number from {low} to {high}")
+    return number
+
+
 class AlarmBook:
     def __init__(self, path: Path, *, tz, settings: Callable[[], dict[str, Any]],
                  clock: Callable[[], float] = time.time):
@@ -194,7 +207,7 @@ class AlarmBook:
             id=self._new_id(), due=schedule.due.timestamp(), kind=schedule.kind, label=label,
             wall=schedule.wall, days=list(schedule.days) if schedule.days else None, sound=sound or None,
             created=now, occurrence=schedule.due.timestamp(), debrief=bool(debrief),
-            volume=int(volume) if volume is not None else None, ramp=int(ramp) if ramp is not None else None,
+            volume=_bounded(volume, 1, 150), ramp=_bounded(ramp, 0, 600),
             duration=schedule.duration,
         )
         self.alarms[alarm.id] = alarm
@@ -292,7 +305,7 @@ class AlarmBook:
                 raise BookError("volume must be 1-150")
             alarm.volume = int(volume)
         if ramp is not None:
-            alarm.ramp = max(0, int(ramp))
+            alarm.ramp = _bounded(ramp, 0, 600)
         if schedule is not None:
             if alarm.state == "ringing":
                 raise BookError("that alarm is ringing; dismiss it before changing its time")

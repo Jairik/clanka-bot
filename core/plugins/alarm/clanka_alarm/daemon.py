@@ -115,7 +115,7 @@ class AlarmService:
 
         def prompt() -> str:
             with self.lock:
-                others = [(o.label or ("timer" if o.kind == "timer" else "alarm"), self.book.now_dt(o.due))
+                others = [("timer" if o.kind == "timer" else "alarm", self.book.now_dt(o.due))
                           for o in self.book.today_others(alarm_id)]
             when = self.book.now_dt(max(at, self.book.clock()))
             return build_prompt(cfg["debrief_prompt"], now=when, label=label, others=others)
@@ -396,7 +396,7 @@ class AlarmService:
             path = self.sounds.resolve(name)
             cfg = self.settings()
             self.player.ring(Session(key=f"test-{time.time()}", path=path, label="preview",
-                                     volume=int(body.get("volume") or cfg["volume"]), loops=1,
+                                     volume=max(1, min(150, int(body.get("volume") or cfg["volume"]))), loops=1,
                                      duration=self.sounds.duration(path)))
             return {"playing": path.stem}
 
@@ -409,7 +409,7 @@ class AlarmService:
     def debrief_now(self, body: dict[str, Any]) -> dict[str, Any]:
         cfg = self.settings()
         with self.lock:
-            others = [(o.label or o.kind, self.book.now_dt(o.due)) for o in self.book.today_others()]
+            others = [("timer" if o.kind == "timer" else "alarm", self.book.now_dt(o.due)) for o in self.book.today_others()]
             now = self.book.now_dt()
         key = f"manual@{time.time_ns()}"
         job = self.debriefs.prepare(key, lambda: build_prompt(cfg["debrief_prompt"], now=now, label="", others=others))
@@ -510,10 +510,12 @@ class Handler(BaseHTTPRequestHandler):
         return host in allowed or host.endswith(".ts.net")
 
     def _write_ok(self) -> bool:
-        if self.headers.get("X-Alarm-Client") is None:
+        if self.headers.get("X-Alarm-Client") != "1":
             return False
         origin = self.headers.get("Origin")
-        if origin and origin != "null":
+        if origin == "null":
+            return False   # sandboxed iframes and data: URLs; the page and CLI never send it
+        if origin:
             netloc = urllib.parse.urlparse(origin).netloc.lower()
             if netloc != (self.headers.get("Host") or "").lower():
                 return False

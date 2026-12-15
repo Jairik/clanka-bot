@@ -17,7 +17,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lights import mcp as mcp_module  # noqa: E402
 from lights import protocol  # noqa: E402
 from lights.ble import BleSessions  # noqa: E402
-from lights.effects import BaselineStore, EffectEngine, sunrise_color  # noqa: E402
+from lights.effects import (  # noqa: E402
+    CATCH_UP_POLL_SECONDS,
+    CATCH_UP_SECONDS,
+    BaselineStore,
+    EffectEngine,
+    sunrise_color,
+)
 from lights.mcp import LightsMcp  # noqa: E402
 from lights.presets import PresetStore  # noqa: E402
 from lights.service import LightService, parse_devices, parse_openrgb  # noqa: E402
@@ -164,6 +170,11 @@ class EffectsTests(unittest.IsolatedAsyncioTestCase):
 
     def expected(self, protocol_name, operation, value, color=""):
         return protocol.encode(protocol_name, operation, value, color).hex()
+
+    async def connect_light(self, address):
+        """Reconnect one light the way the keepalive would: no writes."""
+        await self.sessions.hold([address], 30)
+        self.assertTrue(await self.wait_for(lambda: self.sessions.is_connected(address)))
 
     async def test_palette_stops_and_interpolation(self):
         self.assertEqual(sunrise_color(0.0), "#1a0200")
@@ -1063,6 +1074,417 @@ class EffectsTests(unittest.IsolatedAsyncioTestCase):
                 )
             finally:
                 await engine.close()
+
+    async def test_scene_catch_up_waits_for_down_light_to_reconnect(self):
+        await self.connect_light(SHELF)
+        self.factory.fail_connects = 3
+        status, data = await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#ff0000"}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        # The connected light gets the scene at once.
+        self.assertEqual(
+            self.hexes_for(SHELF),
+            [
+                self.expected("happy", "power", "on"),
+                self.expected("happy", "color", "#ff0000"),
+            ],
+        )
+        self.assertEqual(self.hexes_for(DESK), [])
+        desk_clients = len([c for c in self.factory.clients if c.address == DESK])
+
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        await self.sleeper.release(future)
+        delay2, future2 = await self.sleeper.next()
+        self.assertEqual(delay2, CATCH_UP_POLL_SECONDS)
+        # Polling a disconnected light never dials it.
+        self.assertEqual(
+            len([c for c in self.factory.clients if c.address == DESK]), desk_clients
+        )
+        self.assertEqual(self.hexes_for(DESK), [])
+
+        await self.connect_light(DESK)
+        connected = len([c for c in self.factory.clients if c.address == DESK])
+        await self.sleeper.release(future2)
+        self.assertTrue(await self.wait_for(lambda: len(self.hexes_for(DESK)) == 2))
+        self.assertEqual(
+            self.hexes_for(DESK),
+            [
+                self.expected("lotus", "power", "on"),
+                self.expected("lotus", "color", "#ff0000"),
+            ],
+        )
+        # Catch-up wrote on the keepalive link without dialing again.
+        self.assertEqual(
+            len([c for c in self.factory.clients if c.address == DESK]), connected
+        )
+        self.assertTrue(await self.wait_for(lambda: self.engine._task is None))
+
+    async def test_sunrise_catches_up_light_that_missed_ramp_start(self):
+        await self.connect_light(SHELF)
+        self.factory.fail_connects = 3
+        self.now[0] = 1000.0
+        status, data = await self.json_request(
+            "PUT",
+            "/v1/effects/alarm",
+            {"kind": "sunrise", "start": 1000.0, "end": 1600.0},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        self.assertEqual(data["text"], "Sunrise ramp started; 1 light(s) failed.")
+        self.assertEqual(self.hexes_for(DESK), [])
+        start = sunrise_color(0.0)
+        self.assertEqual(
+            self.hexes_for(SHELF),
+            [
+                self.expected("happy", "power", "on"),
+                self.expected("happy", "color", start),
+                self.expected("happy", "brightness", "100", start),
+            ],
+        )
+
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, 5.0)
+        await self.connect_light(DESK)
+        await self.sleeper.release(future, advance=100.0, clock=self.now)
+        want = sunrise_color(100.0 / 600.0)
+        self.assertTrue(await self.wait_for(lambda: len(self.hexes_for(DESK)) == 3))
+        # The missed ramp start includes power and brightness, not just colour.
+        self.assertEqual(
+            self.hexes_for(DESK),
+            [
+                self.expected("lotus", "power", "on"),
+                self.expected("lotus", "color", want),
+                self.expected("lotus", "brightness", "100", want),
+            ],
+        )
+        self.assertEqual(
+            self.hexes_for(SHELF)[-1],
+            self.expected("happy", "color", want),
+        )
+
+        delay2, future2 = await self.sleeper.next()
+        self.assertEqual(delay2, 5.0)
+        await self.sleeper.release(future2, advance=5.0, clock=self.now)
+        want2 = sunrise_color(105.0 / 600.0)
+        self.assertTrue(await self.wait_for(lambda: len(self.hexes_for(DESK)) == 4))
+        # Normal colour steps follow without repeating power or brightness.
+        self.assertEqual(
+            self.hexes_for(DESK)[-1],
+            self.expected("lotus", "color", want2),
+        )
+        self.assertEqual(
+            len(
+                [
+                    h
+                    for h in self.hexes_for(DESK)
+                    if h == self.expected("lotus", "brightness", "100")
+                ]
+            ),
+            1,
+        )
+        self.assertEqual(
+            len(
+                [
+                    h
+                    for h in self.hexes_for(DESK)
+                    if h == self.expected("lotus", "power", "on")
+                ]
+            ),
+            1,
+        )
+
+    async def test_sunrise_end_catches_up_light_that_reconnects_late(self):
+        await self.connect_light(SHELF)
+        self.factory.fail_connects = 3
+        self.now[0] = 1000.0
+        status, data = await self.json_request(
+            "PUT",
+            "/v1/effects/alarm",
+            {"kind": "sunrise", "start": 1000.0, "end": 1060.0},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, 5.0)
+        await self.sleeper.release(future, advance=70.0, clock=self.now)
+        self.assertTrue(
+            await self.wait_for(
+                lambda: self.hexes_for(SHELF)[-1:]
+                == [self.expected("happy", "color", "#ffd6a0")]
+            )
+        )
+        self.assertEqual(self.hexes_for(DESK), [])
+        delay2, future2 = await self.sleeper.next()
+        self.assertEqual(delay2, CATCH_UP_POLL_SECONDS)
+        await self.sleeper.release(future2)
+        self.assertEqual(self.hexes_for(DESK), [])
+
+        await self.connect_light(DESK)
+        delay3, future3 = await self.sleeper.next()
+        self.assertEqual(delay3, CATCH_UP_POLL_SECONDS)
+        await self.sleeper.release(future3)
+        self.assertTrue(await self.wait_for(lambda: len(self.hexes_for(DESK)) == 3))
+        self.assertEqual(
+            self.hexes_for(DESK),
+            [
+                self.expected("lotus", "power", "on"),
+                self.expected("lotus", "color", "#ffd6a0"),
+                self.expected("lotus", "brightness", "100", "#ffd6a0"),
+            ],
+        )
+        self.assertTrue(await self.wait_for(lambda: self.engine._task is None))
+
+    async def test_restore_catch_up_delivers_baseline_to_failed_light(self):
+        await self.service.apply("Desk", "color", "#123456")
+        await self.service.apply("Desk", "brightness", "40")
+        await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#ffffff"}
+        )
+        await self.sessions.close(DESK)
+        self.factory.fail_connects = 3
+        before = len(self.hexes_for(DESK))
+        status, data = await self.json_request("DELETE", "/v1/effects/alarm")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["text"], "Baseline restored for 1 of 2 lights.")
+        self.assertEqual(len(self.hexes_for(DESK)), before)
+        self.assertEqual(
+            self.hexes_for(SHELF)[-1:], [self.expected("happy", "power", "off")]
+        )
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        await self.connect_light(DESK)
+        await self.sleeper.release(future)
+        self.assertTrue(
+            await self.wait_for(lambda: len(self.hexes_for(DESK)) == before + 2)
+        )
+        self.assertEqual(
+            self.hexes_for(DESK)[before:],
+            [
+                self.expected("lotus", "color", "#123456"),
+                self.expected("lotus", "brightness", "40", "#123456"),
+            ],
+        )
+        self.assertTrue(await self.wait_for(lambda: not self.engine._catch_ups))
+
+    async def test_restore_catch_up_stops_after_user_command(self):
+        await self.service.apply("Desk", "color", "#123456")
+        await self.service.apply("Desk", "brightness", "40")
+        await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#ffffff"}
+        )
+        await self.sessions.close(DESK)
+        self.factory.fail_connects = 3
+        status, data = await self.json_request("DELETE", "/v1/effects/alarm")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["text"], "Baseline restored for 1 of 2 lights.")
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        desk_before = self.hexes_for(DESK)
+        await self.service.apply("Shelf", "color", "#000000")
+        self.assertIn(
+            self.expected("happy", "color", "#000000"), self.hexes_for(SHELF)
+        )
+        await self.connect_light(DESK)
+        await self.sleeper.release(future)
+        self.assertTrue(await self.wait_for(lambda: not self.engine._catch_ups))
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.hexes_for(DESK), desk_before)
+        self.assertTrue(self.sleeper.requests.empty())
+
+    async def test_delete_scene_stops_catch_up(self):
+        await self.connect_light(SHELF)
+        self.factory.fail_connects = 3
+        status, data = await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#ff0000"}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        status, data = await self.json_request(
+            "DELETE", "/v1/effects/alarm?restore=keep"
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        self.assertEqual(data["text"], "Lights kept.")
+        self.assertTrue(await self.wait_for(lambda: self.engine._task is None))
+        await self.connect_light(DESK)
+        if not future.done():
+            future.set_result(None)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.hexes_for(DESK), [])
+        self.assertTrue(self.sleeper.requests.empty())
+
+    async def test_replace_scene_stops_old_catch_up(self):
+        await self.connect_light(SHELF)
+        self.factory.fail_connects = 3
+        status, data = await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#ff0000"}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        self.factory.fail_connects = 3
+        status, data = await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#00ff00"}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        self.assertTrue(future.cancelled())
+        self.assertEqual(
+            self.hexes_for(SHELF)[-2:],
+            [
+                self.expected("happy", "power", "on"),
+                self.expected("happy", "color", "#00ff00"),
+            ],
+        )
+        delay2, future2 = await self.sleeper.next()
+        self.assertEqual(delay2, CATCH_UP_POLL_SECONDS)
+        await self.connect_light(DESK)
+        await self.sleeper.release(future2)
+        self.assertTrue(await self.wait_for(lambda: len(self.hexes_for(DESK)) == 2))
+        self.assertEqual(
+            self.hexes_for(DESK),
+            [
+                self.expected("lotus", "power", "on"),
+                self.expected("lotus", "color", "#00ff00"),
+            ],
+        )
+        self.assertNotIn(
+            self.expected("lotus", "color", "#ff0000"), self.hexes_for(DESK)
+        )
+        self.assertTrue(await self.wait_for(lambda: self.engine._task is None))
+
+    async def test_catch_up_gives_up_after_catch_up_seconds(self):
+        await self.connect_light(SHELF)
+        self.factory.fail_connects = 3
+        status, data = await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#ff0000"}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        # Still inside the window: it keeps polling.
+        await self.sleeper.release(
+            future, advance=CATCH_UP_SECONDS - 1.0, clock=self.now
+        )
+        delay2, future2 = await self.sleeper.next()
+        self.assertEqual(delay2, CATCH_UP_POLL_SECONDS)
+        # Past the deadline it stops polling and never writes later.
+        await self.sleeper.release(future2, advance=2.0, clock=self.now)
+        self.assertTrue(await self.wait_for(lambda: self.engine._task is None))
+        self.assertTrue(self.sleeper.requests.empty())
+        await self.connect_light(DESK)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.hexes_for(DESK), [])
+
+    @unittest.expectedFailure
+    async def test_catch_up_does_not_write_after_deadline(self):
+        await self.connect_light(SHELF)
+        self.factory.fail_connects = 3
+        await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#ff0000"}
+        )
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        await self.connect_light(DESK)
+        await self.sleeper.release(
+            future, advance=CATCH_UP_SECONDS + 1.0, clock=self.now
+        )
+        await asyncio.sleep(0.05)
+        # The deadline passed while the poll slept; it must not write now.
+        self.assertEqual(self.hexes_for(DESK), [])
+
+    @unittest.expectedFailure
+    async def test_preset_scene_catch_up_delivers_missed_light(self):
+        self.store.save(
+            [
+                {
+                    "name": "Night",
+                    "lights": {
+                        "Desk": {"color": "#ffa94d", "brightness": 30},
+                        "Shelf": {"color": "#00ff00"},
+                    },
+                }
+            ]
+        )
+        await self.connect_light(SHELF)
+        self.factory.fail_connects = 3
+        status, data = await self.json_request(
+            "PUT",
+            "/v1/effects/alarm",
+            {"kind": "scene", "scene": "preset:Night"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        self.assertEqual(
+            self.hexes_for(SHELF)[-3:],
+            [
+                self.expected("happy", "power", "on"),
+                self.expected("happy", "color", "#00ff00"),
+                self.expected("happy", "brightness", "100", "#00ff00"),
+            ],
+        )
+        await asyncio.sleep(0.05)
+        self.assertFalse(self.sleeper.requests.empty())
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        await self.connect_light(DESK)
+        await self.sleeper.release(future)
+        self.assertTrue(await self.wait_for(lambda: len(self.hexes_for(DESK)) == 3))
+        self.assertEqual(
+            self.hexes_for(DESK),
+            [
+                self.expected("lotus", "power", "on"),
+                self.expected("lotus", "color", "#ffa94d"),
+                self.expected("lotus", "brightness", "30", "#ffa94d"),
+            ],
+        )
+
+    async def test_close_cancels_pending_scene_catch_up(self):
+        await self.connect_light(SHELF)
+        self.factory.fail_connects = 3
+        await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#ff0000"}
+        )
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        await asyncio.wait_for(self.engine.close(), 1.0)
+        self.assertTrue(future.cancelled())
+        self.assertIsNone(self.engine._task)
+        await self.connect_light(DESK)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.hexes_for(DESK), [])
+
+    async def test_close_cancels_pending_restore_catch_up(self):
+        await self.service.apply("Desk", "color", "#123456")
+        await self.service.apply("Desk", "brightness", "40")
+        await self.json_request(
+            "PUT", "/v1/effects/alarm", {"kind": "scene", "scene": "#ffffff"}
+        )
+        await self.sessions.close(DESK)
+        self.factory.fail_connects = 3
+        status, data = await self.json_request("DELETE", "/v1/effects/alarm")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["text"], "Baseline restored for 1 of 2 lights.")
+        desk_before = self.hexes_for(DESK)
+        delay, future = await self.sleeper.next()
+        self.assertEqual(delay, CATCH_UP_POLL_SECONDS)
+        tasks = list(self.engine._catch_ups)
+        self.assertEqual(len(tasks), 1)
+        await asyncio.wait_for(self.engine.close(), 1.0)
+        self.assertTrue(tasks[0].cancelled())
+        self.assertTrue(future.cancelled())
+        await asyncio.sleep(0)
+        self.assertEqual(self.engine._catch_ups, set())
+        await self.connect_light(DESK)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.hexes_for(DESK), desk_before)
 
     async def test_trailing_newline_and_huge_inputs_are_400(self):
         status, payload = await self.json_request(

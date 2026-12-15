@@ -237,3 +237,25 @@ def test_state_reports_the_listener(harness, fake_ears):
     ring_now(harness)
     vs_state = harness.call("GET", "/api/state")[1]["voice_stop"]
     assert vs_state["enabled"] and vs_state["listening"] and vs_state["phrases"] == ["stop", "stop alarm", "alarm off"]
+
+
+def test_a_phrase_heard_while_the_pi_talks_is_ignored(harness, fake_ears, monkeypatch):
+    """The label announcement ("Stop the oven.") reaches the mic outside the echo canceller."""
+    from alarm_plugin.clanka_alarm import daemon as daemon_mod
+    ring_now(harness)
+    monkeypatch.setattr(daemon_mod, "speech_recent", lambda: True)
+    fake_ears.hear("stop")
+    assert harness.service.book.ringing()
+    monkeypatch.setattr(daemon_mod, "speech_recent", lambda: False)
+    fake_ears.hear("stop")
+    assert not harness.service.book.ringing()
+
+
+def test_speech_recent_tracks_the_speak_command(sandbox):
+    from alarm_plugin.clanka_alarm import debrief as debrief_mod
+    sandbox.stub("clanka-say", "cat >/dev/null")
+    debrief_mod._speech_ended = 0.0
+    assert not debrief_mod.speech_recent()
+    debrief_mod.speak("Stop the oven.", {**settings_mod.DEFAULTS})
+    assert debrief_mod.speech_recent()
+    assert not debrief_mod.speech_recent(grace=0.0)

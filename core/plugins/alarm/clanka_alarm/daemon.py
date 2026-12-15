@@ -44,7 +44,7 @@ from typing import Any, Callable, Optional
 
 from . import __version__, settings as settings_mod, timeparse
 from .book import Alarm, AlarmBook, BookError
-from .debrief import Debriefs, ask_hermes, build_prompt, speak, stop_speech
+from .debrief import Debriefs, ask_hermes, build_prompt, speak, speech_recent, stop_speech
 from .player import Player, Session, audio_problem
 from .sounds import SoundError, SoundLibrary
 from .voicestop import StopListener
@@ -187,6 +187,11 @@ class AlarmService:
     def _on_heard(self, action: str, phrase: str) -> None:
         """The stop listener heard a phrase while ringing (called on its thread, lock not held)."""
         cfg = self.settings()
+        if speech_recent():
+            # The label announcement plays on the normal speaker, outside the echo canceller, so
+            # "Stop the oven." would otherwise stop its own alarm.
+            log.info("voice %s (%r) ignored: the Pi was talking", action, phrase)
+            return
         try:
             if action == "snooze":
                 done = self.snooze({"source": "voice"})["snoozed"]

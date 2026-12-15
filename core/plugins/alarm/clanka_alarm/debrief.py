@@ -137,6 +137,13 @@ def ask_hermes(prompt: str, cfg: dict) -> str:
 
 _speech_lock = threading.Lock()
 _speech: set[subprocess.Popen] = set()
+_speech_ended = 0.0   # time.monotonic() when the last speech process ended
+
+
+def speech_recent(grace: float = 1.5) -> bool:
+    """True while the Pi is talking, or was within ``grace`` seconds: its own words reach the mic."""
+    with _speech_lock:
+        return bool(_speech) or time.monotonic() - _speech_ended < grace
 
 
 def speak(text: str, cfg: dict) -> None:
@@ -166,8 +173,10 @@ def speak(text: str, cfg: dict) -> None:
     except (OSError, ValueError) as exc:  # stdin closed under us by stop_speech
         log.debug("speech ended early: %s", exc)
     finally:
+        global _speech_ended
         with _speech_lock:
             _speech.discard(proc)
+            _speech_ended = time.monotonic()
         if proc.poll() is None:
             _kill_group(proc)
 

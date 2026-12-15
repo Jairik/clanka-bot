@@ -317,7 +317,7 @@ def harness(sandbox, write_settings, clock, fake_player, fake_ears, monkeypatch)
     h = Harness(service, server, clock, fake_player)
     h_box["h"] = h
     # The speak path waits 2.5 s before talking; record the delay instead of sleeping it.
-    shim = types.SimpleNamespace(time=time.time, sleep=lambda s: h.sleeps.append(s))
+    shim = types.SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=lambda s: h.sleeps.append(s))
     monkeypatch.setattr(debrief_mod, "time", shim)
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()

@@ -10,7 +10,7 @@ protocols and the same saved-device model.
 The legacy helper was already long-lived, but it was spawned and supervised by
 the Go assistant. T-04 removes the Go tools, so the BLE work needs its own
 home: one process keeps the BlueZ clients connected, and a small MCP endpoint
-exposes only two operations to Hermes.
+exposes the light operations and saved presets to Hermes.
 
 ## Surface
 
@@ -18,6 +18,8 @@ exposes only two operations to Hermes.
 | --- | --- |
 | `lights_list` | Names, protocols and the last transport outcome. Addresses stay out of tool results. |
 | `lights_set` | `power` (`on`/`off`), `color` (`#rrggbb`), `brightness` (`0`-`100`), `mode` (`rainbow`/`pulse`/`strobe`, BLE only); `device` is a saved name or omitted for all. |
+| `lights_presets` | List the saved presets (scenes) from the web page. Managed on the web page; Hermes can list and apply them. |
+| `lights_apply_preset` | Apply one saved preset by exact `name`. |
 
 There is deliberately no scan tool. A model cannot enumerate nearby devices or
 reach an address that is not in the configured list.

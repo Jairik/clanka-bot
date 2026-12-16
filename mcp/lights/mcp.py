@@ -2,8 +2,9 @@
 
 The protocol is the same small stateless implementation the voice speaker MCP
 uses: JSON-RPC over POST, bearer authentication, ``tools/list`` and
-``tools/call``. Two tools only: list the saved controllers and send one
-operation. There is no scan tool, so a model cannot enumerate nearby devices.
+``tools/call``. Four tools: list the saved controllers, send one operation,
+list the saved web-page presets and apply one preset by name. There is no
+scan tool, so a model cannot enumerate nearby devices.
 
 The service is private by construction: Compose attaches it only to the
 internal ``core-lights`` network, and a bearer of at least 16 bytes is
@@ -28,6 +29,7 @@ from urllib.parse import parse_qs
 from . import protocol
 from .audio import AudioProbe, DEFAULT_SINK
 from .ble import BleSessions
+from . import presets as preset_lib
 from .effects import EffectEngine, EffectsError
 from .presets import PresetStore
 from .service import LightService, LightsError, parse_devices, parse_openrgb
@@ -65,6 +67,24 @@ TOOLS = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "lights_presets",
+        "description": "List the user's saved light presets (scenes) from the Lights page.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "lights_apply_preset",
+        "description": (
+            "Apply a saved light preset (scene) by exact name. Call lights_presets "
+            "first if you are unsure of the name."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "Exact saved preset name."}},
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 log = logging.getLogger("lights")
@@ -91,9 +111,10 @@ def tool_text(text: str, is_error: bool = False) -> dict:
 
 
 class LightsMcp:
-    def __init__(self, service: LightService, token: str) -> None:
+    def __init__(self, service: LightService, token: str, store: Optional[PresetStore] = None) -> None:
         self.service = service
         self.token = token
+        self.store = store or PresetStore(None)
 
     def initialize(self, params: dict) -> dict:
         requested = str(params.get("protocolVersion", "")).strip() if isinstance(params, dict) else ""
@@ -124,6 +145,22 @@ class LightsMcp:
                 return tool_text(await self.service.apply(device, operation, value))
             except LightsError as exc:
                 return tool_text(str(exc), True)
+        if name == "lights_presets":
+            if not self.store.enabled:
+                return tool_text("Presets are unavailable: LIGHTS_STATE_DIR is not configured.", True)
+            presets = self.store.load()
+            return tool_text(json.dumps({"presets": presets}, ensure_ascii=False))
+        if name == "lights_apply_preset":
+            preset_name = args.get("name")
+            if not isinstance(preset_name, str) or not preset_name.strip():
+                return tool_text("name must be a non-empty string", True)
+            if not self.store.enabled:
+                return tool_text("Presets are unavailable: LIGHTS_STATE_DIR is not configured.", True)
+            preset = next((p for p in self.store.load() if p["name"] == preset_name), None)
+            if preset is None:
+                return tool_text(f"unknown preset: {preset_name}", True)
+            ok, text = await preset_lib.apply(self.service, preset)
+            return tool_text(text, not ok)
         raise KeyError(name)
 
     async def dispatch(self, raw: Any) -> tuple[Optional[dict], bool]:
@@ -400,7 +437,7 @@ async def serve(
         service = LightService(devices, sessions, retry_ttl=retry_ttl)
         baseline_path = Path(state_dir) / "baseline.json" if state_dir else None
         effects = EffectEngine(service, store, baseline_path)
-        mcp = LightsMcp(service, token)
+        mcp = LightsMcp(service, token, store)
     server = await asyncio.start_server(
         lambda r, w: handle(r, w, mcp, token), host=host, port=port, limit=MAX_BODY + 65536
     )

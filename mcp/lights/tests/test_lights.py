@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -23,6 +24,7 @@ from lights import mcp as mcp_module  # noqa: E402
 from lights import protocol  # noqa: E402
 from lights.ble import BleSessions, _DirectBleakClient, _reason, bluez_device_path  # noqa: E402
 from lights.mcp import LightsMcp  # noqa: E402
+from lights.presets import PresetStore  # noqa: E402
 from lights.service import Device, LightService, LightsError, parse_devices, reason, select  # noqa: E402
 
 
@@ -956,7 +958,10 @@ class McpSurfaceTests(unittest.IsolatedAsyncioTestCase):
             BleSessions(client_factory=factory),
         )
         self.token = "lights-fixture-token-0123456789"
-        self.mcp = LightsMcp(self.service, self.token)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = PresetStore(Path(self.tmp.name) / "presets.json")
+        self.mcp = LightsMcp(self.service, self.token, self.store)
         self.server = await asyncio.start_server(
             lambda r, w: mcp_module.handle(r, w, self.mcp, self.token), "127.0.0.1", 0
         )
@@ -1000,7 +1005,9 @@ class McpSurfaceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(status, 200)
         tools = {tool["name"] for tool in json.loads(body)["result"]["tools"]}
-        self.assertEqual(tools, {"lights_list", "lights_set"})
+        self.assertEqual(
+            tools, {"lights_list", "lights_set", "lights_presets", "lights_apply_preset"}
+        )
         self.assertNotIn("scan", tools)
 
     async def test_initialize_and_call(self):
@@ -1039,6 +1046,58 @@ class McpSurfaceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(status, 200)
         self.assertTrue(json.loads(body)["result"]["isError"])
+
+    async def test_presets_can_be_listed_and_applied(self):
+        self.store.save([{"name": "Night", "lights": {"Desk": {"power": "off"}}}])
+        status, body = await self.request(
+            "POST",
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "lights_presets"}},
+            self.token,
+        )
+        self.assertEqual(status, 200)
+        result = json.loads(body)["result"]
+        self.assertFalse(result["isError"])
+        presets = json.loads(result["content"][0]["text"])["presets"]
+        self.assertEqual([p["name"] for p in presets], ["Night"])
+        self.assertEqual(presets[0]["lights"]["Desk"], {"power": "off"})
+
+        status, body = await self.request(
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "lights_apply_preset", "arguments": {"name": "Night"}},
+            },
+            self.token,
+        )
+        self.assertEqual(status, 200)
+        result = json.loads(body)["result"]
+        self.assertFalse(result["isError"])
+        self.assertIn("Preset Night sent", result["content"][0]["text"])
+
+        status, body = await self.request(
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "lights_apply_preset", "arguments": {"name": "Nope"}},
+            },
+            self.token,
+        )
+        result = json.loads(body)["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("unknown preset", result["content"][0]["text"])
+
+    async def test_presets_disabled_without_state_dir(self):
+        disconnected = LightsMcp(self.service, self.token)
+        result = await disconnected.call_tool({"name": "lights_presets"})
+        self.assertTrue(result["isError"])
+        self.assertIn("LIGHTS_STATE_DIR", result["content"][0]["text"])
 
     async def test_notification_is_accepted_without_a_body(self):
         status, body = await self.request(

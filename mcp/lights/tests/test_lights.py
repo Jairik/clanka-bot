@@ -587,6 +587,131 @@ class KeepaliveTests(unittest.IsolatedAsyncioTestCase):
         now[0] += 11.0
         self.assertTrue(await self.wait_for(lambda: sessions.failures(address) == 0))
 
+    async def test_flapping_reachable_link_retries_within_flap_cap(self):
+        # Dresser connects, drops within seconds, and used to climb to the
+        # 5-minute cap; a light that connected recently stops at flap_cap
+        # even after several drops in a row.
+        address = "AA:BB:CC:DD:EE:FF"
+        factory = ClientFactory()
+        sessions = BleSessions(
+            client_factory=factory,
+            idle_s=0,
+            backoff_base=5.0,
+            flap_cap=0.05,
+            clock=lambda: 100.0,
+        )
+        with unittest.mock.patch("lights.ble.random.uniform", return_value=1.0):
+            self.start_keepalive(sessions, [address], interval=0.01)
+            for drops in range(1, 6):
+                self.assertTrue(await self.wait_for(lambda: sessions.is_connected(address)))
+                factory.clients[-1].connected = False
+                self.assertTrue(
+                    await self.wait_for(lambda: len(factory.clients) == drops + 1, timeout=1.0)
+                )
+            self.assertGreaterEqual(sessions.failures(address), 5)
+
+    def test_background_delay_caps_recent_and_lapsed_connections(self):
+        address = "AA:BB:CC:DD:EE:FF"
+        now = [100.0]
+        sessions = BleSessions(
+            backoff_base=3.0,
+            backoff_cap=300.0,
+            flap_cap=30.0,
+            reachable_window=600.0,
+            clock=lambda: now[0],
+        )
+        sessions._last_connected[address] = 100.0
+        with unittest.mock.patch("lights.ble.random.uniform", return_value=1.0):
+            for failures, expected in [
+                (1, 3.0),
+                (2, 6.0),
+                (3, 12.0),
+                (4, 24.0),
+                (5, 30.0),
+                (10, 30.0),
+                (25, 30.0),
+            ]:
+                self.assertEqual(sessions._background_delay(failures, address), expected)
+            now[0] = 701.0
+            self.assertEqual(sessions._background_delay(1, address), 3.0)
+            self.assertEqual(sessions._background_delay(5, address), 48.0)
+            self.assertEqual(sessions._background_delay(10, address), 300.0)
+
+    async def test_unreachable_light_keeps_the_full_backoff(self):
+        address = "AA:BB:CC:DD:EE:FF"
+        factory = ClientFactory()
+        factory.fail_connects = 100
+        sessions = BleSessions(
+            client_factory=factory, idle_s=0, backoff_base=5.0, flap_cap=0.05
+        )
+        with unittest.mock.patch("lights.ble.random.uniform", return_value=1.0):
+            self.start_keepalive(sessions, [address], interval=0.01, timeout=0.5)
+            self.assertTrue(await self.wait_for(lambda: sessions.failures(address) == 1))
+            self.assertAlmostEqual(
+                sessions._next_try[address] - time.monotonic(), 5.0, delta=0.2
+            )
+            self.assertEqual(len(factory.clients), 1)
+
+    async def test_flap_cap_lapses_after_the_reachable_window(self):
+        address = "AA:BB:CC:DD:EE:FF"
+        now = [100.0]
+        factory = ClientFactory()
+        sessions = BleSessions(
+            client_factory=factory,
+            idle_s=0,
+            backoff_base=5.0,
+            flap_cap=0.05,
+            reachable_window=10.0,
+            clock=lambda: now[0],
+        )
+        with unittest.mock.patch("lights.ble.random.uniform", return_value=1.0):
+            self.start_keepalive(sessions, [address], interval=0.01)
+            self.assertTrue(await self.wait_for(lambda: sessions.is_connected(address)))
+            factory.clients[0].connected = False
+            self.assertTrue(await self.wait_for(lambda: sessions.failures(address) == 1))
+            self.assertAlmostEqual(
+                sessions._next_try[address] - time.monotonic(), 0.05, delta=0.05
+            )
+            # The next connect fails after the reachable window has passed;
+            # the backoff climbs to the full 5-minute path again.
+            factory.fail_connects = 100
+            now[0] += 11.0
+            self.assertTrue(
+                await self.wait_for(lambda: sessions.failures(address) == 2, timeout=1.0)
+            )
+            self.assertAlmostEqual(
+                sessions._next_try[address] - time.monotonic(), 10.0, delta=0.2
+            )
+
+    async def test_long_lived_link_counts_as_reachable_when_it_drops(self):
+        address = "AA:BB:CC:DD:EE:FF"
+        now = [100.0]
+        factory = ClientFactory()
+        sessions = BleSessions(
+            client_factory=factory,
+            idle_s=0,
+            backoff_base=100.0,
+            backoff_cap=300.0,
+            flap_cap=30.0,
+            reachable_window=600.0,
+            clock=lambda: now[0],
+        )
+        with unittest.mock.patch("lights.ble.random.uniform", return_value=1.0):
+            self.start_keepalive(sessions, [address], interval=0.005)
+            self.assertTrue(await self.wait_for(lambda: sessions.is_connected(address)))
+            now[0] += 1200.0
+            self.assertTrue(
+                await self.wait_for(
+                    lambda: sessions._last_connected.get(address) == now[0]
+                )
+            )
+            factory.clients[0].connected = False
+            self.assertTrue(await self.wait_for(lambda: sessions.failures(address) == 1))
+            self.assertAlmostEqual(
+                sessions._next_try[address] - time.monotonic(), 30.0, delta=0.2
+            )
+            self.assertEqual(sessions._background_delay(10, address), 30.0)
+
 
 class DirectBleakClientTests(unittest.IsolatedAsyncioTestCase):
     def fake_bleak(self, known_paths, scan_device=True):

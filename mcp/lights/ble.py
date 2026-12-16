@@ -167,6 +167,8 @@ class BleSessions:
         backoff_base: float = 3.0,
         backoff_cap: float = 300.0,
         stable_after: float = 60.0,
+        flap_cap: float = 30.0,
+        reachable_window: float = 600.0,
     ) -> None:
         self._factory = client_factory or _default_client
         # On the Pi a cold connect can still take several seconds during GATT
@@ -203,6 +205,12 @@ class BleSessions:
         self._backoff_base = backoff_base
         self._backoff_cap = backoff_cap
         self._stable_after = stable_after
+        # A controller that connected recently is reachable, just unstable, so
+        # its retries stop at flap_cap instead of the full backoff_cap. One that
+        # has not connected within reachable_window backs off all the way.
+        self._flap_cap = flap_cap
+        self._reachable_window = reachable_window
+        self._last_connected: dict[str, float] = {}
         # Alarm prepare holds links warm: connect on demand in the background
         # and skip idle expiry for each address until its deadline.
         self._hold_until: dict[str, float] = {}
@@ -311,6 +319,7 @@ class BleSessions:
                     now = self._clock()
                     session = Session(client, used=now, since=now)
                     self._sessions[address] = session
+                    self._last_connected[address] = now
                 session.used = self._clock()
                 gap = self._last_write.get(address, 0.0) + self._pace - time.monotonic()
                 if gap > 0:
@@ -322,6 +331,7 @@ class BleSessions:
                             characteristic, payload, response=wants_response(session.client, characteristic)
                         )
                     self._last_write[address] = time.monotonic()
+                    self._last_connected[address] = self._clock()
                     self._failures.pop(address, None)
                     self._next_try.pop(address, None)
                     return
@@ -385,6 +395,7 @@ class BleSessions:
                 await self._drop(address)
                 raise
             self._last_write[address] = time.monotonic()
+            self._last_connected[address] = self._clock()
             self._failures.pop(address, None)
             self._next_try.pop(address, None)
 
@@ -427,7 +438,9 @@ class BleSessions:
         Existing links are never dropped to make room. While the Echo sink is
         RUNNING no background reconnect starts; a command still connects on
         demand. Otherwise a lost or failed controller backs off exponentially
-        (3 s doubling to 5 min) so a flaky one cannot keep the radio busy.
+        (3 s doubling) so a flaky one cannot keep the radio busy. The wait tops
+        out at 30 s (plus jitter) while the controller has connected in the
+        last 10 minutes, and at 5 min once it has not.
         """
         while not self._closing:
             checked_audio: Optional[bool] = None
@@ -436,6 +449,9 @@ class BleSessions:
                     return
                 session = self._sessions.get(address)
                 if session is not None and connected(session.client):
+                    # Track reachability while the link is live; a long-lived
+                    # link that finally drops was reachable a moment ago.
+                    self._last_connected[address] = self._clock()
                     # A link that survives the grace period clears its streak.
                     if self._failures.get(address) and self._clock() - session.since >= self._stable_after:
                         self._failures.pop(address, None)
@@ -461,7 +477,7 @@ class BleSessions:
                                 else self._failures.get(address, 0) + 1
                             )
                             self._failures[address] = fails
-                            delay = self._background_delay(fails)
+                            delay = self._background_delay(fails, address)
                             self._next_try[address] = time.monotonic() + delay
                             log.info(
                                 "lights: keepalive link %s dropped after %.1fs; next try in %.0fs",
@@ -518,7 +534,7 @@ class BleSessions:
                     except Exception as exc:  # noqa: BLE001 - retried after backoff
                         fails = self._failures.get(address, 0) + 1
                         self._failures[address] = fails
-                        delay = self._background_delay(fails)
+                        delay = self._background_delay(fails, address)
                         self._next_try[address] = time.monotonic() + delay
                         log.info(
                             "lights: keepalive connect %s failed (%d in a row) after %.1fs: %s; next in %.0fs",
@@ -532,6 +548,7 @@ class BleSessions:
                         # instead of starting another connect back to back.
                         break
                     self._next_try.pop(address, None)
+                    self._last_connected[address] = self._clock()
                     log.info("lights: keepalive connected %s in %.1fs", address[-5:], time.monotonic() - started)
                     now = self._clock()
                     self._sessions[address] = Session(client, used=now, since=now)
@@ -544,10 +561,14 @@ class BleSessions:
                     log.info("lights: audio idle; resuming background reconnects")
             await asyncio.sleep(interval)
 
-    def _background_delay(self, failures: int) -> float:
+    def _background_delay(self, failures: int, address: str) -> float:
         """Exponential backoff for recurring background reconnect failures."""
         exponent = min(max(0, failures - 1), 20)
-        delay = min(self._backoff_cap, self._backoff_base * (2**exponent))
+        cap = self._backoff_cap
+        last = self._last_connected.get(address)
+        if last is not None and self._clock() - last < self._reachable_window:
+            cap = min(cap, self._flap_cap)
+        delay = min(cap, self._backoff_base * (2**exponent))
         return delay * random.uniform(0.8, 1.2)
 
     async def audio_playing(self) -> bool:
@@ -655,6 +676,7 @@ class BleSessions:
                 now = self._clock()
                 self._sessions[address] = Session(client, used=now, since=now)
                 self._next_try.pop(address, None)
+                self._last_connected[address] = now
                 log.info(
                     "lights: prepare connected %s in %.1fs",
                     address[-5:],

@@ -97,9 +97,11 @@ the Echo's PipeWire sink (`LIGHTS_AUDIO_SINK`) is `RUNNING`, background
 reconnects pause; a command that arrives during playback still connects on
 demand and writes immediately on an existing link. Lost or failed background
 connects back off exponentially (3 s doubling to 5 min) and a single connect
-runs at a time. Audio state comes from the shared Pulse socket mounted
-read-only; if it cannot be read, the service fails open and continues the
-backoff keepalive.
+runs at a time. A controller that connected in the last 10 minutes is retried
+at least every 30 s (plus jitter) so an unstable link does not sit offline;
+one that has not connected for 10 minutes keeps the full 5-minute cap. Audio
+state comes from the shared Pulse socket mounted read-only; if it cannot be
+read, the service fails open and continues the backoff keepalive.
 
 A BLE command that still fails is queued for that light and retried in the
 background: after 3 s, then 5 s longer each time (3, 8, 13 … 58 s), then

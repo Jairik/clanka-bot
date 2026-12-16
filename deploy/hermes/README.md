@@ -102,7 +102,7 @@ Voice config, set with `hermes config set`:
 
 ```yaml
 wake_word: {enabled: true, surface: cli, provider: openwakeword, phrase: hey hermes,
-            sensitivity: 0.7, confirmation_frames: 3, start_new_session: false,
+            sensitivity: 0.8, confirmation_frames: 3, start_new_session: false,
             openwakeword: {model: hey_hermes}}   # bundled model
 stt:
   provider: parakeet                            # clanka-stt below
@@ -112,11 +112,17 @@ stt:
       command: curl -sf --max-time 30 --data-binary @{input_path} http://127.0.0.1:8178/transcribe
       timeout: 40
 tts: {provider: piper}                          # en_US-lessac-medium
+voice:
+  # Room noise here is ~370-450 RMS; the default 200 never counts as silence.
+  silence_threshold: 800
+  max_recording_seconds: 30        # keep comfortably under the STT curl --max-time
 ```
 
 The nested `stt.providers.*` keys need `hermes config set --force`. The
 custom `clanker.tflite` model also works; it needs `confirmation_frames: 1`
-because the word is too short to hold three frames.
+because the word is too short to hold three frames. `wake_word.sensitivity` is the
+openWakeWord score threshold (`0..1`): higher is stricter and reduces false wakes.
+`confirmation_frames` requires that many consecutive 80 ms frames above it.
 
 ### Parakeet STT (`clanka-stt`)
 

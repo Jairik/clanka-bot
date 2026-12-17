@@ -102,7 +102,7 @@ Voice config, set with `hermes config set`:
 
 ```yaml
 wake_word: {enabled: true, surface: cli, provider: openwakeword, phrase: hey hermes,
-            sensitivity: 0.8, confirmation_frames: 3, start_new_session: false,
+            sensitivity: 0.8, confirmation_frames: 4, start_new_session: false,
             openwakeword: {model: hey_hermes}}   # bundled model
 stt:
   provider: parakeet                            # clanka-stt below

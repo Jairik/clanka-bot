@@ -115,6 +115,7 @@ tts: {provider: piper}                          # en_US-lessac-medium
 voice:
   # Room noise here is ~370-450 RMS; the default 200 never counts as silence.
   silence_threshold: 800
+  silence_duration: 1.2            # default 3.0s of dead air before transcribing
   max_recording_seconds: 30        # keep comfortably under the STT curl --max-time
 ```
 

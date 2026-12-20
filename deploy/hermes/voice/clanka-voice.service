@@ -1,0 +1,27 @@
+[Unit]
+Description=Voice server for Hermes Conduit (OpenAI Realtime on loopback :8765, fronts clanka-stt and clanka-tts)
+After=network-online.target clanka-stt.service clanka-tts.service
+Wants=network-online.target clanka-stt.service clanka-tts.service
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/clanka-voice
+Environment=VOICE_HOST=127.0.0.1
+Environment=VOICE_PORT=8765
+ExecStart=/opt/clanka-voice/venv/bin/python -s /opt/clanka-voice/server.py
+Restart=on-failure
+RestartSec=5
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/opt/clanka-voice
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

@@ -187,6 +187,37 @@ the same reach the Webapp's tailnet listener already has. It accepts writes
 only as `application/json` and sends no CORS headers, so another site cannot
 drive it through your browser.
 
+### Voice server for Conduit (`clanka-voice`)
+
+Conduit's "Your speech server" (Classic voice, Local Live, Watch calls) wants
+an OpenAI Realtime WebSocket endpoint. [`voice/server.py`](voice/server.py)
+is one on `ws://127.0.0.1:8765/v1/realtime`. It holds no model: it sends
+committed audio to `clanka-stt` (energy VAD, or the client's commit) and text
+to `clanka-tts` (Pocket TTS, :8179), so the Pi keeps one copy of each model.
+
+It is a read-back server, as `conduit_push` expects: a response reads aloud
+the text it is given, and a session asking for automatic responses is refused
+with `realtime_live_unavailable`, so the plugin runs the turns and Hermes
+answers. Keep `drive_turns: false`. Conduit reaches it only through the
+plugin's relay on the gateway, so it stays on loopback. A voice name Conduit
+sets that `clanka-tts` doesn't know falls back to Hermes's default voice.
+
+```sh
+cd ~/clanka-bot
+sudo install -d /opt/clanka-voice
+sudo install -m 644 deploy/hermes/voice/server.py deploy/hermes/voice/requirements.txt /opt/clanka-voice/
+sudo python3 -m venv /opt/clanka-voice/venv
+sudo /opt/clanka-voice/venv/bin/pip install -r /opt/clanka-voice/requirements.txt
+sudo install -m 644 deploy/hermes/voice/clanka-voice.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now clanka-voice
+curl -s 127.0.0.1:8765/health    # ok (both backends up)
+# per profile (repeat with -p <profile>):
+sudo -iu hermes hermes config set --force voice.speech_server.url ws://127.0.0.1:8765/v1/realtime
+sudo -iu hermes hermes config set --force voice.speech_server.drive_turns false
+```
+
+Tests: `uv run --no-project --with websockets==15.0.1 --with numpy --with pytest python -m pytest deploy/hermes/voice`.
+
 ## Update
 
 Run as `hermes` (`ssh hermes@pi`, or `sudo -iu hermes`):
